@@ -1,14 +1,14 @@
 use std::hint::black_box;
 use std::time::Instant;
 
-use wayland_im_vtech::engine::validator::{is_valid_syllable, is_valid_vi_prefix, syllable_count};
-use wayland_im_vtech::engine::vowel::{
+use wayland_vinput::engine::validator::{is_valid_syllable, is_valid_vi_prefix, syllable_count};
+use wayland_vinput::engine::vowel::{
     Letter, Tone, compose_vowel, decompose_vowel, find_tone_target,
 };
-use wayland_im_vtech::engine::{
+use wayland_vinput::engine::{
     BackspaceOutcome, MacroTable, TelexEngine, TextDiff, compute_minimal_diff,
 };
-use wayland_im_vtech::injector::keymap::VI_ENTRIES;
+use wayland_vinput::injector::keymap::VI_ENTRIES;
 
 fn apply_diff(screen: &mut String, diff: &TextDiff) {
     for _ in 0..diff.backspaces {
@@ -988,7 +988,7 @@ fn vietnamese_sentences_and_dictionary_zero_false_restore() {
             .iter()
             .enumerate()
             .filter_map(|(idx, l)| match l.kind {
-                wayland_im_vtech::engine::vowel::LetterKind::Vowel { tone, .. }
+                wayland_vinput::engine::vowel::LetterKind::Vowel { tone, .. }
                     if tone != Tone::None =>
                 {
                     Some(idx)

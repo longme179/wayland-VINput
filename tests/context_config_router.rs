@@ -8,26 +8,26 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use wayland_im_vtech::cli::{Command, parse_args};
-use wayland_im_vtech::config::{
+use wayland_vinput::cli::{Command, parse_args};
+use wayland_vinput::config::{
     BrowserSafeStrategy, ConfigError, DaemonConfig, default_config_path, load_config,
-    parse_config_str,
+    parse_config_str, save_config_atomic, serialize_config,
 };
-use wayland_im_vtech::context::{ContextDelta, NiriEvent, NiriIpc, NiriWindow, WindowContext};
-use wayland_im_vtech::engine::MacroTable;
-use wayland_im_vtech::injector::keymap::{
+use wayland_vinput::context::{ContextDelta, NiriEvent, NiriIpc, NiriWindow, WindowContext};
+use wayland_vinput::engine::MacroTable;
+use wayland_vinput::injector::keymap::{
     EVDEV_BACKSPACE, EVDEV_CAPSLOCK, EVDEV_ENTER, EVDEV_ESC, EVDEV_LEFT, EVDEV_LEFTALT,
     EVDEV_LEFTCTRL, EVDEV_LEFTMETA, EVDEV_LEFTSHIFT, EVDEV_SPACE, EVDEV_TAB, lookup_char,
 };
-use wayland_im_vtech::router::{InputRouter, OutputOp, evdev_to_ascii};
-use wayland_im_vtech::types::{AppProfile, InputMode, ModifierMask, WindowId};
+use wayland_vinput::router::{InputRouter, OutputOp, evdev_to_ascii};
+use wayland_vinput::types::{AppProfile, InputMode, ModifierMask, WindowId};
 
 static UNIQUE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn unique_temp_path(label: &str, ext: &str) -> PathBuf {
     let seq = UNIQUE_COUNTER.fetch_add(1, Ordering::Relaxed);
     env::temp_dir().join(format!(
-        "wayland-im-vtech-{label}-{}-{seq}.{ext}",
+        "wayland-vinput-{label}-{}-{seq}.{ext}",
         std::process::id()
     ))
 }
@@ -159,7 +159,7 @@ fn config_defaults_and_full_toml_parsing_behave_as_specified() {
     assert_eq!(parse_config_str("").expect("empty TOML"), defaults);
 
     if let Some(path) = default_config_path() {
-        assert!(path.ends_with("wayland-im-vtech/config.toml"));
+        assert!(path.ends_with("wayland-vinput/config.toml"));
     }
 
     let raw = r#"
@@ -244,8 +244,180 @@ fn config_errors_distinguish_parse_and_io_failures() {
 }
 
 #[test]
+fn serialize_config_round_trips_deterministically_and_includes_all_sections() {
+    let default_cfg = DaemonConfig::default();
+    let default_toml = serialize_config(&default_cfg).expect("serialize default config");
+    for needle in [
+        "default_profile",
+        "browser_safe_strategy",
+        "restore_double_tone_undo",
+        "[profiles]",
+        "auto_en",
+        "browser_safe",
+        "standard_vi",
+        "[macros]",
+    ] {
+        assert!(
+            default_toml.contains(needle),
+            "missing {needle} in serialized TOML:\n{default_toml}"
+        );
+    }
+    assert_eq!(
+        parse_config_str(&default_toml).expect("round-trip default config"),
+        default_cfg
+    );
+
+    let mut custom = DaemonConfig {
+        default_profile: AppProfile::AutoEn,
+        browser_safe_strategy: BrowserSafeStrategy::ShiftLeft,
+        restore_double_tone_undo: true,
+        auto_en_apps: vec!["kitty".to_string(), "steam_app_*".to_string()],
+        browser_safe_apps: vec!["helium".to_string()],
+        standard_vi_apps: vec!["org.telegram.desktop".to_string()],
+        macros: Default::default(),
+    };
+    custom.macros.insert("vn".to_string(), "Việt Nam".to_string());
+    custom.macros.insert("dc".to_string(), "được".to_string());
+    custom.macros.insert("ko".to_string(), "không".to_string());
+
+    let toml_a = serialize_config(&custom).expect("serialize custom config 1");
+    let toml_b = serialize_config(&custom).expect("serialize custom config 2");
+    assert_eq!(toml_a, toml_b);
+
+    let dc_pos = toml_a.find("dc = ").expect("macro dc");
+    let ko_pos = toml_a.find("ko = ").expect("macro ko");
+    let vn_pos = toml_a.find("vn = ").expect("macro vn");
+    assert!(dc_pos < ko_pos && ko_pos < vn_pos);
+
+    assert_eq!(
+        parse_config_str(&toml_a).expect("round-trip custom config"),
+        custom
+    );
+}
+
+#[test]
+fn save_config_atomic_creates_dirs_overwrites_and_leaves_no_temp_files() {
+    let root = unique_temp_path("atomic-cfg", "dir");
+    let cfg_path = root.join("nested").join("config.toml");
+
+    let mut first = DaemonConfig::default();
+    first.restore_double_tone_undo = true;
+    first.macros.insert("ko".to_string(), "không".to_string());
+    save_config_atomic(&cfg_path, &first).expect("save first config");
+    assert_eq!(load_config(Some(&cfg_path)).expect("load first"), first);
+
+    let mut second = first.clone();
+    second.browser_safe_strategy = BrowserSafeStrategy::ShiftLeft;
+    second.set_app_profile("helium", AppProfile::StandardVi);
+    save_config_atomic(&cfg_path, &second).expect("overwrite config atomically");
+    assert_eq!(load_config(Some(&cfg_path)).expect("load second"), second);
+
+    let parent = cfg_path.parent().expect("config parent");
+    let entries: Vec<String> = fs::read_dir(parent)
+        .expect("read config dir")
+        .map(|entry| entry.expect("dir entry").file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries, vec!["config.toml".to_string()]);
+
+    let dir_target = root.join("as-dir");
+    fs::create_dir_all(&dir_target).expect("create target directory");
+    let err = save_config_atomic(&dir_target, &second);
+    assert!(matches!(err, Err(ConfigError::Io(_))));
+    let root_entries: Vec<String> = fs::read_dir(&root)
+        .expect("read root dir")
+        .map(|entry| entry.expect("root entry").file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        root_entries.iter().all(|name| !name.contains(".tmp.")),
+        "leftover temp files after failed atomic save: {root_entries:?}"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn daemon_config_and_window_context_set_app_profile_updates_lists_and_open_windows() {
+    let mut cfg = DaemonConfig::default();
+    assert!(!cfg.set_app_profile("", AppProfile::AutoEn));
+    assert!(!cfg.set_app_profile("   \t ", AppProfile::StandardVi));
+
+    assert!(cfg.set_app_profile("  KITTY  ", AppProfile::BrowserSafe));
+    assert_eq!(cfg.profile_for_app("kitty"), AppProfile::BrowserSafe);
+    assert!(
+        cfg.auto_en_apps
+            .iter()
+            .all(|entry| !entry.eq_ignore_ascii_case("kitty"))
+    );
+    assert!(cfg.browser_safe_apps.iter().any(|entry| entry == "KITTY"));
+
+    assert!(cfg.set_app_profile("kitty", AppProfile::StandardVi));
+    assert_eq!(cfg.profile_for_app("kitty"), AppProfile::StandardVi);
+    assert!(
+        cfg.browser_safe_apps
+            .iter()
+            .all(|entry| !entry.eq_ignore_ascii_case("kitty"))
+    );
+    assert!(cfg.standard_vi_apps.iter().any(|entry| entry == "kitty"));
+
+    assert!(cfg.set_app_profile("steam_app_730", AppProfile::StandardVi));
+    assert_eq!(cfg.profile_for_app("steam_app_730"), AppProfile::StandardVi);
+    assert_eq!(cfg.profile_for_app("steam_app_999"), AppProfile::AutoEn);
+    assert!(cfg.auto_en_apps.iter().any(|entry| entry == "steam_app_*"));
+
+    let mut ctx = WindowContext::new(DaemonConfig::default());
+    ctx.apply_event(NiriEvent::WindowsChanged(vec![
+        NiriWindow {
+            id: WindowId(1),
+            app_id: "helium".to_string(),
+            is_focused: true,
+        },
+        NiriWindow {
+            id: WindowId(2),
+            app_id: "kitty".to_string(),
+            is_focused: false,
+        },
+    ]));
+    assert_eq!(ctx.active_profile(), AppProfile::BrowserSafe);
+    assert_eq!(ctx.active_mode(), InputMode::Vietnamese);
+    assert!(!ctx.restore_double_tone_undo());
+    assert_eq!(ctx.config().default_profile, AppProfile::StandardVi);
+
+    assert!(!ctx.set_app_profile("   ", AppProfile::AutoEn));
+    assert!(!ctx.set_app_profile("helium", AppProfile::BrowserSafe));
+
+    assert_eq!(ctx.toggle_active_mode(), InputMode::English);
+    assert!(!ctx.set_app_profile("helium", AppProfile::BrowserSafe));
+    assert_eq!(ctx.active_mode(), InputMode::English);
+
+    assert!(ctx.set_app_profile("HELIUM", AppProfile::StandardVi));
+    assert_eq!(ctx.active_profile(), AppProfile::StandardVi);
+    assert_eq!(ctx.active_mode(), InputMode::Vietnamese);
+
+    assert!(ctx.set_app_profile("helium", AppProfile::AutoEn));
+    assert_eq!(ctx.active_profile(), AppProfile::AutoEn);
+    assert_eq!(ctx.active_mode(), InputMode::English);
+
+    assert!(ctx.set_app_profile("helium", AppProfile::BrowserSafe));
+    assert_eq!(ctx.active_profile(), AppProfile::BrowserSafe);
+    assert_eq!(ctx.active_mode(), InputMode::Vietnamese);
+
+    assert!(!ctx.set_app_profile("kitty", AppProfile::StandardVi));
+    assert_eq!(ctx.active_profile(), AppProfile::BrowserSafe);
+    ctx.apply_event(NiriEvent::WindowFocusChanged(Some(WindowId(2))));
+    assert_eq!(ctx.active_profile(), AppProfile::StandardVi);
+    assert_eq!(ctx.active_mode(), InputMode::Vietnamese);
+
+    assert!(ctx.set_restore_double_tone_undo(true));
+    assert!(ctx.restore_double_tone_undo());
+    assert!(ctx.config().restore_double_tone_undo);
+    assert!(!ctx.set_restore_double_tone_undo(true));
+    assert!(ctx.set_restore_double_tone_undo(false));
+    assert!(!ctx.restore_double_tone_undo());
+}
+
+#[test]
 fn niri_ipc_json_parser_handles_real_26_04_payloads() {
-    use wayland_im_vtech::context::parse_niri_line;
+    use wayland_vinput::context::parse_niri_line;
 
     assert_eq!(parse_niri_line(r#"{"Ok":"Handled"}"#), None);
     assert_eq!(parse_niri_line(r#"{"Err":"unsupported"}"#), None);
@@ -1456,7 +1628,7 @@ fn cli_daemon_and_no_args_parse_and_validate() {
     assert!(parse_slice(&["daemon", "--duration-secs", "nope"]).is_err());
     assert!(parse_slice(&["daemon", "--bogus"]).is_err());
 
-    let bin = env!("CARGO_BIN_EXE_wayland-im-vtech");
+    let bin = env!("CARGO_BIN_EXE_wayland-vinput");
     let help = ProcessCommand::new(bin)
         .arg("--help")
         .output()

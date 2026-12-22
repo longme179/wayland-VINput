@@ -13,20 +13,23 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
-use wayland_im_vtech::cli::{Command, parse_args};
-use wayland_im_vtech::config::{DaemonConfig, load_config, parse_config_str};
-use wayland_im_vtech::context::{NiriEvent, NiriWindow, WindowContext};
-use wayland_im_vtech::ipc::{
+use wayland_vinput::cli::{Command, parse_args};
+use wayland_vinput::config::{BrowserSafeStrategy, DaemonConfig, load_config, parse_config_str};
+use wayland_vinput::context::{NiriEvent, NiriWindow, WindowContext};
+use wayland_vinput::injector::keymap::lookup_char;
+use wayland_vinput::ipc::{
     IpcCommand, IpcErrorReply, IpcServer, IpcStateEvent, fetch_status, send_command, watch_events,
 };
-use wayland_im_vtech::types::{AppProfile, InputMode, WindowId};
+use wayland_vinput::loop_runner::{DaemonStats, IpcCommandCtx, handle_ipc_command};
+use wayland_vinput::router::InputRouter;
+use wayland_vinput::types::{AppProfile, ModifierMask, WindowId};
 
 static UNIQUE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn unique_temp_path(label: &str, ext: &str) -> PathBuf {
     let seq = UNIQUE_COUNTER.fetch_add(1, Ordering::Relaxed);
     env::temp_dir().join(format!(
-        "wayland-im-vtech-ipc-{label}-{}-{seq}.{ext}",
+        "wayland-vinput-ipc-{label}-{}-{seq}.{ext}",
         std::process::id()
     ))
 }
@@ -128,6 +131,8 @@ fn snapshot_on_connect_broadcast_and_broken_pipe_isolation() {
             profile: AppProfile::BrowserSafe,
             app_id: "helium".to_string(),
             window_id: Some(12),
+            restore_double_tone_undo: false,
+            browser_safe_strategy: BrowserSafeStrategy::SpaceBackspace,
         }
     );
 
@@ -204,25 +209,67 @@ fn drain_client_commands_parses_all_variants_and_handles_malformed_and_oversized
 
     client
         .write_all(
-            b"gle\"}\n{\"cmd\":\"set_enabled\",\"enabled\":false}\n{\"cmd\":\"set_enabled\",\"enabled\":true}\n{\"cmd\":\"get_state\"}\n{\"cmd\":\"reload_config\"}\n{\"cmd\":\"bogus\"}\nnot-json\n\n",
+            b"gle\"}\n{\"cmd\":\"set_enabled\",\"enabled\":false}\n{\"cmd\":\"set_enabled\",\"enabled\":true}\n{\"cmd\":\"get_state\"}\n{\"cmd\":\"reload_config\"}\n{\"cmd\":\"set_app_profile\",\"app_id\":\"helium\",\"profile\":\"standard-vi\",\"persist\":true}\n{\"cmd\":\"set_app_profile\",\"app_id\":\"kitty\",\"profile\":\"browser-safe\"}\n{\"cmd\":\"set_restore_double_tone_undo\",\"enabled\":true,\"persist\":true}\n{\"cmd\":\"set_restore_double_tone_undo\",\"enabled\":false}\n{\"cmd\":\"bogus\"}\nnot-json\n\n",
         )
         .expect("write command batch");
     client.flush().expect("flush command batch");
 
     let deadline = Instant::now() + Duration::from_secs(2);
-    while cmds.len() < 7 && Instant::now() < deadline {
+    while cmds.len() < 11 && Instant::now() < deadline {
         server.drain_client_commands(fd, false, &mut cmds);
         thread::sleep(Duration::from_millis(5));
     }
 
-    assert_eq!(cmds.len(), 7);
+    assert_eq!(cmds.len(), 11);
     assert_eq!(cmds[0], (fd, Ok(IpcCommand::Toggle)));
     assert_eq!(cmds[1], (fd, Ok(IpcCommand::SetEnabled { enabled: false })));
     assert_eq!(cmds[2], (fd, Ok(IpcCommand::SetEnabled { enabled: true })));
     assert_eq!(cmds[3], (fd, Ok(IpcCommand::GetState)));
     assert_eq!(cmds[4], (fd, Ok(IpcCommand::ReloadConfig)));
-    assert!(cmds[5].1.is_err());
-    assert!(cmds[6].1.is_err());
+    assert_eq!(
+        cmds[5],
+        (
+            fd,
+            Ok(IpcCommand::SetAppProfile {
+                app_id: "helium".to_string(),
+                profile: AppProfile::StandardVi,
+                persist: true,
+            })
+        )
+    );
+    assert_eq!(
+        cmds[6],
+        (
+            fd,
+            Ok(IpcCommand::SetAppProfile {
+                app_id: "kitty".to_string(),
+                profile: AppProfile::BrowserSafe,
+                persist: false,
+            })
+        )
+    );
+    assert_eq!(
+        cmds[7],
+        (
+            fd,
+            Ok(IpcCommand::SetRestoreDoubleToneUndo {
+                enabled: true,
+                persist: true,
+            })
+        )
+    );
+    assert_eq!(
+        cmds[8],
+        (
+            fd,
+            Ok(IpcCommand::SetRestoreDoubleToneUndo {
+                enabled: false,
+                persist: false,
+            })
+        )
+    );
+    assert!(cmds[9].1.is_err());
+    assert!(cmds[10].1.is_err());
 
     let err_reply = IpcErrorReply::new("invalid command");
     let err_json = serde_json::to_string(&err_reply).expect("serialize error reply");
@@ -277,7 +324,11 @@ fn client_helpers_and_cli_binary_end_to_end() {
     let (ready_tx, ready_rx) = mpsc::channel();
     let server_thread = thread::spawn(move || {
         let cfg = load_config(Some(&cfg_srv)).expect("load temp config");
+        let macros = cfg.macro_table();
+        let restore_double_tone_undo = cfg.restore_double_tone_undo;
         let mut ctx = WindowContext::new(cfg);
+        let mut router = InputRouter::with_options(macros, restore_double_tone_undo);
+        let mut stats = DaemonStats::default();
         ctx.apply_event(NiriEvent::WindowOpenedOrChanged(NiriWindow {
             id: WindowId(7),
             app_id: "helium".to_string(),
@@ -331,66 +382,16 @@ fn client_helpers_and_cli_binary_end_to_end() {
             for &(fd, dead_hint) in &ready_clients {
                 cmds.clear();
                 server.drain_client_commands(fd, dead_hint, &mut cmds);
+                let mut cmd_ctx = IpcCommandCtx {
+                    config_path: Some(cfg_srv.as_path()),
+                    context: &mut ctx,
+                    router: &mut router,
+                    ipc_server: &mut server,
+                    last_ipc_state: &mut last_state,
+                    stats: &mut stats,
+                };
                 for (client_fd, cmd_res) in cmds.drain(..) {
-                    match cmd_res {
-                        Ok(IpcCommand::GetState) => {
-                            let line = serde_json::to_string(&last_state).expect("encode state");
-                            server.send_to(client_fd, &line);
-                        }
-                        Ok(IpcCommand::Toggle) => {
-                            ctx.toggle_active_mode();
-                            let current = IpcStateEvent::from_context(&ctx);
-                            if current != last_state {
-                                last_state = current;
-                                server.broadcast(&last_state);
-                            } else {
-                                let line =
-                                    serde_json::to_string(&last_state).expect("encode state");
-                                server.send_to(client_fd, &line);
-                            }
-                        }
-                        Ok(IpcCommand::SetEnabled { enabled }) => {
-                            let mode = if enabled {
-                                InputMode::Vietnamese
-                            } else {
-                                InputMode::English
-                            };
-                            ctx.set_active_mode(mode);
-                            let current = IpcStateEvent::from_context(&ctx);
-                            if current != last_state {
-                                last_state = current;
-                                server.broadcast(&last_state);
-                            } else {
-                                let line =
-                                    serde_json::to_string(&last_state).expect("encode state");
-                                server.send_to(client_fd, &line);
-                            }
-                        }
-                        Ok(IpcCommand::ReloadConfig) => match load_config(Some(&cfg_srv)) {
-                            Ok(new_cfg) => {
-                                ctx.reload_config(new_cfg);
-                                let current = IpcStateEvent::from_context(&ctx);
-                                if current != last_state {
-                                    last_state = current;
-                                    server.broadcast(&last_state);
-                                } else {
-                                    let line =
-                                        serde_json::to_string(&last_state).expect("encode state");
-                                    server.send_to(client_fd, &line);
-                                }
-                            }
-                            Err(err) => {
-                                let reply = IpcErrorReply::new(err.to_string());
-                                let line = serde_json::to_string(&reply).expect("encode error");
-                                server.send_to(client_fd, &line);
-                            }
-                        },
-                        Err(msg) => {
-                            let reply = IpcErrorReply::new(msg);
-                            let line = serde_json::to_string(&reply).expect("encode error");
-                            server.send_to(client_fd, &line);
-                        }
-                    }
+                    handle_ipc_command(client_fd, cmd_res, &mut cmd_ctx);
                 }
             }
         }
@@ -410,6 +411,8 @@ fn client_helpers_and_cli_binary_end_to_end() {
             profile: AppProfile::BrowserSafe,
             app_id: "helium".to_string(),
             window_id: Some(7),
+            restore_double_tone_undo: false,
+            browser_safe_strategy: BrowserSafeStrategy::SpaceBackspace,
         }
     );
 
@@ -488,11 +491,11 @@ fn client_helpers_and_cli_binary_end_to_end() {
 
     watcher.join().expect("watcher thread");
 
-    let bin = env!("CARGO_BIN_EXE_wayland-im-vtech");
+    let bin = env!("CARGO_BIN_EXE_wayland-vinput");
 
     let out_status = ProcessCommand::new(bin)
         .arg("status")
-        .env("WAYLAND_IM_VTECH_SOCKET", &sock_path)
+        .env("WAYLAND_VINPUT_SOCKET", &sock_path)
         .output()
         .expect("run status with env socket");
     assert!(out_status.status.success());
@@ -568,6 +571,346 @@ fn client_helpers_and_cli_binary_end_to_end() {
     stop.store(true, Ordering::Relaxed);
     server_thread.join().expect("server thread");
     let _ = fs::remove_file(&cfg_path);
+}
+
+#[test]
+fn ipc_set_app_profile_and_restore_double_tone_undo_persist_broadcast_and_rollback_on_io_error() {
+    let dir = unique_temp_path("persist-ipc", "dir");
+    fs::create_dir_all(&dir).expect("create temp dir");
+    let sock_path = dir.join("daemon.sock");
+    let cfg_path = dir.join("config.toml");
+    fs::write(
+        &cfg_path,
+        "default_profile = \"standard-vi\"\nbrowser_safe_strategy = \"shift-left\"\nrestore_double_tone_undo = false\n[profiles]\nauto_en = [\"kitty\"]\nbrowser_safe = [\"helium\"]\nstandard_vi = []\n[macros]\nko = \"không\"\n",
+    )
+    .expect("write initial config");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let sock_srv = sock_path.clone();
+    let cfg_srv = cfg_path.clone();
+    let (ready_tx, ready_rx) = mpsc::channel();
+
+    let server_thread = thread::spawn(move || {
+        let cfg = load_config(Some(&cfg_srv)).expect("load initial config");
+        let macros = cfg.macro_table();
+        let restore_double_tone_undo = cfg.restore_double_tone_undo;
+        let mut ctx = WindowContext::new(cfg);
+        let mut router = InputRouter::with_options(macros, restore_double_tone_undo);
+        let mut stats = DaemonStats::default();
+        ctx.apply_event(NiriEvent::WindowOpenedOrChanged(NiriWindow {
+            id: WindowId(42),
+            app_id: "helium".to_string(),
+            is_focused: true,
+        }));
+
+        let key_a = lookup_char('a').expect("key a").evdev_code;
+        let mut ops = Vec::new();
+        router.handle_key(
+            key_a,
+            1,
+            ModifierMask::NONE,
+            ctx.active_mode(),
+            ctx.active_profile(),
+            &mut ops,
+        );
+        router.handle_key(
+            key_a,
+            0,
+            ModifierMask::NONE,
+            ctx.active_mode(),
+            ctx.active_profile(),
+            &mut ops,
+        );
+        assert!(router.is_composing());
+
+        let mut last_state = IpcStateEvent::from_context(&ctx);
+        let mut server = IpcServer::bind(sock_srv).expect("bind persist test server");
+        ready_tx.send(()).expect("signal server ready");
+
+        let mut ready_clients: Vec<(RawFd, bool)> = Vec::new();
+        let mut cmds: Vec<(RawFd, Result<IpcCommand, String>)> = Vec::new();
+        let dead_flags = PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL;
+        let active_flags = PollFlags::IN | dead_flags;
+        let timeout = Timespec {
+            tv_sec: 0,
+            tv_nsec: 20_000_000,
+        };
+
+        while !stop_srv.load(Ordering::Relaxed) {
+            ready_clients.clear();
+            let accept_ready;
+            {
+                let client_fds: Vec<BorrowedFd<'_>> = server.client_fds().collect();
+                let mut poll_fds = Vec::with_capacity(1 + client_fds.len());
+                poll_fds.push(PollFd::from_borrowed_fd(
+                    server.listener_fd(),
+                    PollFlags::IN,
+                ));
+                for &fd in &client_fds {
+                    poll_fds.push(PollFd::from_borrowed_fd(fd, PollFlags::IN));
+                }
+                match poll(&mut poll_fds, Some(&timeout)) {
+                    Ok(0) => continue,
+                    Ok(_) => {}
+                    Err(_) => continue,
+                }
+                accept_ready = poll_fds[0].revents().contains(PollFlags::IN);
+                for (offset, pfd) in poll_fds[1..].iter().enumerate() {
+                    let revents = pfd.revents();
+                    if revents.intersects(active_flags) {
+                        ready_clients
+                            .push((client_fds[offset].as_raw_fd(), revents.intersects(dead_flags)));
+                    }
+                }
+            }
+
+            if accept_ready {
+                server.accept_ready(&last_state);
+            }
+
+            for &(fd, dead_hint) in &ready_clients {
+                cmds.clear();
+                server.drain_client_commands(fd, dead_hint, &mut cmds);
+                let mut cmd_ctx = IpcCommandCtx {
+                    config_path: Some(cfg_srv.as_path()),
+                    context: &mut ctx,
+                    router: &mut router,
+                    ipc_server: &mut server,
+                    last_ipc_state: &mut last_state,
+                    stats: &mut stats,
+                };
+                for (client_fd, cmd_res) in cmds.drain(..) {
+                    handle_ipc_command(client_fd, cmd_res, &mut cmd_ctx);
+                }
+            }
+        }
+
+        (router.is_composing(), router.restore_double_tone_undo())
+    });
+
+    ready_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("server started");
+
+    let (watch_tx, watch_rx) = mpsc::channel();
+    let sock_watch = sock_path.clone();
+    let watcher = thread::spawn(move || {
+        let mut count = 0usize;
+        let _ = watch_events(&sock_watch, |line| {
+            let ev: IpcStateEvent = serde_json::from_str(line).expect("parse watched event");
+            watch_tx.send(ev).expect("send watched event");
+            count += 1;
+            if count >= 5 {
+                return Err(io::Error::new(ErrorKind::BrokenPipe, "done"));
+            }
+            Ok(())
+        });
+    });
+
+    let initial = watch_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("initial snapshot");
+    assert_eq!(
+        initial,
+        IpcStateEvent {
+            enabled: true,
+            mode: "telex".to_string(),
+            profile: AppProfile::BrowserSafe,
+            app_id: "helium".to_string(),
+            window_id: Some(42),
+            restore_double_tone_undo: false,
+            browser_safe_strategy: BrowserSafeStrategy::ShiftLeft,
+        }
+    );
+
+    let empty_err: IpcErrorReply = serde_json::from_str(
+        &send_command(
+            &sock_path,
+            &IpcCommand::SetAppProfile {
+                app_id: "   ".to_string(),
+                profile: AppProfile::AutoEn,
+                persist: true,
+            },
+        )
+        .expect("send empty app_id"),
+    )
+    .expect("parse empty app_id error");
+    assert!(!empty_err.ok);
+    assert!(!empty_err.error.is_empty());
+
+    let non_persisted: IpcStateEvent = serde_json::from_str(
+        &send_command(
+            &sock_path,
+            &IpcCommand::SetAppProfile {
+                app_id: "helium".to_string(),
+                profile: AppProfile::AutoEn,
+                persist: false,
+            },
+        )
+        .expect("set_app_profile non-persisted"),
+    )
+    .expect("parse non-persisted reply");
+    assert_eq!(non_persisted.profile, AppProfile::AutoEn);
+    assert!(!non_persisted.enabled);
+    assert_eq!(
+        watch_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("watch non-persisted broadcast"),
+        non_persisted
+    );
+    assert_eq!(
+        load_config(Some(&cfg_path))
+            .expect("config unchanged on disk")
+            .profile_for_app("helium"),
+        AppProfile::BrowserSafe
+    );
+
+    let persisted: IpcStateEvent = serde_json::from_str(
+        &send_command(
+            &sock_path,
+            &IpcCommand::SetAppProfile {
+                app_id: "helium".to_string(),
+                profile: AppProfile::StandardVi,
+                persist: true,
+            },
+        )
+        .expect("set_app_profile persisted"),
+    )
+    .expect("parse persisted reply");
+    assert_eq!(persisted.profile, AppProfile::StandardVi);
+    assert!(persisted.enabled);
+    assert_eq!(
+        watch_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("watch persisted broadcast"),
+        persisted
+    );
+    let saved_cfg = load_config(Some(&cfg_path)).expect("load persisted config");
+    assert_eq!(saved_cfg.profile_for_app("helium"), AppProfile::StandardVi);
+    assert_eq!(saved_cfg.browser_safe_strategy, BrowserSafeStrategy::ShiftLeft);
+    assert_eq!(saved_cfg.macros.get("ko").map(String::as_str), Some("không"));
+
+    let undo_on: IpcStateEvent = serde_json::from_str(
+        &send_command(
+            &sock_path,
+            &IpcCommand::SetRestoreDoubleToneUndo {
+                enabled: true,
+                persist: true,
+            },
+        )
+        .expect("enable restore_double_tone_undo"),
+    )
+    .expect("parse restore_double_tone_undo on");
+    assert!(undo_on.restore_double_tone_undo);
+    assert_eq!(
+        watch_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("watch undo on broadcast"),
+        undo_on
+    );
+    assert!(
+        load_config(Some(&cfg_path))
+            .expect("load persisted restore_double_tone_undo")
+            .restore_double_tone_undo
+    );
+
+    let undo_off: IpcStateEvent = serde_json::from_str(
+        &send_command(
+            &sock_path,
+            &IpcCommand::SetRestoreDoubleToneUndo {
+                enabled: false,
+                persist: false,
+            },
+        )
+        .expect("disable restore_double_tone_undo non-persisted"),
+    )
+    .expect("parse restore_double_tone_undo off");
+    assert!(!undo_off.restore_double_tone_undo);
+    assert_eq!(
+        watch_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("watch undo off broadcast"),
+        undo_off
+    );
+    assert!(
+        load_config(Some(&cfg_path))
+            .expect("disk still has restore_double_tone_undo=true")
+            .restore_double_tone_undo
+    );
+
+    watcher.join().expect("watcher thread");
+    stop.store(true, Ordering::Relaxed);
+    let (still_composing, router_undo_flag) = server_thread.join().expect("server thread");
+    assert!(!still_composing, "active profile change must flush router");
+    assert!(!router_undo_flag);
+
+    let fail_sock = dir.join("fail.sock");
+    let fail_cfg_dir = dir.join("unwritable-dir");
+    fs::create_dir_all(&fail_cfg_dir).expect("create dir at config path");
+    let mut ctx = WindowContext::new(DaemonConfig::default());
+    ctx.apply_event(NiriEvent::WindowOpenedOrChanged(NiriWindow {
+        id: WindowId(8),
+        app_id: "helium".to_string(),
+        is_focused: true,
+    }));
+    let mut router = InputRouter::with_options(ctx.config().macro_table(), false);
+    let mut stats = DaemonStats::default();
+    let mut last_state = IpcStateEvent::from_context(&ctx);
+    let mut server = IpcServer::bind(fail_sock.clone()).expect("bind fail server");
+
+    let client = UnixStream::connect(&fail_sock).expect("connect fail client");
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("set timeout");
+    wait_for_client_fds(&mut server, &last_state, 1);
+    let mut reader = BufReader::new(client);
+    assert_eq!(read_json_line::<IpcStateEvent>(&mut reader), last_state);
+
+    let fd = server
+        .client_fds()
+        .next()
+        .expect("client fd")
+        .as_raw_fd();
+    {
+        let mut cmd_ctx = IpcCommandCtx {
+            config_path: Some(fail_cfg_dir.as_path()),
+            context: &mut ctx,
+            router: &mut router,
+            ipc_server: &mut server,
+            last_ipc_state: &mut last_state,
+            stats: &mut stats,
+        };
+        handle_ipc_command(
+            fd,
+            Ok(IpcCommand::SetAppProfile {
+                app_id: "helium".to_string(),
+                profile: AppProfile::AutoEn,
+                persist: true,
+            }),
+            &mut cmd_ctx,
+        );
+        handle_ipc_command(
+            fd,
+            Ok(IpcCommand::SetRestoreDoubleToneUndo {
+                enabled: true,
+                persist: true,
+            }),
+            &mut cmd_ctx,
+        );
+    }
+
+    let profile_err: IpcErrorReply = read_json_line(&mut reader);
+    let undo_err: IpcErrorReply = read_json_line(&mut reader);
+    assert!(!profile_err.ok);
+    assert!(!undo_err.ok);
+    assert_eq!(ctx.active_profile(), AppProfile::BrowserSafe);
+    assert!(!ctx.restore_double_tone_undo());
+    assert!(!router.restore_double_tone_undo());
+
+    drop(reader);
+    drop(server);
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -647,7 +990,7 @@ fn cli_parses_all_ipc_subcommands_and_rejects_invalid_flags() {
         assert!(parse_slice(&[subcmd, "--bogus"]).is_err());
     }
 
-    let bin = env!("CARGO_BIN_EXE_wayland-im-vtech");
+    let bin = env!("CARGO_BIN_EXE_wayland-vinput");
     let help = ProcessCommand::new(bin)
         .arg("--help")
         .output()
@@ -681,15 +1024,15 @@ fn example_config_parses_cleanly() {
 
 #[test]
 fn socket_path_resolution_honors_env_xdg_and_tmp_fallback() {
-    let bin = env!("CARGO_BIN_EXE_wayland-im-vtech");
+    let bin = env!("CARGO_BIN_EXE_wayland-vinput");
 
     let xdg_dir = unique_temp_path("xdg-runtime", "dir");
     fs::create_dir_all(&xdg_dir).expect("create temp xdg dir");
-    let expected_xdg_sock = xdg_dir.join("wayland-im-vtech.sock");
+    let expected_xdg_sock = xdg_dir.join("wayland-vinput.sock");
 
     let out_xdg = ProcessCommand::new(bin)
         .arg("status")
-        .env("WAYLAND_IM_VTECH_SOCKET", "")
+        .env("WAYLAND_VINPUT_SOCKET", "")
         .env("XDG_RUNTIME_DIR", &xdg_dir)
         .output()
         .expect("run status with XDG_RUNTIME_DIR");
@@ -702,11 +1045,11 @@ fn socket_path_resolution_honors_env_xdg_and_tmp_fallback() {
     let _ = fs::remove_dir_all(&xdg_dir);
 
     let uid = unsafe { libc::geteuid() };
-    let expected_tmp_sock = format!("/tmp/wayland-im-vtech-{uid}.sock");
+    let expected_tmp_sock = format!("/tmp/wayland-vinput-{uid}.sock");
     if fs::symlink_metadata(&expected_tmp_sock).is_err() {
         let out_tmp = ProcessCommand::new(bin)
             .arg("status")
-            .env("WAYLAND_IM_VTECH_SOCKET", "")
+            .env("WAYLAND_VINPUT_SOCKET", "")
             .env("XDG_RUNTIME_DIR", "")
             .output()
             .expect("run status with tmp fallback");

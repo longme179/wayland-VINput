@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::config::BrowserSafeStrategy;
 use crate::context::WindowContext;
 use crate::types::{AppProfile, InputMode};
 
@@ -18,7 +19,7 @@ const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(2);
 const SOCKET_MODE: u32 = 0o600;
 
 pub fn default_socket_path() -> PathBuf {
-    if let Some(raw) = env::var_os("WAYLAND_IM_VTECH_SOCKET")
+    if let Some(raw) = env::var_os("WAYLAND_VINPUT_SOCKET")
         && !raw.is_empty()
     {
         return PathBuf::from(raw);
@@ -26,10 +27,10 @@ pub fn default_socket_path() -> PathBuf {
     if let Some(runtime_dir) = env::var_os("XDG_RUNTIME_DIR")
         && !runtime_dir.is_empty()
     {
-        return PathBuf::from(runtime_dir).join("wayland-im-vtech.sock");
+        return PathBuf::from(runtime_dir).join("wayland-vinput.sock");
     }
     let uid = unsafe { libc::geteuid() };
-    PathBuf::from(format!("/tmp/wayland-im-vtech-{uid}.sock"))
+    PathBuf::from(format!("/tmp/wayland-vinput-{uid}.sock"))
 }
 
 pub fn ignore_sigpipe() {
@@ -45,6 +46,8 @@ pub struct IpcStateEvent {
     pub profile: AppProfile,
     pub app_id: String,
     pub window_id: Option<u64>,
+    pub restore_double_tone_undo: bool,
+    pub browser_safe_strategy: BrowserSafeStrategy,
 }
 
 impl IpcStateEvent {
@@ -55,6 +58,8 @@ impl IpcStateEvent {
             profile: ctx.active_profile(),
             app_id: ctx.active_app_id().to_string(),
             window_id: ctx.active_window_id().map(|w| w.0),
+            restore_double_tone_undo: ctx.restore_double_tone_undo(),
+            browser_safe_strategy: ctx.browser_safe_strategy(),
         }
     }
 }
@@ -63,9 +68,22 @@ impl IpcStateEvent {
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum IpcCommand {
     Toggle,
-    SetEnabled { enabled: bool },
+    SetEnabled {
+        enabled: bool,
+    },
     GetState,
     ReloadConfig,
+    SetAppProfile {
+        app_id: String,
+        profile: AppProfile,
+        #[serde(default)]
+        persist: bool,
+    },
+    SetRestoreDoubleToneUndo {
+        enabled: bool,
+        #[serde(default)]
+        persist: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

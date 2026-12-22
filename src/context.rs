@@ -281,6 +281,40 @@ impl WindowContext {
         self.config.browser_safe_strategy
     }
 
+    pub fn restore_double_tone_undo(&self) -> bool {
+        self.config.restore_double_tone_undo
+    }
+
+    pub fn config(&self) -> &DaemonConfig {
+        &self.config
+    }
+
+    pub fn set_app_profile(&mut self, app_id: &str, profile: AppProfile) -> bool {
+        let trimmed = app_id.trim();
+        if !self.config.set_app_profile(trimmed, profile) {
+            return false;
+        }
+        let prev_profile = self.active_profile();
+        let prev_mode = self.active_mode();
+        for state in self.windows.values_mut() {
+            let new_profile = self.config.profile_for_app(&state.app_id);
+            if new_profile != state.profile {
+                state.profile = new_profile;
+                state.mode = new_profile.default_mode();
+            }
+        }
+        self.active_profile() != prev_profile || self.active_mode() != prev_mode
+    }
+
+    pub fn set_restore_double_tone_undo(&mut self, enabled: bool) -> bool {
+        if self.config.restore_double_tone_undo == enabled {
+            false
+        } else {
+            self.config.restore_double_tone_undo = enabled;
+            true
+        }
+    }
+
     pub fn reload_config(&mut self, config: DaemonConfig) {
         let prev_default = self.config.default_profile;
         self.config = config;

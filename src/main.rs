@@ -5,15 +5,15 @@ use std::process::ExitCode;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use wayland_im_vtech::cli::{Command, parse_args, usage};
-use wayland_im_vtech::engine::{BackspaceOutcome, MacroTable, TelexEngine, TextDiff};
-use wayland_im_vtech::injector::keymap::build_xkb_keymap;
-use wayland_im_vtech::injector::virtual_kb::VirtualKeyboard;
-use wayland_im_vtech::ipc::{
+use wayland_vinput::cli::{Command, parse_args, usage};
+use wayland_vinput::engine::{BackspaceOutcome, MacroTable, TelexEngine, TextDiff};
+use wayland_vinput::injector::keymap::build_xkb_keymap;
+use wayland_vinput::injector::virtual_kb::VirtualKeyboard;
+use wayland_vinput::ipc::{
     IpcCommand, IpcErrorReply, default_socket_path, fetch_status, ignore_sigpipe, send_command,
     watch_events,
 };
-use wayland_im_vtech::loop_runner::{run_daemon, run_passthrough};
+use wayland_vinput::loop_runner::{run_daemon, run_passthrough};
 
 const BENCH_WORD: &str = "tưởng";
 

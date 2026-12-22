@@ -13,7 +13,7 @@ use evdev::{AttributeSet, BusType, Device, EventType, InputEvent, InputId, KeyCo
 use inotify::{EventMask, Inotify, WatchMask};
 use rustix::fs::OFlags;
 
-pub const VIRTUAL_DEVICE_NAME: &str = "wayland-im-vtech-passthrough";
+pub const VIRTUAL_DEVICE_NAME: &str = "wayland-vinput-passthrough";
 pub const IGNORED_DEVICE_NAMES: &[&str] = &[VIRTUAL_DEVICE_NAME, "Lotus-Uinput-Server"];
 
 const DEV_INPUT_DIR: &str = "/dev/input";

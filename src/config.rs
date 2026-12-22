@@ -1,14 +1,18 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::fmt;
-use std::fs;
-use std::io::{self, ErrorKind};
+use std::fs::{self, OpenOptions};
+use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use crate::engine::MacroTable;
 use crate::types::AppProfile;
+
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 const DEFAULT_AUTO_EN_APPS: &[&str] = &[
     "kitty",
@@ -101,19 +105,41 @@ impl DaemonConfig {
         }
         table
     }
+
+    pub fn set_app_profile(&mut self, app_id: &str, profile: AppProfile) -> bool {
+        let trimmed = app_id.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        for list in [
+            &mut self.auto_en_apps,
+            &mut self.browser_safe_apps,
+            &mut self.standard_vi_apps,
+        ] {
+            list.retain(|entry| !equals_ignore_case(entry, trimmed));
+        }
+        match profile {
+            AppProfile::AutoEn => self.auto_en_apps.push(trimmed.to_string()),
+            AppProfile::BrowserSafe => self.browser_safe_apps.push(trimmed.to_string()),
+            AppProfile::StandardVi => self.standard_vi_apps.push(trimmed.to_string()),
+        }
+        true
+    }
 }
 
 #[derive(Debug)]
 pub enum ConfigError {
     Io(io::Error),
     Parse(toml::de::Error),
+    Serialize(toml::ser::Error),
 }
 
 impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io(err) => write!(f, "failed to read config file: {err}"),
+            Self::Io(err) => write!(f, "config file I/O error: {err}"),
             Self::Parse(err) => write!(f, "failed to parse config TOML: {err}"),
+            Self::Serialize(err) => write!(f, "failed to serialize config TOML: {err}"),
         }
     }
 }
@@ -123,6 +149,7 @@ impl std::error::Error for ConfigError {
         match self {
             Self::Io(err) => Some(err),
             Self::Parse(err) => Some(err),
+            Self::Serialize(err) => Some(err),
         }
     }
 }
@@ -143,17 +170,96 @@ struct RawProfiles {
     standard_vi: Option<Vec<String>>,
 }
 
+#[derive(Serialize)]
+struct SerializableConfig<'a> {
+    default_profile: AppProfile,
+    browser_safe_strategy: BrowserSafeStrategy,
+    restore_double_tone_undo: bool,
+    profiles: SerializableProfiles<'a>,
+    macros: BTreeMap<&'a str, &'a str>,
+}
+
+#[derive(Serialize)]
+struct SerializableProfiles<'a> {
+    auto_en: &'a [String],
+    browser_safe: &'a [String],
+    standard_vi: &'a [String],
+}
+
 pub fn default_config_path() -> Option<PathBuf> {
     if let Some(xdg) = env::var_os("XDG_CONFIG_HOME")
         && !xdg.is_empty()
     {
-        return Some(PathBuf::from(xdg).join("wayland-im-vtech/config.toml"));
+        return Some(PathBuf::from(xdg).join("wayland-vinput/config.toml"));
     }
     let home = env::var_os("HOME")?;
     if home.is_empty() {
         return None;
     }
-    Some(PathBuf::from(home).join(".config/wayland-im-vtech/config.toml"))
+    Some(PathBuf::from(home).join(".config/wayland-vinput/config.toml"))
+}
+
+pub fn serialize_config(cfg: &DaemonConfig) -> Result<String, ConfigError> {
+    let macros: BTreeMap<&str, &str> = cfg
+        .macros
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let dto = SerializableConfig {
+        default_profile: cfg.default_profile,
+        browser_safe_strategy: cfg.browser_safe_strategy,
+        restore_double_tone_undo: cfg.restore_double_tone_undo,
+        profiles: SerializableProfiles {
+            auto_en: &cfg.auto_en_apps,
+            browser_safe: &cfg.browser_safe_apps,
+            standard_vi: &cfg.standard_vi_apps,
+        },
+        macros,
+    };
+    toml::to_string_pretty(&dto).map_err(ConfigError::Serialize)
+}
+
+pub fn save_config_atomic(path: &Path, cfg: &DaemonConfig) -> Result<(), ConfigError> {
+    let serialized = serialize_config(cfg)?;
+    let file_name = path.file_name().ok_or_else(|| {
+        ConfigError::Io(io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("invalid config file path: {}", path.display()),
+        ))
+    })?;
+    let parent = match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => {
+            fs::create_dir_all(dir).map_err(ConfigError::Io)?;
+            dir
+        }
+        _ => Path::new("."),
+    };
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut tmp_name = file_name.to_os_string();
+    tmp_name.push(format!(".tmp.{}.{nanos}.{seq}", std::process::id()));
+    let tmp_path = parent.join(tmp_name);
+
+    let write_res = (|| -> io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(serialized.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(ConfigError::Io(err));
+    }
+
+    Ok(())
 }
 
 pub fn parse_config_str(raw: &str) -> Result<DaemonConfig, ConfigError> {
@@ -210,6 +316,14 @@ fn matches_any(patterns: &[String], app_id: &str) -> bool {
         .any(|pattern| matches_app_pattern(pattern, app_id))
 }
 
+fn equals_ignore_case(a: &str, b: &str) -> bool {
+    if a.is_ascii() && b.is_ascii() {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a.to_lowercase() == b.to_lowercase()
+    }
+}
+
 fn matches_app_pattern(pattern: &str, app_id: &str) -> bool {
     if let Some(prefix) = pattern.strip_suffix('*') {
         if prefix.is_ascii() {
@@ -219,9 +333,7 @@ fn matches_app_pattern(pattern: &str, app_id: &str) -> bool {
         } else {
             app_id.to_lowercase().starts_with(&prefix.to_lowercase())
         }
-    } else if pattern.is_ascii() {
-        app_id.eq_ignore_ascii_case(pattern)
     } else {
-        app_id.to_lowercase() == pattern.to_lowercase()
+        equals_ignore_case(pattern, app_id)
     }
 }

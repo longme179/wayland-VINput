@@ -3,11 +3,11 @@ use std::fs::File;
 use std::io::Read;
 use std::process::Command;
 
-use wayland_im_vtech::injector::keymap::{
+use wayland_vinput::injector::keymap::{
     EVDEV_ENTER, EVDEV_SPACE, EVDEV_TAB, KeySpec, LevelShift, VI_ENTRIES, XKB_KEYCODE_OFFSET,
     build_xkb_keymap, lookup_char, write_keymap_memfd,
 };
-use wayland_im_vtech::types::{AppProfile, InputMode, ModifierMask, WindowId};
+use wayland_vinput::types::{AppProfile, InputMode, ModifierMask, WindowId};
 
 const EXPECTED_VI_LOWER: &str =
     "àáảãạăằắẳẵặâầấẩẫậèéẻẽẹêềếểễệìíỉĩịòóỏõọôồốổỗộơờớởỡợùúủũụưừứửữựỳýỷỹỵđ";
@@ -193,7 +193,7 @@ fn xkb_keymap_and_memfd_match_contract() {
 
 #[test]
 fn cli_dump_xkb_help_and_errors_work() {
-    let bin = env!("CARGO_BIN_EXE_wayland-im-vtech");
+    let bin = env!("CARGO_BIN_EXE_wayland-vinput");
 
     let dump = Command::new(bin)
         .arg("--dump-xkb")

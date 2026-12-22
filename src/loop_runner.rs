@@ -2,14 +2,14 @@ use std::env;
 use std::io::{self, ErrorKind};
 use std::mem::{size_of, zeroed};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
 
-use crate::config::load_config;
+use crate::config::{default_config_path, load_config, save_config_atomic};
 use crate::context::{NiriEvent, NiriIpc, WindowContext};
 use crate::hotkey::{HotkeyOutcome, HotkeyTracker};
 use crate::injector::virtual_kb::{InjectorError, VirtualKeyboard};
@@ -338,16 +338,25 @@ fn send_ipc_error(ipc_server: &mut IpcServer, fd: RawFd, error: String) {
     }
 }
 
-struct IpcCommandCtx<'a> {
-    config_path: Option<&'a Path>,
-    context: &'a mut WindowContext,
-    router: &'a mut InputRouter,
-    ipc_server: &'a mut IpcServer,
-    last_ipc_state: &'a mut IpcStateEvent,
-    stats: &'a mut DaemonStats,
+fn resolve_persist_config_path(config_path: Option<&Path>) -> Result<PathBuf, String> {
+    config_path
+        .map(Path::to_path_buf)
+        .or_else(default_config_path)
+        .ok_or_else(|| {
+            "cannot resolve config file path (XDG_CONFIG_HOME and HOME unset)".to_string()
+        })
 }
 
-fn handle_ipc_command(
+pub struct IpcCommandCtx<'a> {
+    pub config_path: Option<&'a Path>,
+    pub context: &'a mut WindowContext,
+    pub router: &'a mut InputRouter,
+    pub ipc_server: &'a mut IpcServer,
+    pub last_ipc_state: &'a mut IpcStateEvent,
+    pub stats: &'a mut DaemonStats,
+}
+
+pub fn handle_ipc_command(
     fd: RawFd,
     cmd_res: Result<IpcCommand, String>,
     ctx: &mut IpcCommandCtx<'_>,
@@ -401,6 +410,66 @@ fn handle_ipc_command(
                 send_ipc_error(ctx.ipc_server, fd, msg);
             }
         },
+        Ok(IpcCommand::SetAppProfile {
+            app_id,
+            profile,
+            persist,
+        }) => {
+            let trimmed = app_id.trim();
+            if trimmed.is_empty() {
+                send_ipc_error(ctx.ipc_server, fd, "app_id must not be empty".to_string());
+                return;
+            }
+            if persist {
+                let target_path = match resolve_persist_config_path(ctx.config_path) {
+                    Ok(path) => path,
+                    Err(msg) => {
+                        eprintln!("warning: ipc failed to persist app profile: {msg}");
+                        send_ipc_error(ctx.ipc_server, fd, msg);
+                        return;
+                    }
+                };
+                let mut updated_cfg = ctx.context.config().clone();
+                updated_cfg.set_app_profile(trimmed, profile);
+                if let Err(err) = save_config_atomic(&target_path, &updated_cfg) {
+                    let msg = err.to_string();
+                    eprintln!("warning: ipc failed to persist app profile: {msg}");
+                    send_ipc_error(ctx.ipc_server, fd, msg);
+                    return;
+                }
+            }
+            if ctx.context.set_app_profile(trimmed, profile) {
+                ctx.router.flush();
+            }
+            if !sync_ipc_state(ctx.ipc_server, ctx.context, ctx.last_ipc_state) {
+                send_ipc_state(ctx.ipc_server, fd, ctx.last_ipc_state);
+            }
+        }
+        Ok(IpcCommand::SetRestoreDoubleToneUndo { enabled, persist }) => {
+            if persist {
+                let target_path = match resolve_persist_config_path(ctx.config_path) {
+                    Ok(path) => path,
+                    Err(msg) => {
+                        eprintln!("warning: ipc failed to persist restore_double_tone_undo: {msg}");
+                        send_ipc_error(ctx.ipc_server, fd, msg);
+                        return;
+                    }
+                };
+                let mut updated_cfg = ctx.context.config().clone();
+                updated_cfg.restore_double_tone_undo = enabled;
+                if let Err(err) = save_config_atomic(&target_path, &updated_cfg) {
+                    let msg = err.to_string();
+                    eprintln!("warning: ipc failed to persist restore_double_tone_undo: {msg}");
+                    send_ipc_error(ctx.ipc_server, fd, msg);
+                    return;
+                }
+            }
+            ctx.context.set_restore_double_tone_undo(enabled);
+            ctx.router.set_restore_double_tone_undo(enabled);
+            if !sync_ipc_state(ctx.ipc_server, ctx.context, ctx.last_ipc_state) {
+                send_ipc_state(ctx.ipc_server, fd, ctx.last_ipc_state);
+            }
+        }
         Err(msg) => {
             send_ipc_error(ctx.ipc_server, fd, msg);
         }

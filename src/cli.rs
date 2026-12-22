@@ -50,7 +50,7 @@ pub enum Command {
 }
 
 pub fn usage() -> &'static str {
-    "Usage:\n  wayland-im-vtech [daemon [--config <path>] [--socket <path>] [--stats] [--duration-secs <n>]]\n  wayland-im-vtech status [--socket <path>]\n  wayland-im-vtech toggle [--socket <path>]\n  wayland-im-vtech on [--socket <path>]\n  wayland-im-vtech off [--socket <path>]\n  wayland-im-vtech watch [--socket <path>]\n  wayland-im-vtech reload [--socket <path>]\n  wayland-im-vtech --dump-xkb\n  wayland-im-vtech --poc-type <text> [--delay-ms <ms>] [--backspaces <n>]\n  wayland-im-vtech --bench-vk [--iters <n>] [--delay-ms <ms>]\n  wayland-im-vtech --passthrough-test [--stats] [--duration-secs <n>]\n  wayland-im-vtech --simulate <keystrokes>"
+    "Usage:\n  wayland-vinput [daemon [--config <path>] [--socket <path>] [--stats] [--duration-secs <n>]]\n  wayland-vinput status [--socket <path>]\n  wayland-vinput toggle [--socket <path>]\n  wayland-vinput on [--socket <path>]\n  wayland-vinput off [--socket <path>]\n  wayland-vinput watch [--socket <path>]\n  wayland-vinput reload [--socket <path>]\n  wayland-vinput --dump-xkb\n  wayland-vinput --poc-type <text> [--delay-ms <ms>] [--backspaces <n>]\n  wayland-vinput --bench-vk [--iters <n>] [--delay-ms <ms>]\n  wayland-vinput --passthrough-test [--stats] [--duration-secs <n>]\n  wayland-vinput --simulate <keystrokes>"
 }
 
 fn parse_socket_flag<I>(args: &mut I) -> Result<Option<PathBuf>, String>

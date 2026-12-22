@@ -1,6 +1,6 @@
 [package]
-name = "wayland-im-vtech"
-version = "0.1.0"
+name = "wayland-vinput"
+version = "0.2.0"
 edition = "2024"
 description = "Standalone Wayland Vietnamese Telex input daemon using static XKB virtual keyboard"
 

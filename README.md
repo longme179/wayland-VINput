@@ -1,6 +1,6 @@
-# wayland-im-vtech
+# wayland-vinput
 
-`wayland-im-vtech` is a standalone Vietnamese Telex input daemon for Wayland under Niri. It uses new-style tone placement, such as `hoà`, `uý`, and `tưởng`. It uploads a static `EIGHT_LEVEL` XKB keymap over the `zwp_virtual_keyboard_v1` protocol for Vietnamese text and forwards unmodified keys through a `uinput` passthrough device. It reads focus events from the `NIRI_SOCKET` IPC stream to track separate input modes and profiles per window.
+`wayland-vinput` is a standalone Vietnamese Telex input daemon for Wayland under Niri. It uses new-style tone placement, such as `hoà`, `uý`, and `tưởng`. It uploads a static `EIGHT_LEVEL` XKB keymap over the `zwp_virtual_keyboard_v1` protocol for Vietnamese text and forwards unmodified keys through a `uinput` passthrough device. It reads focus events from the `NIRI_SOCKET` IPC stream to track separate input modes and profiles per window.
 
 ## Build and install
 
@@ -10,7 +10,7 @@ Build the release binary and install it into `~/.local/bin`:
 
 ```sh
 cargo build --release
-install -Dm755 target/release/wayland-im-vtech ~/.local/bin/wayland-im-vtech
+install -Dm755 target/release/wayland-vinput ~/.local/bin/wayland-vinput
 ```
 
 ## Permissions and udev setup
@@ -20,7 +20,7 @@ The daemon reads physical keyboards from `/dev/input/event*` and creates a virtu
 Install the `udev` rule, reload `udev`, and add your user to the `input` group:
 
 ```sh
-sudo install -Dm644 packaging/99-wayland-im-vtech.rules /etc/udev/rules.d/99-wayland-im-vtech.rules
+sudo install -Dm644 packaging/99-wayland-vinput.rules /etc/udev/rules.d/99-wayland-vinput.rules
 sudo udevadm control --reload-rules
 sudo udevadm trigger --sysname-match=uinput
 sudo usermod -aG input "$USER"
@@ -30,15 +30,15 @@ Reboot after `usermod`. A reboot gives your `systemd --user` session manager the
 
 ## Systemd user service
 
-If `fcitx5` is active, stop and disable it before you start `wayland-im-vtech`. Both input methods conflict if they run at the same time.
+If `fcitx5` is active, stop and disable it before you start `wayland-vinput`. Both input methods conflict if they run at the same time.
 
-Install the user unit, disable `fcitx5.service`, and start `wayland-im-vtech.service`:
+Install the user unit, disable `fcitx5.service`, and start `wayland-vinput.service`:
 
 ```sh
-install -Dm644 packaging/wayland-im-vtech.service ~/.config/systemd/user/wayland-im-vtech.service
+install -Dm644 packaging/wayland-vinput.service ~/.config/systemd/user/wayland-vinput.service
 systemctl --user daemon-reload
 systemctl --user disable --now fcitx5.service
-systemctl --user enable --now wayland-im-vtech.service
+systemctl --user enable --now wayland-vinput.service
 ```
 
 If `fcitx5` starts from your compositor config instead of `systemd`, stop the running `fcitx5` process and remove its autostart entry before you run the enable command.
@@ -46,17 +46,17 @@ If `fcitx5` starts from your compositor config instead of `systemd`, stop the ru
 Follow daemon logs with `journalctl`:
 
 ```sh
-journalctl --user -u wayland-im-vtech.service -f
+journalctl --user -u wayland-vinput.service -f
 ```
 
 ## Configuration
 
-By default, the daemon reads `$XDG_CONFIG_HOME/wayland-im-vtech/config.toml`. When `XDG_CONFIG_HOME` is unset or empty, it reads `~/.config/wayland-im-vtech/config.toml`. Pass `--config <path>` to `wayland-im-vtech daemon` to load a different file.
+By default, the daemon reads `$XDG_CONFIG_HOME/wayland-vinput/config.toml`. When `XDG_CONFIG_HOME` is unset or empty, it reads `~/.config/wayland-vinput/config.toml`. Pass `--config <path>` to `wayland-vinput daemon` to load a different file.
 
 Copy `packaging/config.example.toml` to create your config file:
 
 ```sh
-install -Dm644 packaging/config.example.toml ~/.config/wayland-im-vtech/config.toml
+install -Dm644 packaging/config.example.toml ~/.config/wayland-vinput/config.toml
 ```
 
 The configuration file supports these fields:
@@ -69,10 +69,10 @@ The configuration file supports these fields:
 Reload the configuration while the daemon runs:
 
 ```sh
-wayland-im-vtech reload
+wayland-vinput reload
 ```
 
-You can also run `systemctl --user reload wayland-im-vtech.service` or send `SIGHUP` to the daemon process.
+You can also run `systemctl --user reload wayland-vinput.service` or send `SIGHUP` to the daemon process.
 
 ## Hotkeys
 
@@ -85,11 +85,11 @@ The daemon monitors two global hotkeys on grabbed keyboards:
 
 The daemon binds a Unix domain socket with permissions `0600`. It resolves the socket path in this order:
 
-1. `WAYLAND_IM_VTECH_SOCKET` environment variable when set and non-empty.
-2. `$XDG_RUNTIME_DIR/wayland-im-vtech.sock` when `XDG_RUNTIME_DIR` is set and non-empty.
-3. `/tmp/wayland-im-vtech-<uid>.sock`.
+1. `WAYLAND_VINPUT_SOCKET` environment variable when set and non-empty.
+2. `$XDG_RUNTIME_DIR/wayland-vinput.sock` when `XDG_RUNTIME_DIR` is set and non-empty.
+3. `/tmp/wayland-vinput-<uid>.sock`.
 
-Pass `--socket <path>` to `wayland-im-vtech daemon` or any client subcommand to override the resolved path.
+Pass `--socket <path>` to `wayland-vinput daemon` or any client subcommand to override the resolved path.
 
 ### JSONL protocol
 
@@ -118,9 +118,9 @@ Each command returns one state event line to the caller. If a command fails to p
 
 Every client subcommand accepts an optional `--socket <path>` flag and prints JSONL responses to stdout:
 
-- `wayland-im-vtech status` connects, prints the current state event, and exits.
-- `wayland-im-vtech toggle` toggles the active window mode and prints the updated state.
-- `wayland-im-vtech on` sets the active window to Vietnamese and prints the current state.
-- `wayland-im-vtech off` sets the active window to English and prints the current state.
-- `wayland-im-vtech reload` reloads the configuration file and prints the updated state or an error reply.
-- `wayland-im-vtech watch` streams state events to stdout and flushes after every line so Quickshell `Process` consumers receive updates immediately.
+- `wayland-vinput status` connects, prints the current state event, and exits.
+- `wayland-vinput toggle` toggles the active window mode and prints the updated state.
+- `wayland-vinput on` sets the active window to Vietnamese and prints the current state.
+- `wayland-vinput off` sets the active window to English and prints the current state.
+- `wayland-vinput reload` reloads the configuration file and prints the updated state or an error reply.
+- `wayland-vinput watch` streams state events to stdout and flushes after every line so Quickshell `Process` consumers receive updates immediately.

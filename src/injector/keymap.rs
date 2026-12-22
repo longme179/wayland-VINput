@@ -401,7 +401,7 @@ pub fn write_keymap_memfd(keymap: &str) -> io::Result<(OwnedFd, u32)> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "keymap exceeds u32 length"))?;
 
     let fd =
-        memfd_create("wayland-im-vtech-keymap", MemfdFlags::CLOEXEC).map_err(io::Error::from)?;
+        memfd_create("wayland-vinput-keymap", MemfdFlags::CLOEXEC).map_err(io::Error::from)?;
     let mut file = File::from(fd);
     file.write_all(keymap.as_bytes())?;
     file.write_all(&[0])?;

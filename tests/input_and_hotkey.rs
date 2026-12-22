@@ -1,13 +1,13 @@
 use std::process::Command as ProcessCommand;
 
-use wayland_im_vtech::cli::{Command, parse_args};
-use wayland_im_vtech::hotkey::{HotkeyOutcome, HotkeyTracker};
-use wayland_im_vtech::input::{
+use wayland_vinput::cli::{Command, parse_args};
+use wayland_vinput::hotkey::{HotkeyOutcome, HotkeyTracker};
+use wayland_vinput::input::{
     DeviceCapabilities, DeviceRole, IGNORED_DEVICE_NAMES, KeyBitset, VIRTUAL_DEVICE_NAME,
     classify_device, install_panic_ungrab_hook, is_pointer_flush_event,
 };
-use wayland_im_vtech::loop_runner::SignalFd;
-use wayland_im_vtech::types::ModifierMask;
+use wayland_vinput::loop_runner::SignalFd;
+use wayland_vinput::types::ModifierMask;
 
 const EV_SYN: u16 = 0;
 const EV_KEY: u16 = 1;
@@ -98,6 +98,7 @@ fn parse_slice(args: &[&str]) -> Result<Command, String> {
 
 #[test]
 fn host_device_fixtures_classify_accurately() {
+    assert_eq!(VIRTUAL_DEVICE_NAME, "wayland-vinput-passthrough");
     assert!(IGNORED_DEVICE_NAMES.contains(&VIRTUAL_DEVICE_NAME));
     assert!(IGNORED_DEVICE_NAMES.contains(&"Lotus-Uinput-Server"));
 
@@ -555,7 +556,7 @@ fn cli_passthrough_args_parse_and_validate() {
     assert!(parse_slice(&["--passthrough-test", "--duration-secs", "abc"]).is_err());
     assert!(parse_slice(&["--passthrough-test", "--bogus"]).is_err());
 
-    let bin = env!("CARGO_BIN_EXE_wayland-im-vtech");
+    let bin = env!("CARGO_BIN_EXE_wayland-vinput");
     let help = ProcessCommand::new(bin)
         .arg("--help")
         .output()
