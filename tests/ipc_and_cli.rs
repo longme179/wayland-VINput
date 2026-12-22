@@ -978,6 +978,20 @@ fn cli_parses_all_ipc_subcommands_and_rejects_invalid_flags() {
                 socket: Some(PathBuf::from("/tmp/s.sock")),
             },
         ),
+        (
+            "tray",
+            Command::Tray { socket: None },
+            Command::Tray {
+                socket: Some(PathBuf::from("/tmp/s.sock")),
+            },
+        ),
+        (
+            "gui",
+            Command::Gui { socket: None },
+            Command::Gui {
+                socket: Some(PathBuf::from("/tmp/s.sock")),
+            },
+        ),
     ];
 
     for (subcmd, without_sock, with_sock) in cases {
@@ -998,7 +1012,7 @@ fn cli_parses_all_ipc_subcommands_and_rejects_invalid_flags() {
     assert!(help.status.success());
     let help_text = String::from_utf8(help.stdout).expect("UTF-8 help");
     for token in [
-        "--socket", "status", "toggle", "on", "off", "watch", "reload",
+        "--socket", "status", "toggle", "on", "off", "watch", "reload", "tray", "gui",
     ] {
         assert!(help_text.contains(token), "missing {token} in help text");
     }

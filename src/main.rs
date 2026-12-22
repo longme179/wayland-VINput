@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use wayland_vinput::cli::{Command, parse_args, usage};
+use wayland_vinput::cli::{Command, launch_gui, parse_args, usage};
 use wayland_vinput::engine::{BackspaceOutcome, MacroTable, TelexEngine, TextDiff};
 use wayland_vinput::injector::keymap::build_xkb_keymap;
 use wayland_vinput::injector::virtual_kb::VirtualKeyboard;
@@ -14,6 +14,7 @@ use wayland_vinput::ipc::{
     watch_events,
 };
 use wayland_vinput::loop_runner::{run_daemon, run_passthrough};
+use wayland_vinput::tray::run_tray;
 
 const BENCH_WORD: &str = "tưởng";
 
@@ -100,6 +101,8 @@ fn run(cmd: Command) -> Result<(), String> {
             run_ipc_command(socket, &IpcCommand::SetEnabled { enabled: false })
         }
         Command::Reload { socket } => run_ipc_command(socket, &IpcCommand::ReloadConfig),
+        Command::Tray { socket } => run_tray(socket.as_deref()).map_err(|err| err.to_string()),
+        Command::Gui { socket } => launch_gui(socket.as_deref(), false),
         Command::Watch { socket } => {
             ignore_sigpipe();
             let sock = socket.unwrap_or_else(default_socket_path);

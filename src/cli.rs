@@ -1,4 +1,8 @@
-use std::path::PathBuf;
+use std::env;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::{Command as ProcessCommand, Stdio};
+use std::thread;
 
 pub const DEFAULT_DELAY_MS: u64 = 2000;
 pub const DEFAULT_BENCH_ITERS: usize = 100;
@@ -30,6 +34,12 @@ pub enum Command {
     Reload {
         socket: Option<PathBuf>,
     },
+    Tray {
+        socket: Option<PathBuf>,
+    },
+    Gui {
+        socket: Option<PathBuf>,
+    },
     DumpXkb,
     PocType {
         text: String,
@@ -50,7 +60,113 @@ pub enum Command {
 }
 
 pub fn usage() -> &'static str {
-    "Usage:\n  wayland-vinput [daemon [--config <path>] [--socket <path>] [--stats] [--duration-secs <n>]]\n  wayland-vinput status [--socket <path>]\n  wayland-vinput toggle [--socket <path>]\n  wayland-vinput on [--socket <path>]\n  wayland-vinput off [--socket <path>]\n  wayland-vinput watch [--socket <path>]\n  wayland-vinput reload [--socket <path>]\n  wayland-vinput --dump-xkb\n  wayland-vinput --poc-type <text> [--delay-ms <ms>] [--backspaces <n>]\n  wayland-vinput --bench-vk [--iters <n>] [--delay-ms <ms>]\n  wayland-vinput --passthrough-test [--stats] [--duration-secs <n>]\n  wayland-vinput --simulate <keystrokes>"
+    "Usage:\n  wayland-vinput [daemon [--config <path>] [--socket <path>] [--stats] [--duration-secs <n>]]\n  wayland-vinput status [--socket <path>]\n  wayland-vinput toggle [--socket <path>]\n  wayland-vinput on [--socket <path>]\n  wayland-vinput off [--socket <path>]\n  wayland-vinput watch [--socket <path>]\n  wayland-vinput reload [--socket <path>]\n  wayland-vinput tray [--socket <path>]\n  wayland-vinput gui [--socket <path>]\n  wayland-vinput --dump-xkb\n  wayland-vinput --poc-type <text> [--delay-ms <ms>] [--backspaces <n>]\n  wayland-vinput --bench-vk [--iters <n>] [--delay-ms <ms>]\n  wayland-vinput --passthrough-test [--stats] [--duration-secs <n>]\n  wayland-vinput --simulate <keystrokes>"
+}
+
+const GUI_SCRIPT_REL_PATH: &str = "gui/wayland_vinput_gui.py";
+const GUI_DATA_SUBDIR: &str = "wayland-vinput";
+
+fn resolve_gui_script_from(
+    env_override: Option<OsString>,
+    xdg_data_home: Option<OsString>,
+    home: Option<OsString>,
+    current_exe: Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(raw) = env_override
+        && !raw.is_empty()
+    {
+        return Some(PathBuf::from(raw));
+    }
+
+    if let Some(xdg) = xdg_data_home
+        && !xdg.is_empty()
+    {
+        let candidate = PathBuf::from(xdg)
+            .join(GUI_DATA_SUBDIR)
+            .join(GUI_SCRIPT_REL_PATH);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+
+    if let Some(home_dir) = home
+        && !home_dir.is_empty()
+    {
+        let candidate = PathBuf::from(home_dir)
+            .join(".local/share")
+            .join(GUI_DATA_SUBDIR)
+            .join(GUI_SCRIPT_REL_PATH);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+
+    if let Some(exe_path) = current_exe
+        && let Some(exe_dir) = exe_path.parent()
+    {
+        if let Some(root) = exe_dir.parent().and_then(Path::parent) {
+            let candidate = root.join(GUI_SCRIPT_REL_PATH);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        if let Some(parent) = exe_dir.parent() {
+            let candidate = parent.join(GUI_SCRIPT_REL_PATH);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    None
+}
+
+pub fn resolve_gui_script() -> Option<PathBuf> {
+    resolve_gui_script_from(
+        env::var_os("WAYLAND_VINPUT_GUI"),
+        env::var_os("XDG_DATA_HOME"),
+        env::var_os("HOME"),
+        env::current_exe().ok(),
+    )
+}
+
+pub fn launch_gui(socket: Option<&Path>, detach: bool) -> Result<(), String> {
+    let script = resolve_gui_script().ok_or_else(|| {
+        "could not locate wayland_vinput_gui.py (set WAYLAND_VINPUT_GUI or install under ~/.local/share/wayland-vinput/gui/)"
+            .to_string()
+    })?;
+
+    if !script.is_file() {
+        return Err(format!("GUI script not found: {}", script.display()));
+    }
+
+    let mut cmd = ProcessCommand::new("python3");
+    cmd.arg(&script);
+    if let Some(sock) = socket {
+        cmd.env("WAYLAND_VINPUT_SOCKET", sock);
+    }
+
+    if detach {
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = cmd
+            .spawn()
+            .map_err(|err| format!("failed to launch {}: {err}", script.display()))?;
+        thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok(())
+    } else {
+        let status = cmd
+            .status()
+            .map_err(|err| format!("failed to launch {}: {err}", script.display()))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("GUI exited with status {status}"))
+        }
+    }
 }
 
 fn parse_socket_flag<I>(args: &mut I) -> Result<Option<PathBuf>, String>
@@ -146,6 +262,12 @@ where
             socket: parse_socket_flag(&mut args)?,
         }),
         "reload" => Ok(Command::Reload {
+            socket: parse_socket_flag(&mut args)?,
+        }),
+        "tray" => Ok(Command::Tray {
+            socket: parse_socket_flag(&mut args)?,
+        }),
+        "gui" => Ok(Command::Gui {
             socket: parse_socket_flag(&mut args)?,
         }),
         "--dump-xkb" => {

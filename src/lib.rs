@@ -8,4 +8,5 @@ pub mod input;
 pub mod ipc;
 pub mod loop_runner;
 pub mod router;
+pub mod tray;
 pub mod types;

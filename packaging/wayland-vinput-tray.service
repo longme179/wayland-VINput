@@ -1,0 +1,15 @@
+[Unit]
+Description=StatusNotifierItem tray icon and quick settings for wayland-vinput
+PartOf=graphical-session.target
+After=graphical-session.target wayland-vinput.service
+Wants=wayland-vinput.service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/wayland-vinput tray
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=3
+
+[Install]
+WantedBy=graphical-session.target

@@ -1,0 +1,787 @@
+use std::io::{self, ErrorKind, Read};
+use std::mem::{size_of, zeroed};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Command as ProcessCommand, Stdio};
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use ksni::blocking::TrayMethods;
+use ksni::menu::{CheckmarkItem, MenuItem, RadioGroup, RadioItem, StandardItem, SubMenu};
+use ksni::{Category, Icon, ToolTip};
+use rustix::event::{EventfdFlags, PollFd, PollFlags, Timespec, eventfd, poll};
+use rustix::io::Errno;
+
+use crate::cli::launch_gui;
+use crate::ipc::{
+    IpcCommand, IpcErrorReply, IpcStateEvent, default_socket_path, ignore_sigpipe, send_command,
+};
+use crate::types::AppProfile;
+
+const RECONNECT_DELAY: Duration = Duration::from_secs(1);
+const MAX_IPC_LINE_BYTES: usize = 16 * 1024;
+const BADGE_HALF_EXTENT: f32 = 0.88;
+const BADGE_CORNER_RADIUS: f32 = 0.34;
+const GLYPH_STROKE_WIDE: f32 = 0.082;
+const GLYPH_STROKE_NARROW: f32 = 0.072;
+
+static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+static WAKE_FD: AtomicI32 = AtomicI32::new(-1);
+
+static VIETNAMESE_PIXMAPS: LazyLock<Vec<Icon>> = LazyLock::new(|| {
+    vec![
+        render_badge_icon(BadgeKind::Vietnamese, 32),
+        render_badge_icon(BadgeKind::Vietnamese, 64),
+    ]
+});
+
+static ENGLISH_PIXMAPS: LazyLock<Vec<Icon>> = LazyLock::new(|| {
+    vec![
+        render_badge_icon(BadgeKind::English, 32),
+        render_badge_icon(BadgeKind::English, 64),
+    ]
+});
+
+static OFFLINE_PIXMAPS: LazyLock<Vec<Icon>> = LazyLock::new(|| {
+    vec![
+        render_badge_icon(BadgeKind::Offline, 32),
+        render_badge_icon(BadgeKind::Offline, 64),
+    ]
+});
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BadgeKind {
+    Vietnamese,
+    English,
+    Offline,
+}
+
+#[derive(Debug, Clone)]
+pub struct TrayState {
+    pub online: bool,
+    pub state: Option<IpcStateEvent>,
+    pub socket_path: PathBuf,
+}
+
+impl TrayState {
+    pub fn new(socket_path: PathBuf) -> Self {
+        Self {
+            online: false,
+            state: None,
+            socket_path,
+        }
+    }
+
+    pub fn apply_state(&mut self, event: IpcStateEvent) {
+        self.online = true;
+        self.state = Some(event);
+    }
+
+    pub fn mark_offline(&mut self) {
+        self.online = false;
+        self.state = None;
+    }
+
+    pub fn active_state(&self) -> Option<&IpcStateEvent> {
+        if self.online {
+            self.state.as_ref()
+        } else {
+            None
+        }
+    }
+
+    pub fn badge_kind(&self) -> BadgeKind {
+        match self.active_state() {
+            Some(state) if state.enabled => BadgeKind::Vietnamese,
+            Some(_) => BadgeKind::English,
+            None => BadgeKind::Offline,
+        }
+    }
+}
+
+fn profile_short_label(profile: AppProfile) -> &'static str {
+    match profile {
+        AppProfile::StandardVi => "Standard VI",
+        AppProfile::BrowserSafe => "Browser-Safe",
+        AppProfile::AutoEn => "Auto-EN",
+    }
+}
+
+fn profile_to_radio_index(profile: AppProfile) -> usize {
+    match profile {
+        AppProfile::StandardVi => 0,
+        AppProfile::BrowserSafe => 1,
+        AppProfile::AutoEn => 2,
+    }
+}
+
+fn radio_index_to_profile(index: usize) -> Option<AppProfile> {
+    match index {
+        0 => Some(AppProfile::StandardVi),
+        1 => Some(AppProfile::BrowserSafe),
+        2 => Some(AppProfile::AutoEn),
+        _ => None,
+    }
+}
+
+fn dispatch_ipc_command(socket_path: PathBuf, cmd: IpcCommand) {
+    thread::spawn(move || match send_command(&socket_path, &cmd) {
+        Ok(line) => {
+            if let Ok(reply) = serde_json::from_str::<IpcErrorReply>(&line)
+                && !reply.ok
+            {
+                eprintln!(
+                    "wayland-vinput tray: daemon rejected command ({}): {}",
+                    socket_path.display(),
+                    reply.error
+                );
+            }
+        }
+        Err(err) => {
+            eprintln!(
+                "wayland-vinput tray: IPC command failed ({}): {err}",
+                socket_path.display()
+            );
+        }
+    });
+}
+
+fn spawn_detached_command(program: &str, args: &[&str]) -> io::Result<()> {
+    let mut child = ProcessCommand::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+impl ksni::Tray for TrayState {
+    fn id(&self) -> String {
+        "wayland-vinput".into()
+    }
+
+    fn category(&self) -> Category {
+        Category::SystemServices
+    }
+
+    fn title(&self) -> String {
+        match self.badge_kind() {
+            BadgeKind::Vietnamese => "VINput · VI".into(),
+            BadgeKind::English => "VINput · EN".into(),
+            BadgeKind::Offline => "VINput · Offline".into(),
+        }
+    }
+
+    fn icon_pixmap(&self) -> Vec<Icon> {
+        match self.badge_kind() {
+            BadgeKind::Vietnamese => VIETNAMESE_PIXMAPS.clone(),
+            BadgeKind::English => ENGLISH_PIXMAPS.clone(),
+            BadgeKind::Offline => OFFLINE_PIXMAPS.clone(),
+        }
+    }
+
+    fn tool_tip(&self) -> ToolTip {
+        let title = match self.badge_kind() {
+            BadgeKind::Vietnamese => "VINput · Vietnamese (Telex)".into(),
+            BadgeKind::English => "VINput · English".into(),
+            BadgeKind::Offline => "VINput · Daemon Offline".into(),
+        };
+        let description = match self.active_state() {
+            Some(state) if !state.app_id.is_empty() => {
+                format!("{} · {}", state.app_id, profile_short_label(state.profile))
+            }
+            Some(state) => profile_short_label(state.profile).to_string(),
+            None => "Waiting for wayland-vinput daemon".to_string(),
+        };
+        ToolTip {
+            title,
+            description,
+            ..Default::default()
+        }
+    }
+
+    fn activate(&mut self, _x: i32, _y: i32) {
+        dispatch_ipc_command(self.socket_path.clone(), IpcCommand::Toggle);
+    }
+
+    fn menu(&self) -> Vec<MenuItem<Self>> {
+        let active = self.active_state();
+        let online = active.is_some();
+        let enabled = active.is_some_and(|s| s.enabled);
+        let app_id = active.map(|s| s.app_id.as_str()).unwrap_or("");
+        let has_app = online && !app_id.is_empty();
+
+        let status_label = match active {
+            Some(state) if !state.app_id.is_empty() => {
+                format!(
+                    "Window: {} ({})",
+                    state.app_id,
+                    profile_short_label(state.profile)
+                )
+            }
+            Some(state) => format!("VINput ({})", profile_short_label(state.profile)),
+            None => "Daemon offline (reconnecting...)".to_string(),
+        };
+
+        let profile_submenu_label = if has_app {
+            format!("Profile: {app_id}")
+        } else {
+            "App Profile".to_string()
+        };
+
+        let selected_profile = active.map_or(0, |s| profile_to_radio_index(s.profile));
+        let strict_undo_checked = active.is_some_and(|s| !s.restore_double_tone_undo);
+
+        vec![
+            StandardItem {
+                label: status_label,
+                enabled: false,
+                ..Default::default()
+            }
+            .into(),
+            CheckmarkItem {
+                label: "Vietnamese (Telex)".into(),
+                checked: enabled,
+                enabled: online,
+                activate: Box::new(|this: &mut Self| {
+                    if this.active_state().is_some() {
+                        dispatch_ipc_command(this.socket_path.clone(), IpcCommand::Toggle);
+                    }
+                }),
+                ..Default::default()
+            }
+            .into(),
+            MenuItem::Separator,
+            SubMenu {
+                label: profile_submenu_label,
+                enabled: has_app,
+                submenu: vec![
+                    RadioGroup {
+                        selected: selected_profile,
+                        select: Box::new(|this: &mut Self, index| {
+                            let Some(profile) = radio_index_to_profile(index) else {
+                                return;
+                            };
+                            let Some(app_id) = this
+                                .active_state()
+                                .map(|s| s.app_id.clone())
+                                .filter(|id| !id.is_empty())
+                            else {
+                                return;
+                            };
+                            dispatch_ipc_command(
+                                this.socket_path.clone(),
+                                IpcCommand::SetAppProfile {
+                                    app_id,
+                                    profile,
+                                    persist: true,
+                                },
+                            );
+                        }),
+                        options: vec![
+                            RadioItem {
+                                label: "Standard Vietnamese".into(),
+                                enabled: has_app,
+                                ..Default::default()
+                            },
+                            RadioItem {
+                                label: "Browser-Safe (Omnibox)".into(),
+                                enabled: has_app,
+                                ..Default::default()
+                            },
+                            RadioItem {
+                                label: "Auto-English (Terminal / IDE)".into(),
+                                enabled: has_app,
+                                ..Default::default()
+                            },
+                        ],
+                    }
+                    .into(),
+                ],
+                ..Default::default()
+            }
+            .into(),
+            CheckmarkItem {
+                label: "Strict Telex Undo".into(),
+                checked: strict_undo_checked,
+                enabled: online,
+                activate: Box::new(|this: &mut Self| {
+                    let Some(current_restore) =
+                        this.active_state().map(|s| s.restore_double_tone_undo)
+                    else {
+                        return;
+                    };
+                    dispatch_ipc_command(
+                        this.socket_path.clone(),
+                        IpcCommand::SetRestoreDoubleToneUndo {
+                            enabled: !current_restore,
+                            persist: true,
+                        },
+                    );
+                }),
+                ..Default::default()
+            }
+            .into(),
+            MenuItem::Separator,
+            StandardItem {
+                label: "Open Settings...".into(),
+                enabled: true,
+                activate: Box::new(|this: &mut Self| {
+                    if let Err(err) = launch_gui(Some(&this.socket_path), true) {
+                        eprintln!("wayland-vinput tray: {err}");
+                    }
+                }),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: "Reload Config".into(),
+                enabled: online,
+                activate: Box::new(|this: &mut Self| {
+                    if this.active_state().is_some() {
+                        dispatch_ipc_command(this.socket_path.clone(), IpcCommand::ReloadConfig);
+                    }
+                }),
+                ..Default::default()
+            }
+            .into(),
+            MenuItem::Separator,
+            StandardItem {
+                label: "Restart Daemon".into(),
+                enabled: true,
+                activate: Box::new(|_this: &mut Self| {
+                    if let Err(err) = spawn_detached_command(
+                        "systemctl",
+                        &["--user", "restart", "wayland-vinput.service"],
+                    ) {
+                        eprintln!("wayland-vinput tray: failed to restart daemon: {err}");
+                    }
+                }),
+                ..Default::default()
+            }
+            .into(),
+        ]
+    }
+}
+
+fn sd_rounded_box(x: f32, y: f32, half_w: f32, half_h: f32, radius: f32) -> f32 {
+    let qx = x.abs() - (half_w - radius);
+    let qy = y.abs() - (half_h - radius);
+    qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - radius
+}
+
+fn sd_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let pax = px - ax;
+    let pay = py - ay;
+    let bax = bx - ax;
+    let bay = by - ay;
+    let denom = bax * bax + bay * bay;
+    let h = if denom > 0.0 {
+        ((pax * bax + pay * bay) / denom).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (pax - bax * h).hypot(pay - bay * h)
+}
+
+fn glyph_distance(kind: BadgeKind, x: f32, y: f32) -> f32 {
+    let (segments, half_width): (&[(f32, f32, f32, f32)], f32) = match kind {
+        BadgeKind::Vietnamese => (
+            &[
+                (-0.40, -0.34, -0.15, 0.34),
+                (0.10, -0.34, -0.15, 0.34),
+                (0.40, -0.34, 0.40, 0.34),
+            ],
+            GLYPH_STROKE_WIDE,
+        ),
+        BadgeKind::English => (
+            &[
+                (-0.48, -0.34, -0.48, 0.34),
+                (-0.48, -0.34, -0.14, -0.34),
+                (-0.48, 0.00, -0.19, 0.00),
+                (-0.48, 0.34, -0.14, 0.34),
+                (0.12, -0.34, 0.12, 0.34),
+                (0.12, -0.34, 0.48, 0.34),
+                (0.48, -0.34, 0.48, 0.34),
+            ],
+            GLYPH_STROKE_NARROW,
+        ),
+        BadgeKind::Offline => (
+            &[(-0.42, 0.00, -0.14, 0.00), (0.14, 0.00, 0.42, 0.00)],
+            GLYPH_STROKE_WIDE,
+        ),
+    };
+
+    let mut min_dist = f32::INFINITY;
+    for &(ax, ay, bx, by) in segments {
+        min_dist = min_dist.min(sd_segment(x, y, ax, ay, bx, by));
+    }
+    min_dist - half_width
+}
+
+fn lerp_rgb(base: [f32; 3], overlay: [f32; 3], alpha: f32) -> [f32; 3] {
+    let t = alpha.clamp(0.0, 1.0);
+    [
+        base[0] + (overlay[0] - base[0]) * t,
+        base[1] + (overlay[1] - base[1]) * t,
+        base[2] + (overlay[2] - base[2]) * t,
+    ]
+}
+
+fn to_u8_channel(v: f32) -> u8 {
+    v.clamp(0.0, 255.0).round() as u8
+}
+
+pub fn render_badge_icon(kind: BadgeKind, size: i32) -> Icon {
+    if size <= 0 {
+        return Icon {
+            width: 0,
+            height: 0,
+            data: Vec::new(),
+        };
+    }
+
+    let dim = size as usize;
+    let mut data = vec![0u8; dim * dim * 4];
+    let inv_size = 2.0 / (size as f32);
+    let px_unit = inv_size;
+
+    let (fill_rgb, rim_rgb, glyph_rgb, rim_width_px, rim_strength) = match kind {
+        BadgeKind::Vietnamese => (
+            [225.0, 29.0, 72.0],
+            [255.0, 255.0, 255.0],
+            [255.0, 255.0, 255.0],
+            1.6,
+            0.22,
+        ),
+        BadgeKind::English => (
+            [71.0, 85.0, 105.0],
+            [255.0, 255.0, 255.0],
+            [255.0, 255.0, 255.0],
+            1.6,
+            0.16,
+        ),
+        BadgeKind::Offline => (
+            [30.0, 41.0, 59.0],
+            [100.0, 116.0, 139.0],
+            [203.0, 213.0, 225.0],
+            2.2,
+            1.0,
+        ),
+    };
+
+    for py in 0..dim {
+        let y = (py as f32 + 0.5) * inv_size - 1.0;
+        for px in 0..dim {
+            let x = (px as f32 + 0.5) * inv_size - 1.0;
+            let badge_sd =
+                sd_rounded_box(x, y, BADGE_HALF_EXTENT, BADGE_HALF_EXTENT, BADGE_CORNER_RADIUS);
+            let badge_alpha = (0.5 - badge_sd / px_unit).clamp(0.0, 1.0);
+            if badge_alpha <= 0.0 {
+                continue;
+            }
+
+            let mut rgb = fill_rgb;
+            let rim_band = match kind {
+                BadgeKind::Offline => {
+                    let inner_border_sd = badge_sd + rim_width_px * px_unit;
+                    (0.5 + inner_border_sd / px_unit).clamp(0.0, 1.0)
+                }
+                BadgeKind::Vietnamese | BadgeKind::English => {
+                    let edge_factor =
+                        ((badge_sd + rim_width_px * px_unit) / (rim_width_px * px_unit))
+                            .clamp(0.0, 1.0);
+                    let top_bias = if y < 0.0 { 1.0 } else { 0.55 };
+                    edge_factor * rim_strength * top_bias
+                }
+            };
+            if rim_band > 0.0 {
+                rgb = lerp_rgb(rgb, rim_rgb, rim_band);
+            }
+
+            let glyph_sd = glyph_distance(kind, x, y);
+            let glyph_alpha = (0.5 - glyph_sd / px_unit).clamp(0.0, 1.0);
+            if glyph_alpha > 0.0 {
+                rgb = lerp_rgb(rgb, glyph_rgb, glyph_alpha);
+            }
+
+            let offset = (py * dim + px) * 4;
+            data[offset] = to_u8_channel(badge_alpha * 255.0);
+            data[offset + 1] = to_u8_channel(rgb[0]);
+            data[offset + 2] = to_u8_channel(rgb[1]);
+            data[offset + 3] = to_u8_channel(rgb[2]);
+        }
+    }
+
+    Icon {
+        width: size,
+        height: size,
+        data,
+    }
+}
+
+extern "C" fn handle_termination_signal(_sig: libc::c_int) {
+    STOP_REQUESTED.store(true, Ordering::SeqCst);
+    let fd = WAKE_FD.load(Ordering::SeqCst);
+    if fd >= 0 {
+        let value: u64 = 1;
+        let _ = unsafe { libc::write(fd, (&value as *const u64).cast(), size_of::<u64>()) };
+    }
+}
+
+struct ShutdownSignal {
+    wake_fd: OwnedFd,
+    prev_int: libc::sigaction,
+    prev_term: libc::sigaction,
+}
+
+impl ShutdownSignal {
+    fn install() -> io::Result<Self> {
+        let wake_fd = eventfd(0, EventfdFlags::NONBLOCK | EventfdFlags::CLOEXEC)
+            .map_err(|err| io::Error::from_raw_os_error(err.raw_os_error()))?;
+
+        STOP_REQUESTED.store(false, Ordering::SeqCst);
+        WAKE_FD.store(wake_fd.as_raw_fd(), Ordering::SeqCst);
+
+        unsafe {
+            let mut action: libc::sigaction = zeroed();
+            action.sa_sigaction = handle_termination_signal as *const () as libc::sighandler_t;
+            action.sa_flags = libc::SA_RESTART;
+            libc::sigemptyset(&mut action.sa_mask);
+
+            let mut prev_int: libc::sigaction = zeroed();
+            if libc::sigaction(libc::SIGINT, &action, &mut prev_int) != 0 {
+                let err = io::Error::last_os_error();
+                WAKE_FD.store(-1, Ordering::SeqCst);
+                return Err(err);
+            }
+
+            let mut prev_term: libc::sigaction = zeroed();
+            if libc::sigaction(libc::SIGTERM, &action, &mut prev_term) != 0 {
+                let err = io::Error::last_os_error();
+                libc::sigaction(libc::SIGINT, &prev_int, std::ptr::null_mut());
+                WAKE_FD.store(-1, Ordering::SeqCst);
+                return Err(err);
+            }
+
+            Ok(Self {
+                wake_fd,
+                prev_int,
+                prev_term,
+            })
+        }
+    }
+
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.wake_fd.as_fd()
+    }
+
+    fn is_stopped(&self) -> bool {
+        STOP_REQUESTED.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for ShutdownSignal {
+    fn drop(&mut self) {
+        unsafe {
+            libc::sigaction(libc::SIGINT, &self.prev_int, std::ptr::null_mut());
+            libc::sigaction(libc::SIGTERM, &self.prev_term, std::ptr::null_mut());
+        }
+        WAKE_FD.store(-1, Ordering::SeqCst);
+    }
+}
+
+fn wait_for_reconnect_or_wake(
+    wake_fd: BorrowedFd<'_>,
+    delay: Duration,
+    should_stop: &dyn Fn() -> bool,
+) {
+    let deadline = Instant::now() + delay;
+    while !should_stop() {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        let timeout = Timespec::try_from(remaining).unwrap_or(Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        });
+        let mut fds = [PollFd::from_borrowed_fd(wake_fd, PollFlags::IN)];
+        match poll(&mut fds, Some(&timeout)) {
+            Ok(0) => break,
+            Ok(_) => {
+                if fds[0].revents().contains(PollFlags::IN) {
+                    break;
+                }
+            }
+            Err(Errno::INTR) => continue,
+            Err(_) => break,
+        }
+    }
+}
+
+fn stream_ipc_events(
+    stream: &mut UnixStream,
+    wake_fd: BorrowedFd<'_>,
+    should_stop: &dyn Fn() -> bool,
+    was_online: &mut bool,
+    on_update: &mut impl FnMut(Option<IpcStateEvent>),
+) {
+    let mut read_buf = Vec::with_capacity(512);
+    let mut chunk = [0u8; 2048];
+    let socket_flags = PollFlags::IN | PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL;
+
+    loop {
+        if should_stop() {
+            return;
+        }
+
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => return,
+                Ok(n) => {
+                    read_buf.extend_from_slice(&chunk[..n]);
+                    let mut consumed = 0usize;
+                    while let Some(rel_pos) =
+                        read_buf[consumed..].iter().position(|&b| b == b'\n')
+                    {
+                        let line_end = consumed + rel_pos;
+                        let raw_line = &read_buf[consumed..line_end];
+                        if let Ok(text) = std::str::from_utf8(raw_line) {
+                            let trimmed = text.trim();
+                            if !trimmed.is_empty() {
+                                match serde_json::from_str::<IpcStateEvent>(trimmed) {
+                                    Ok(event) => {
+                                        *was_online = true;
+                                        on_update(Some(event));
+                                    }
+                                    Err(err) => {
+                                        eprintln!(
+                                            "wayland-vinput tray: ignoring malformed IPC event: {err}"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        consumed = line_end + 1;
+                    }
+                    if consumed > 0 {
+                        read_buf.drain(..consumed);
+                    }
+                    if read_buf.len() > MAX_IPC_LINE_BYTES {
+                        return;
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => return,
+            }
+        }
+
+        if should_stop() {
+            return;
+        }
+
+        let mut fds = [
+            PollFd::from_borrowed_fd(wake_fd, PollFlags::IN),
+            PollFd::from_borrowed_fd(stream.as_fd(), PollFlags::IN),
+        ];
+        match poll(&mut fds, None) {
+            Ok(_) => {
+                if fds[0].revents().contains(PollFlags::IN) || should_stop() {
+                    return;
+                }
+                if !fds[1].revents().intersects(socket_flags) {
+                    continue;
+                }
+            }
+            Err(Errno::INTR) => continue,
+            Err(_) => return,
+        }
+    }
+}
+
+pub fn watch_ipc_until_stopped(
+    socket_path: &Path,
+    wake_fd: BorrowedFd<'_>,
+    reconnect_delay: Duration,
+    should_stop: &dyn Fn() -> bool,
+    mut on_update: impl FnMut(Option<IpcStateEvent>),
+) {
+    let mut was_online = false;
+    while !should_stop() {
+        match UnixStream::connect(socket_path) {
+            Ok(mut stream) => {
+                if let Err(err) = stream.set_nonblocking(true) {
+                    eprintln!("wayland-vinput tray: failed to set IPC socket non-blocking: {err}");
+                } else {
+                    stream_ipc_events(
+                        &mut stream,
+                        wake_fd,
+                        should_stop,
+                        &mut was_online,
+                        &mut on_update,
+                    );
+                }
+                if was_online && !should_stop() {
+                    was_online = false;
+                    on_update(None);
+                }
+            }
+            Err(_) => {
+                if was_online && !should_stop() {
+                    was_online = false;
+                    on_update(None);
+                }
+            }
+        }
+
+        if should_stop() {
+            break;
+        }
+        wait_for_reconnect_or_wake(wake_fd, reconnect_delay, should_stop);
+    }
+}
+
+pub fn run_tray(socket_path: Option<&Path>) -> io::Result<()> {
+    ignore_sigpipe();
+
+    let resolved_socket = socket_path
+        .map(Path::to_path_buf)
+        .unwrap_or_else(default_socket_path);
+    let signal = ShutdownSignal::install()?;
+
+    let handle = TrayState::new(resolved_socket.clone())
+        .assume_sni_available(true)
+        .spawn()
+        .map_err(|err| io::Error::other(format!("failed to start StatusNotifierItem tray: {err}")))?;
+
+    let mut last_state: Option<IpcStateEvent> = None;
+    let should_stop = || signal.is_stopped() || handle.is_closed();
+
+    watch_ipc_until_stopped(
+        &resolved_socket,
+        signal.as_fd(),
+        RECONNECT_DELAY,
+        &should_stop,
+        |next_state| {
+            if next_state == last_state {
+                return;
+            }
+            last_state = next_state.clone();
+            handle.update(|tray| match next_state {
+                Some(event) => tray.apply_state(event),
+                None => tray.mark_offline(),
+            });
+        },
+    );
+
+    handle.shutdown().wait();
+    Ok(())
+}
