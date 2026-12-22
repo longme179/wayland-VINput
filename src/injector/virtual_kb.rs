@@ -13,7 +13,10 @@ use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
     zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1,
 };
 
-use super::keymap::{EVDEV_BACKSPACE, build_xkb_keymap, lookup_char, write_keymap_memfd};
+use super::keymap::{
+    EVDEV_BACKSPACE, EVDEV_LEFTSHIFT, EVDEV_LVL5, EVDEV_RIGHTALT, LevelShift, build_xkb_keymap,
+    lookup_char, write_keymap_memfd,
+};
 use crate::types::ModifierMask;
 
 const KEYMAP_FORMAT_XKB_V1: u32 = 1;
@@ -98,7 +101,8 @@ pub struct VirtualKeyboard {
     state: AppState,
     vk: ZwpVirtualKeyboardV1,
     start_time: Instant,
-    shift_active: bool,
+    shift_down: bool,
+    level_shift: LevelShift,
 }
 
 impl VirtualKeyboard {
@@ -138,7 +142,8 @@ impl VirtualKeyboard {
                 state,
                 vk,
                 start_time: Instant::now(),
-                shift_active: false,
+                shift_down: false,
+                level_shift: LevelShift::Base,
             },
             upload_duration,
         ))
@@ -166,11 +171,11 @@ impl VirtualKeyboard {
         }
 
         for spec in specs {
-            self.set_shift(spec.needs_shift);
+            self.set_mods(spec.needs_shift, spec.level_shift);
             self.tap_key(spec.evdev_code);
         }
 
-        if self.shift_active {
+        if self.shift_down || self.level_shift != LevelShift::Base {
             self.reset_modifiers();
         }
 
@@ -189,20 +194,55 @@ impl VirtualKeyboard {
     }
 
     fn reset_modifiers(&mut self) {
+        self.release_level_key();
+        if self.shift_down {
+            self.key_event(EVDEV_LEFTSHIFT, KEY_STATE_RELEASED);
+            self.shift_down = false;
+        }
         self.vk.modifiers(0, 0, 0, 0);
-        self.shift_active = false;
     }
 
-    fn set_shift(&mut self, active: bool) {
-        if self.shift_active != active {
-            let mods = if active {
-                ModifierMask::SHIFT.xkb_mods_depressed()
-            } else {
-                0
-            };
-            self.vk.modifiers(mods, 0, 0, 0);
-            self.shift_active = active;
+    fn set_mods(&mut self, shift: bool, level_shift: LevelShift) {
+        if self.shift_down == shift && self.level_shift == level_shift {
+            return;
         }
+        if self.level_shift != level_shift {
+            self.release_level_key();
+        }
+        if self.shift_down && !shift {
+            self.key_event(EVDEV_LEFTSHIFT, KEY_STATE_RELEASED);
+            self.shift_down = false;
+        }
+        if !self.shift_down && shift {
+            self.key_event(EVDEV_LEFTSHIFT, KEY_STATE_PRESSED);
+            self.shift_down = true;
+        }
+        if self.level_shift != level_shift {
+            match level_shift {
+                LevelShift::Base => {}
+                LevelShift::Level3 => self.key_event(EVDEV_RIGHTALT, KEY_STATE_PRESSED),
+                LevelShift::Level5 => self.key_event(EVDEV_LVL5, KEY_STATE_PRESSED),
+            }
+            self.level_shift = level_shift;
+        }
+        let mut mods = self.level_shift.xkb_mod_mask();
+        if self.shift_down {
+            mods |= ModifierMask::SHIFT.xkb_mods_depressed();
+        }
+        self.vk.modifiers(mods, 0, 0, 0);
+    }
+
+    fn release_level_key(&mut self) {
+        match self.level_shift {
+            LevelShift::Base => {}
+            LevelShift::Level3 => self.key_event(EVDEV_RIGHTALT, KEY_STATE_RELEASED),
+            LevelShift::Level5 => self.key_event(EVDEV_LVL5, KEY_STATE_RELEASED),
+        }
+        self.level_shift = LevelShift::Base;
+    }
+
+    fn key_event(&self, evdev_code: u16, state: u32) {
+        self.vk.key(self.timestamp_ms(), u32::from(evdev_code), state);
     }
 
     fn tap_key(&self, evdev_code: u16) {
@@ -215,7 +255,7 @@ impl VirtualKeyboard {
 
 impl Drop for VirtualKeyboard {
     fn drop(&mut self) {
-        self.vk.modifiers(0, 0, 0, 0);
+        self.reset_modifiers();
         let _ = self.conn.flush();
         self.vk.destroy();
         let _ = self.conn.flush();

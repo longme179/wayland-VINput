@@ -4,8 +4,8 @@ use std::io::Read;
 use std::process::Command;
 
 use wayland_im_vtech::injector::keymap::{
-    EVDEV_ENTER, EVDEV_SPACE, EVDEV_TAB, KeySpec, VI_ENTRIES, XKB_KEYCODE_OFFSET, build_xkb_keymap,
-    lookup_char, write_keymap_memfd,
+    EVDEV_ENTER, EVDEV_SPACE, EVDEV_TAB, KeySpec, LevelShift, VI_ENTRIES, XKB_KEYCODE_OFFSET,
+    build_xkb_keymap, lookup_char, write_keymap_memfd,
 };
 use wayland_im_vtech::types::{AppProfile, InputMode, ModifierMask, WindowId};
 
@@ -63,21 +63,27 @@ fn all_67_vietnamese_pairs_are_unique_in_range_and_resolvable() {
     assert_eq!(EXPECTED_VI_LOWER.chars().count(), 67);
     assert_eq!(EXPECTED_VI_UPPER.chars().count(), 67);
 
-    let mut seen_codes = HashSet::new();
+    let mut seen_slots = HashSet::new();
     let mut seen_chars = HashSet::new();
 
     for entry in &VI_ENTRIES {
         assert!(
-            (130..=196).contains(&entry.evdev_code),
-            "evdev code {} out of range 130..=196",
+            entry.evdev_code <= 53,
+            "evdev code {} is not a standard printable QWERTY key",
             entry.evdev_code
+        );
+        assert!(
+            matches!(entry.level_shift, LevelShift::Level3 | LevelShift::Level5),
+            "unexpected level shift {:?} for '{}'",
+            entry.level_shift,
+            entry.lower
         );
         let xkb_code = entry.evdev_code + XKB_KEYCODE_OFFSET;
         assert!(
-            (138..=204).contains(&xkb_code) && xkb_code <= 255,
+            xkb_code <= 255,
             "XKB code {xkb_code} exceeds valid XWayland range"
         );
-        assert!(seen_codes.insert(entry.evdev_code));
+        assert!(seen_slots.insert((entry.evdev_code, entry.level_shift.xkb_mod_mask())));
         assert!(seen_chars.insert(entry.lower));
         assert!(seen_chars.insert(entry.upper));
 
@@ -89,6 +95,7 @@ fn all_67_vietnamese_pairs_are_unique_in_range_and_resolvable() {
             Some(KeySpec {
                 evdev_code: entry.evdev_code,
                 needs_shift: false,
+                level_shift: entry.level_shift,
             })
         );
         assert_eq!(
@@ -96,6 +103,7 @@ fn all_67_vietnamese_pairs_are_unique_in_range_and_resolvable() {
             Some(KeySpec {
                 evdev_code: entry.evdev_code,
                 needs_shift: true,
+                level_shift: entry.level_shift,
             })
         );
     }
@@ -106,6 +114,7 @@ fn all_67_vietnamese_pairs_are_unique_in_range_and_resolvable() {
         assert!(!lower_spec.needs_shift);
         assert!(upper_spec.needs_shift);
         assert_eq!(lower_spec.evdev_code, upper_spec.evdev_code);
+        assert_eq!(lower_spec.level_shift, upper_spec.level_shift);
     }
 }
 
@@ -135,6 +144,7 @@ fn all_printable_ascii_and_whitespace_resolve_correctly() {
         Some(KeySpec {
             evdev_code: EVDEV_SPACE,
             needs_shift: false,
+            level_shift: LevelShift::Base,
         })
     );
     assert_eq!(
@@ -142,6 +152,7 @@ fn all_printable_ascii_and_whitespace_resolve_correctly() {
         Some(KeySpec {
             evdev_code: EVDEV_TAB,
             needs_shift: false,
+            level_shift: LevelShift::Base,
         })
     );
     assert_eq!(
@@ -149,6 +160,7 @@ fn all_printable_ascii_and_whitespace_resolve_correctly() {
         Some(KeySpec {
             evdev_code: EVDEV_ENTER,
             needs_shift: false,
+            level_shift: LevelShift::Base,
         })
     );
     assert_eq!(lookup_char('\0'), None);
@@ -163,10 +175,9 @@ fn xkb_keymap_and_memfd_match_contract() {
     assert!(keymap.contains("maximum = 255;"));
     assert!(keymap.contains("modifier_map Shift { <LFSH> };"));
 
-    for idx in 0..67 {
-        let tag = format!("<V{idx:02}>");
-        assert!(keymap.contains(&tag), "missing keycode tag {tag}");
-    }
+    assert!(keymap.contains("name[Group1]=\"US-Vietnamese\";"));
+    assert!(keymap.contains("modifier_map Mod5 { <LVL3> };"));
+    assert!(keymap.contains("modifier_map Mod3 { <LVL5> };"));
 
     let (fd, size) = write_keymap_memfd(&keymap).expect("memfd creation failed");
     assert_eq!(size as usize, keymap.len() + 1);

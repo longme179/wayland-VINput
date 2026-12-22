@@ -19,16 +19,37 @@ pub const EVDEV_CAPSLOCK: u16 = 58;
 pub const EVDEV_LEFT: u16 = 105;
 pub const EVDEV_RIGHT: u16 = 106;
 pub const EVDEV_LEFTMETA: u16 = 125;
+pub const EVDEV_RIGHTALT: u16 = 100;
+pub const EVDEV_LVL5: u16 = 84;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LevelShift {
+    Base,
+    Level3,
+    Level5,
+}
+
+impl LevelShift {
+    pub const fn xkb_mod_mask(self) -> u32 {
+        match self {
+            Self::Base => 0,
+            Self::Level3 => 1 << 7,
+            Self::Level5 => 1 << 5,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeySpec {
     pub evdev_code: u16,
     pub needs_shift: bool,
+    pub level_shift: LevelShift,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ViKeyEntry {
     pub evdev_code: u16,
+    pub level_shift: LevelShift,
     pub lower: char,
     pub upper: char,
 }
@@ -48,14 +69,6 @@ pub struct SpecialKeyEntry {
     pub evdev_code: u16,
     pub xkb_name: &'static str,
     pub sym: &'static str,
-}
-
-const fn vi(evdev_code: u16, lower: char, upper: char) -> ViKeyEntry {
-    ViKeyEntry {
-        evdev_code,
-        lower,
-        upper,
-    }
 }
 
 const fn ascii(
@@ -84,14 +97,15 @@ const fn special(evdev_code: u16, xkb_name: &'static str, sym: &'static str) -> 
     }
 }
 
-const fn key_spec(evdev_code: u16, needs_shift: bool) -> KeySpec {
+const fn key_spec(evdev_code: u16, needs_shift: bool, level_shift: LevelShift) -> KeySpec {
     KeySpec {
         evdev_code,
         needs_shift,
+        level_shift,
     }
 }
 
-pub const SPECIAL_KEYS: [SpecialKeyEntry; 12] = [
+pub const SPECIAL_KEYS: [SpecialKeyEntry; 14] = [
     special(EVDEV_ESC, "ESC", "Escape"),
     special(EVDEV_BACKSPACE, "BKSP", "BackSpace"),
     special(EVDEV_TAB, "TAB", "Tab"),
@@ -104,6 +118,8 @@ pub const SPECIAL_KEYS: [SpecialKeyEntry; 12] = [
     special(EVDEV_LEFT, "LEFT", "Left"),
     special(EVDEV_RIGHT, "RGHT", "Right"),
     special(EVDEV_LEFTMETA, "LWIN", "Super_L"),
+    special(EVDEV_RIGHTALT, "LVL3", "ISO_Level3_Shift"),
+    special(EVDEV_LVL5, "LVL5", "ISO_Level5_Shift"),
 ];
 
 pub const ASCII_KEYS: [AsciiKeyEntry; 47] = [
@@ -156,91 +172,120 @@ pub const ASCII_KEYS: [AsciiKeyEntry; 47] = [
     ascii(53, "AB10", '/', '?', "slash", "question"),
 ];
 
-pub const VI_ENTRIES: [ViKeyEntry; 67] = [
-    vi(130, 'à', 'À'),
-    vi(131, 'á', 'Á'),
-    vi(132, 'ả', 'Ả'),
-    vi(133, 'ã', 'Ã'),
-    vi(134, 'ạ', 'Ạ'),
-    vi(135, 'ă', 'Ă'),
-    vi(136, 'ằ', 'Ằ'),
-    vi(137, 'ắ', 'Ắ'),
-    vi(138, 'ẳ', 'Ẳ'),
-    vi(139, 'ẵ', 'Ẵ'),
-    vi(140, 'ặ', 'Ặ'),
-    vi(141, 'â', 'Â'),
-    vi(142, 'ầ', 'Ầ'),
-    vi(143, 'ấ', 'Ấ'),
-    vi(144, 'ẩ', 'Ẩ'),
-    vi(145, 'ẫ', 'Ẫ'),
-    vi(146, 'ậ', 'Ậ'),
-    vi(147, 'è', 'È'),
-    vi(148, 'é', 'É'),
-    vi(149, 'ẻ', 'Ẻ'),
-    vi(150, 'ẽ', 'Ẽ'),
-    vi(151, 'ẹ', 'Ẹ'),
-    vi(152, 'ê', 'Ê'),
-    vi(153, 'ề', 'Ề'),
-    vi(154, 'ế', 'Ế'),
-    vi(155, 'ể', 'Ể'),
-    vi(156, 'ễ', 'Ễ'),
-    vi(157, 'ệ', 'Ệ'),
-    vi(158, 'ì', 'Ì'),
-    vi(159, 'í', 'Í'),
-    vi(160, 'ỉ', 'Ỉ'),
-    vi(161, 'ĩ', 'Ĩ'),
-    vi(162, 'ị', 'Ị'),
-    vi(163, 'ò', 'Ò'),
-    vi(164, 'ó', 'Ó'),
-    vi(165, 'ỏ', 'Ỏ'),
-    vi(166, 'õ', 'Õ'),
-    vi(167, 'ọ', 'Ọ'),
-    vi(168, 'ô', 'Ô'),
-    vi(169, 'ồ', 'Ồ'),
-    vi(170, 'ố', 'Ố'),
-    vi(171, 'ổ', 'Ổ'),
-    vi(172, 'ỗ', 'Ỗ'),
-    vi(173, 'ộ', 'Ộ'),
-    vi(174, 'ơ', 'Ơ'),
-    vi(175, 'ờ', 'Ờ'),
-    vi(176, 'ớ', 'Ớ'),
-    vi(177, 'ở', 'Ở'),
-    vi(178, 'ỡ', 'Ỡ'),
-    vi(179, 'ợ', 'Ợ'),
-    vi(180, 'ù', 'Ù'),
-    vi(181, 'ú', 'Ú'),
-    vi(182, 'ủ', 'Ủ'),
-    vi(183, 'ũ', 'Ũ'),
-    vi(184, 'ụ', 'Ụ'),
-    vi(185, 'ư', 'Ư'),
-    vi(186, 'ừ', 'Ừ'),
-    vi(187, 'ứ', 'Ứ'),
-    vi(188, 'ử', 'Ử'),
-    vi(189, 'ữ', 'Ữ'),
-    vi(190, 'ự', 'Ự'),
-    vi(191, 'ỳ', 'Ỳ'),
-    vi(192, 'ý', 'Ý'),
-    vi(193, 'ỷ', 'Ỷ'),
-    vi(194, 'ỹ', 'Ỹ'),
-    vi(195, 'ỵ', 'Ỵ'),
-    vi(196, 'đ', 'Đ'),
+const VI_PAIRS: [(char, char); 67] = [
+    ('à', 'À'),
+    ('á', 'Á'),
+    ('ả', 'Ả'),
+    ('ã', 'Ã'),
+    ('ạ', 'Ạ'),
+    ('ă', 'Ă'),
+    ('ằ', 'Ằ'),
+    ('ắ', 'Ắ'),
+    ('ẳ', 'Ẳ'),
+    ('ẵ', 'Ẵ'),
+    ('ặ', 'Ặ'),
+    ('â', 'Â'),
+    ('ầ', 'Ầ'),
+    ('ấ', 'Ấ'),
+    ('ẩ', 'Ẩ'),
+    ('ẫ', 'Ẫ'),
+    ('ậ', 'Ậ'),
+    ('è', 'È'),
+    ('é', 'É'),
+    ('ẻ', 'Ẻ'),
+    ('ẽ', 'Ẽ'),
+    ('ẹ', 'Ẹ'),
+    ('ê', 'Ê'),
+    ('ề', 'Ề'),
+    ('ế', 'Ế'),
+    ('ể', 'Ể'),
+    ('ễ', 'Ễ'),
+    ('ệ', 'Ệ'),
+    ('ì', 'Ì'),
+    ('í', 'Í'),
+    ('ỉ', 'Ỉ'),
+    ('ĩ', 'Ĩ'),
+    ('ị', 'Ị'),
+    ('ò', 'Ò'),
+    ('ó', 'Ó'),
+    ('ỏ', 'Ỏ'),
+    ('õ', 'Õ'),
+    ('ọ', 'Ọ'),
+    ('ô', 'Ô'),
+    ('ồ', 'Ồ'),
+    ('ố', 'Ố'),
+    ('ổ', 'Ổ'),
+    ('ỗ', 'Ỗ'),
+    ('ộ', 'Ộ'),
+    ('ơ', 'Ơ'),
+    ('ờ', 'Ờ'),
+    ('ớ', 'Ớ'),
+    ('ở', 'Ở'),
+    ('ỡ', 'Ỡ'),
+    ('ợ', 'Ợ'),
+    ('ù', 'Ù'),
+    ('ú', 'Ú'),
+    ('ủ', 'Ủ'),
+    ('ũ', 'Ũ'),
+    ('ụ', 'Ụ'),
+    ('ư', 'Ư'),
+    ('ừ', 'Ừ'),
+    ('ứ', 'Ứ'),
+    ('ử', 'Ử'),
+    ('ữ', 'Ữ'),
+    ('ự', 'Ự'),
+    ('ỳ', 'Ỳ'),
+    ('ý', 'Ý'),
+    ('ỷ', 'Ỷ'),
+    ('ỹ', 'Ỹ'),
+    ('ỵ', 'Ỵ'),
+    ('đ', 'Đ'),
 ];
+
+const fn build_vi_entries() -> [ViKeyEntry; 67] {
+    let mut entries = [ViKeyEntry {
+        evdev_code: 0,
+        level_shift: LevelShift::Base,
+        lower: '\0',
+        upper: '\0',
+    }; 67];
+    let mut i = 0;
+    while i < 67 {
+        let slot = i % ASCII_KEYS.len();
+        let level_shift = if i < ASCII_KEYS.len() {
+            LevelShift::Level3
+        } else {
+            LevelShift::Level5
+        };
+        let (lower, upper) = VI_PAIRS[i];
+        entries[i] = ViKeyEntry {
+            evdev_code: ASCII_KEYS[slot].evdev_code,
+            level_shift,
+            lower,
+            upper,
+        };
+        i += 1;
+    }
+    entries
+}
+
+pub const VI_ENTRIES: [ViKeyEntry; 67] = build_vi_entries();
 
 pub fn lookup_char(ch: char) -> Option<KeySpec> {
     match ch {
-        ' ' => return Some(key_spec(EVDEV_SPACE, false)),
-        '\t' => return Some(key_spec(EVDEV_TAB, false)),
-        '\n' => return Some(key_spec(EVDEV_ENTER, false)),
+        ' ' => return Some(key_spec(EVDEV_SPACE, false, LevelShift::Base)),
+        '\t' => return Some(key_spec(EVDEV_TAB, false, LevelShift::Base)),
+        '\n' => return Some(key_spec(EVDEV_ENTER, false, LevelShift::Base)),
         _ => {}
     }
 
     if ch.is_ascii() {
         for entry in &ASCII_KEYS {
             if entry.lower == ch {
-                return Some(key_spec(entry.evdev_code, false));
+                return Some(key_spec(entry.evdev_code, false, LevelShift::Base));
             }
             if entry.upper == ch {
-                return Some(key_spec(entry.evdev_code, true));
+                return Some(key_spec(entry.evdev_code, true, LevelShift::Base));
             }
         }
         return None;
@@ -248,10 +293,10 @@ pub fn lookup_char(ch: char) -> Option<KeySpec> {
 
     for entry in &VI_ENTRIES {
         if entry.lower == ch {
-            return Some(key_spec(entry.evdev_code, false));
+            return Some(key_spec(entry.evdev_code, false, entry.level_shift));
         }
         if entry.upper == ch {
-            return Some(key_spec(entry.evdev_code, true));
+            return Some(key_spec(entry.evdev_code, true, entry.level_shift));
         }
     }
 
@@ -282,13 +327,6 @@ pub fn build_xkb_keymap() -> String {
             entry.evdev_code + XKB_KEYCODE_OFFSET
         );
     }
-    for (idx, entry) in VI_ENTRIES.iter().enumerate() {
-        let _ = writeln!(
-            out,
-            "    <V{idx:02}> = {};",
-            entry.evdev_code + XKB_KEYCODE_OFFSET
-        );
-    }
     out.push_str("};\n");
 
     out.push_str("xkb_types \"(unnamed)\" {\n");
@@ -300,6 +338,7 @@ pub fn build_xkb_keymap() -> String {
     out.push_str("};\n");
 
     out.push_str("xkb_symbols \"(unnamed)\" {\n");
+    out.push_str("    name[Group1]=\"US-Vietnamese\";\n");
     for entry in &SPECIAL_KEYS {
         let _ = writeln!(
             out,
@@ -307,25 +346,43 @@ pub fn build_xkb_keymap() -> String {
             entry.xkb_name, entry.sym
         );
     }
-    for entry in &ASCII_KEYS {
-        let _ = writeln!(
-            out,
-            "    key <{}> {{ symbols[Group1] = [ {}, {} ] }};",
-            entry.xkb_name, entry.lower_sym, entry.upper_sym
-        );
-    }
-    for (idx, entry) in VI_ENTRIES.iter().enumerate() {
-        let _ = writeln!(
-            out,
-            "    key <V{idx:02}> {{ symbols[Group1] = [ U{:04X}, U{:04X} ] }};",
-            entry.lower as u32, entry.upper as u32
-        );
+    for (slot, entry) in ASCII_KEYS.iter().enumerate() {
+        let l3 = VI_ENTRIES[slot];
+        let l5 = VI_ENTRIES.get(slot + ASCII_KEYS.len());
+        match l5 {
+            Some(l5) => {
+                let _ = writeln!(
+                    out,
+                    "    key <{}> {{ type[Group1] = \"EIGHT_LEVEL\", symbols[Group1] = [ {}, {}, U{:04X}, U{:04X}, U{:04X}, U{:04X}, NoSymbol, NoSymbol ] }};",
+                    entry.xkb_name,
+                    entry.lower_sym,
+                    entry.upper_sym,
+                    l3.lower as u32,
+                    l3.upper as u32,
+                    l5.lower as u32,
+                    l5.upper as u32,
+                );
+            }
+            None => {
+                let _ = writeln!(
+                    out,
+                    "    key <{}> {{ type[Group1] = \"FOUR_LEVEL\", symbols[Group1] = [ {}, {}, U{:04X}, U{:04X} ] }};",
+                    entry.xkb_name,
+                    entry.lower_sym,
+                    entry.upper_sym,
+                    l3.lower as u32,
+                    l3.upper as u32,
+                );
+            }
+        }
     }
     out.push_str("    modifier_map Shift { <LFSH> };\n");
     out.push_str("    modifier_map Lock { <CAPS> };\n");
     out.push_str("    modifier_map Control { <LCTL> };\n");
     out.push_str("    modifier_map Mod1 { <LALT> };\n");
+    out.push_str("    modifier_map Mod3 { <LVL5> };\n");
     out.push_str("    modifier_map Mod4 { <LWIN> };\n");
+    out.push_str("    modifier_map Mod5 { <LVL3> };\n");
     out.push_str("};\n");
 
     out.push_str("};\n");

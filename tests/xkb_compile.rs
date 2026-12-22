@@ -2,8 +2,8 @@ use std::ffi::{CStr, CString, c_char, c_int};
 use std::ptr::NonNull;
 
 use wayland_im_vtech::injector::keymap::{
-    EVDEV_BACKSPACE, EVDEV_ENTER, EVDEV_ESC, EVDEV_LEFT, EVDEV_RIGHT, EVDEV_TAB, VI_ENTRIES,
-    XKB_KEYCODE_OFFSET, build_xkb_keymap, lookup_char,
+    EVDEV_BACKSPACE, EVDEV_ENTER, EVDEV_ESC, EVDEV_LEFT, EVDEV_RIGHT, EVDEV_TAB, LevelShift,
+    VI_ENTRIES, XKB_KEYCODE_OFFSET, build_xkb_keymap, lookup_char,
 };
 use wayland_im_vtech::types::ModifierMask;
 
@@ -116,25 +116,24 @@ impl XkbHarness {
         unsafe { xkb_keymap_mod_get_index(self.keymap.0.as_ptr(), name.as_ptr()) }
     }
 
-    fn set_depressed_mods(&mut self, mods: u32) {
+    fn set_mods(&mut self, mods: u32) {
         unsafe {
             xkb_state_update_mask(self.state.0.as_ptr(), mods, 0, 0, 0, 0, 0);
         }
     }
 
-    fn resolve_utf32(&mut self, evdev_code: u16, shifted: bool) -> u32 {
-        let mods = if shifted {
-            ModifierMask::SHIFT.xkb_mods_depressed()
-        } else {
-            0
-        };
-        self.set_depressed_mods(mods);
+    fn resolve_utf32(&mut self, evdev_code: u16, shifted: bool, level_shift: LevelShift) -> u32 {
+        let mut mods = level_shift.xkb_mod_mask();
+        if shifted {
+            mods |= ModifierMask::SHIFT.xkb_mods_depressed();
+        }
+        self.set_mods(mods);
         let xkb_code = u32::from(evdev_code + XKB_KEYCODE_OFFSET);
         unsafe { xkb_state_key_get_utf32(self.state.0.as_ptr(), xkb_code) }
     }
 
     fn resolve_sym(&mut self, evdev_code: u16) -> u32 {
-        self.set_depressed_mods(0);
+        self.set_mods(0);
         let xkb_code = u32::from(evdev_code + XKB_KEYCODE_OFFSET);
         unsafe { xkb_state_key_get_one_sym(self.state.0.as_ptr(), xkb_code) }
     }
@@ -157,30 +156,36 @@ fn libxkbcommon_compiles_keymap_and_resolves_all_characters() {
     let mod4_idx = harness.mod_index(c"Mod4");
     assert_eq!(1u32 << mod4_idx, ModifierMask::SUPER.xkb_mods_depressed());
 
+    let mod3_idx = harness.mod_index(c"Mod3");
+    assert_eq!(1u32 << mod3_idx, LevelShift::Level5.xkb_mod_mask());
+
+    let mod5_idx = harness.mod_index(c"Mod5");
+    assert_eq!(1u32 << mod5_idx, LevelShift::Level3.xkb_mod_mask());
+
     for entry in &VI_ENTRIES {
-        let lower_cp = harness.resolve_utf32(entry.evdev_code, false);
+        let lower_cp = harness.resolve_utf32(entry.evdev_code, false, entry.level_shift);
         assert_eq!(
             lower_cp, entry.lower as u32,
-            "evdev {} unshifted resolved to U+{lower_cp:04X}, expected '{}' (U+{:04X})",
-            entry.evdev_code, entry.lower, entry.lower as u32
+            "evdev {} {:?} unshifted resolved to U+{lower_cp:04X}, expected '{}' (U+{:04X})",
+            entry.evdev_code, entry.level_shift, entry.lower, entry.lower as u32
         );
 
-        let upper_cp = harness.resolve_utf32(entry.evdev_code, true);
+        let upper_cp = harness.resolve_utf32(entry.evdev_code, true, entry.level_shift);
         assert_eq!(
             upper_cp, entry.upper as u32,
-            "evdev {} shifted resolved to U+{upper_cp:04X}, expected '{}' (U+{:04X})",
-            entry.evdev_code, entry.upper, entry.upper as u32
+            "evdev {} {:?} shifted resolved to U+{upper_cp:04X}, expected '{}' (U+{:04X})",
+            entry.evdev_code, entry.level_shift, entry.upper, entry.upper as u32
         );
     }
 
     for byte in 0x20u8..=0x7Eu8 {
         let ch = char::from(byte);
         let spec = lookup_char(ch).expect("ASCII printable char missing");
-        let resolved = harness.resolve_utf32(spec.evdev_code, spec.needs_shift);
+        let resolved = harness.resolve_utf32(spec.evdev_code, spec.needs_shift, spec.level_shift);
         assert_eq!(
             resolved, ch as u32,
-            "ASCII '{ch}' resolved to U+{resolved:04X} via evdev {} shift={}",
-            spec.evdev_code, spec.needs_shift
+            "ASCII '{ch}' resolved to U+{resolved:04X} via evdev {} shift={} {:?}",
+            spec.evdev_code, spec.needs_shift, spec.level_shift
         );
     }
 
