@@ -1,3 +1,2 @@
-pub mod keymap_table;
+pub mod keymap;
 pub mod virtual_kb;
-pub mod xkb_builder;

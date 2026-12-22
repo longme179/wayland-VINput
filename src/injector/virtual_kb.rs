@@ -13,8 +13,7 @@ use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
     zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1,
 };
 
-use super::keymap_table::{EVDEV_BACKSPACE, lookup_char};
-use super::xkb_builder::{build_xkb_keymap, write_keymap_memfd};
+use super::keymap::{EVDEV_BACKSPACE, build_xkb_keymap, lookup_char, write_keymap_memfd};
 use crate::types::ModifierMask;
 
 const KEYMAP_FORMAT_XKB_V1: u32 = 1;

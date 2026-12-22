@@ -3,8 +3,8 @@ use std::process::ExitCode;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use wayland_im_vtech::injector::keymap::build_xkb_keymap;
 use wayland_im_vtech::injector::virtual_kb::VirtualKeyboard;
-use wayland_im_vtech::injector::xkb_builder::build_xkb_keymap;
 
 const DEFAULT_DELAY_MS: u64 = 2000;
 const DEFAULT_BENCH_ITERS: usize = 100;

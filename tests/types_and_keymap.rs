@@ -3,10 +3,10 @@ use std::fs::File;
 use std::io::Read;
 use std::process::Command;
 
-use wayland_im_vtech::injector::keymap_table::{
-    EVDEV_ENTER, EVDEV_SPACE, EVDEV_TAB, KeySpec, VI_ENTRIES, XKB_KEYCODE_OFFSET, lookup_char,
+use wayland_im_vtech::injector::keymap::{
+    EVDEV_ENTER, EVDEV_SPACE, EVDEV_TAB, KeySpec, VI_ENTRIES, XKB_KEYCODE_OFFSET, build_xkb_keymap,
+    lookup_char, write_keymap_memfd,
 };
-use wayland_im_vtech::injector::xkb_builder::{build_xkb_keymap, write_keymap_memfd};
 use wayland_im_vtech::types::{AppProfile, InputMode, ModifierMask, WindowId};
 
 const EXPECTED_VI_LOWER: &str =

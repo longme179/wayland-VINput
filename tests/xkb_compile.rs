@@ -1,11 +1,10 @@
 use std::ffi::{CStr, CString, c_char, c_int};
 use std::ptr::NonNull;
 
-use wayland_im_vtech::injector::keymap_table::{
+use wayland_im_vtech::injector::keymap::{
     EVDEV_BACKSPACE, EVDEV_ENTER, EVDEV_ESC, EVDEV_LEFT, EVDEV_RIGHT, EVDEV_TAB, VI_ENTRIES,
-    XKB_KEYCODE_OFFSET, lookup_char,
+    XKB_KEYCODE_OFFSET, build_xkb_keymap, lookup_char,
 };
-use wayland_im_vtech::injector::xkb_builder::build_xkb_keymap;
 use wayland_im_vtech::types::ModifierMask;
 
 #[repr(C)]
