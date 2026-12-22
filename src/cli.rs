@@ -1,0 +1,140 @@
+pub const DEFAULT_DELAY_MS: u64 = 2000;
+pub const DEFAULT_BENCH_ITERS: usize = 100;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    Help,
+    DumpXkb,
+    PocType {
+        text: String,
+        delay_ms: u64,
+        backspaces: usize,
+    },
+    BenchVk {
+        iters: usize,
+        delay_ms: u64,
+    },
+    PassthroughTest {
+        stats: bool,
+        duration_secs: Option<u64>,
+    },
+}
+
+pub fn usage() -> &'static str {
+    "Usage:\n  wayland-im-vtech --dump-xkb\n  wayland-im-vtech --poc-type <text> [--delay-ms <ms>] [--backspaces <n>]\n  wayland-im-vtech --bench-vk [--iters <n>] [--delay-ms <ms>]\n  wayland-im-vtech --passthrough-test [--stats] [--duration-secs <n>]"
+}
+
+pub fn parse_args<I>(mut args: I) -> Result<Command, String>
+where
+    I: Iterator<Item = String>,
+{
+    let Some(mode) = args.next() else {
+        return Err(usage().to_string());
+    };
+
+    match mode.as_str() {
+        "--dump-xkb" => {
+            if let Some(extra) = args.next() {
+                return Err(format!("unexpected argument: {extra}\n{}", usage()));
+            }
+            Ok(Command::DumpXkb)
+        }
+        "--poc-type" => {
+            let text = args
+                .next()
+                .ok_or_else(|| format!("missing <text> after --poc-type\n{}", usage()))?;
+            let mut delay_ms = DEFAULT_DELAY_MS;
+            let mut backspaces = 0usize;
+
+            while let Some(flag) = args.next() {
+                match flag.as_str() {
+                    "--delay-ms" => {
+                        let raw = args
+                            .next()
+                            .ok_or_else(|| "missing value after --delay-ms".to_string())?;
+                        delay_ms = raw
+                            .parse()
+                            .map_err(|_| format!("invalid --delay-ms value: {raw}"))?;
+                    }
+                    "--backspaces" => {
+                        let raw = args
+                            .next()
+                            .ok_or_else(|| "missing value after --backspaces".to_string())?;
+                        backspaces = raw
+                            .parse()
+                            .map_err(|_| format!("invalid --backspaces value: {raw}"))?;
+                    }
+                    other => return Err(format!("unknown flag: {other}\n{}", usage())),
+                }
+            }
+
+            Ok(Command::PocType {
+                text,
+                delay_ms,
+                backspaces,
+            })
+        }
+        "--bench-vk" => {
+            let mut iters = DEFAULT_BENCH_ITERS;
+            let mut delay_ms = DEFAULT_DELAY_MS;
+
+            while let Some(flag) = args.next() {
+                match flag.as_str() {
+                    "--iters" => {
+                        let raw = args
+                            .next()
+                            .ok_or_else(|| "missing value after --iters".to_string())?;
+                        iters = raw
+                            .parse()
+                            .map_err(|_| format!("invalid --iters value: {raw}"))?;
+                    }
+                    "--delay-ms" => {
+                        let raw = args
+                            .next()
+                            .ok_or_else(|| "missing value after --delay-ms".to_string())?;
+                        delay_ms = raw
+                            .parse()
+                            .map_err(|_| format!("invalid --delay-ms value: {raw}"))?;
+                    }
+                    other => return Err(format!("unknown flag: {other}\n{}", usage())),
+                }
+            }
+
+            if iters == 0 {
+                return Err("--iters must be at least 1".to_string());
+            }
+
+            Ok(Command::BenchVk { iters, delay_ms })
+        }
+        "--passthrough-test" => {
+            let mut stats = false;
+            let mut duration_secs = None;
+
+            while let Some(flag) = args.next() {
+                match flag.as_str() {
+                    "--stats" => stats = true,
+                    "--duration-secs" => {
+                        let raw = args
+                            .next()
+                            .ok_or_else(|| "missing value after --duration-secs".to_string())?;
+                        let secs: u64 = raw
+                            .parse()
+                            .map_err(|_| format!("invalid --duration-secs value: {raw}"))?;
+                        if secs == 0 {
+                            return Err("--duration-secs must be at least 1".to_string());
+                        }
+                        duration_secs = Some(secs);
+                    }
+                    other => return Err(format!("unknown flag: {other}\n{}", usage())),
+                }
+            }
+
+            Ok(Command::PassthroughTest {
+                stats,
+                duration_secs,
+            })
+        }
+        "-h" | "--help" => Ok(Command::Help),
+        other => Err(format!("unknown command: {other}\n{}", usage())),
+    }
+}
