@@ -145,15 +145,29 @@ pub struct TelexEngine {
     active: WordBuffer,
     undo_stack: UndoStack,
     macros: MacroTable,
+    restore_double_tone_undo: bool,
 }
 
 impl TelexEngine {
     pub fn new(macros: MacroTable) -> Self {
+        Self::with_options(macros, false)
+    }
+
+    pub fn with_options(macros: MacroTable, restore_double_tone_undo: bool) -> Self {
         Self {
             active: WordBuffer::default(),
             undo_stack: UndoStack::default(),
             macros,
+            restore_double_tone_undo,
         }
+    }
+
+    pub fn set_restore_double_tone_undo(&mut self, enabled: bool) {
+        self.restore_double_tone_undo = enabled;
+    }
+
+    pub fn restore_double_tone_undo(&self) -> bool {
+        self.restore_double_tone_undo
     }
 
     pub fn feed_char(&mut self, ch: char) -> TextDiff {
@@ -162,7 +176,7 @@ impl TelexEngine {
         }
 
         let old = self.active.rendered().to_string();
-        self.active.push_char(ch);
+        self.active.push_char(ch, self.restore_double_tone_undo);
 
         if !self.active.is_raw_locked()
             && !self.active.has_explicit_undo()
@@ -174,27 +188,23 @@ impl TelexEngine {
         compute_minimal_diff(&old, self.active.rendered())
     }
 
-    pub fn feed_boundary(&mut self, ch: char) -> TextDiff {
-        let clears_undo = matches!(ch, '\n' | '\r' | '\t');
+    pub fn commit_boundary(&mut self, separator: char) -> TextDiff {
+        let clears_undo = matches!(separator, '\n' | '\r' | '\t');
 
         if self.active.is_empty() {
             self.undo_stack.clear();
-            return TextDiff {
-                backspaces: 0,
-                text: ch.to_string(),
-            };
+            return TextDiff::empty();
         }
 
         let old = self.active.rendered().to_string();
 
         if let Some(expanded) = self.macros.expand(self.active.raw()) {
-            let mut diff = compute_minimal_diff(&old, &expanded);
-            diff.text.push(ch);
+            let diff = compute_minimal_diff(&old, &expanded);
             if clears_undo {
                 self.undo_stack.clear();
             } else {
                 self.undo_stack
-                    .push(WordBuffer::from_committed(&expanded), ch);
+                    .push(WordBuffer::from_committed(&expanded), separator);
             }
             self.active.clear();
             return diff;
@@ -209,16 +219,21 @@ impl TelexEngine {
             self.active.force_restore_raw();
         }
 
-        let mut diff = compute_minimal_diff(&old, self.active.rendered());
-        diff.text.push(ch);
+        let diff = compute_minimal_diff(&old, self.active.rendered());
 
         let committed = std::mem::take(&mut self.active);
         if clears_undo {
             self.undo_stack.clear();
         } else {
-            self.undo_stack.push(committed, ch);
+            self.undo_stack.push(committed, separator);
         }
 
+        diff
+    }
+
+    pub fn feed_boundary(&mut self, ch: char) -> TextDiff {
+        let mut diff = self.commit_boundary(ch);
+        diff.text.push(ch);
         diff
     }
 

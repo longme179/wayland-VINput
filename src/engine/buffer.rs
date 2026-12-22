@@ -99,7 +99,7 @@ impl WordBuffer {
         self.explicit_undo
     }
 
-    pub fn push_char(&mut self, ch: char) -> bool {
+    pub fn push_char(&mut self, ch: char, restore_double_tone_undo: bool) -> bool {
         self.raw.push(ch);
         let upper = ch.is_ascii_uppercase();
         let lower = ch.to_ascii_lowercase();
@@ -119,7 +119,9 @@ impl WordBuffer {
             'e' => self.handle_circumflex(BaseVowel::E, UNDO_E, upper, prev_action),
             'o' => self.handle_o(upper, prev_action),
             'w' => self.handle_w(upper, prev_action),
-            's' | 'f' | 'r' | 'x' | 'j' | 'z' => self.handle_tone(lower, upper, prev_action),
+            's' | 'f' | 'r' | 'x' | 'j' | 'z' => {
+                self.handle_tone(lower, upper, prev_action, restore_double_tone_undo)
+            }
             _ => {
                 self.append_literal(lower, upper);
                 self.last_action = LastAction::None;
@@ -208,6 +210,9 @@ impl WordBuffer {
                     self.letters.push(Letter::consonant('d', upper));
                     self.undone_keys |= UNDO_D;
                     self.explicit_undo = prev == LastAction::DStroke;
+                    if self.explicit_undo {
+                        self.raw.pop();
+                    }
                     self.last_action = LastAction::None;
                     return true;
                 }
@@ -262,6 +267,9 @@ impl WordBuffer {
             self.append_literal(target.as_ascii(), upper);
             self.undone_keys |= undo_bit;
             self.explicit_undo = prev == LastAction::Circumflex(target);
+            if self.explicit_undo {
+                self.raw.pop();
+            }
             self.last_action = LastAction::None;
             return true;
         }
@@ -282,12 +290,15 @@ impl WordBuffer {
     }
 
     fn can_circumflex_at(&self, idx: usize, target: BaseVowel) -> bool {
-        let prev_vowel = idx
-            .checked_sub(1)
-            .and_then(|i| match self.letters[i].kind {
+        let prev_vowel = idx.checked_sub(1).and_then(|i| {
+            if i == 1 && (is_qu_onset(&self.letters) || is_gi_onset(&self.letters)) {
+                return None;
+            }
+            match self.letters[i].kind {
                 LetterKind::Vowel { base, shape, .. } => Some((base, shape)),
                 _ => None,
-            });
+            }
+        });
         let next_vowel = self.letters.get(idx + 1).and_then(|l| match l.kind {
             LetterKind::Vowel { base, shape, .. } => Some((base, shape)),
             _ => None,
@@ -357,7 +368,8 @@ impl WordBuffer {
             )
         );
         if both_horn {
-            if self.standalone_w_idx == Some(u_idx) {
+            let was_standalone_w = self.standalone_w_idx == Some(u_idx);
+            if was_standalone_w {
                 let orig_upper = self.letters[u_idx].upper;
                 self.letters[u_idx] = Letter::consonant('w', orig_upper);
                 self.standalone_w_idx = None;
@@ -368,6 +380,9 @@ impl WordBuffer {
             self.append_literal('w', upper);
             self.undone_keys |= UNDO_W;
             self.explicit_undo = prev == LastAction::WShape;
+            if self.explicit_undo && !was_standalone_w {
+                self.raw.pop();
+            }
             self.last_action = LastAction::None;
         } else {
             self.set_vowel_shape(u_idx, VowelShape::Horn);
@@ -386,6 +401,9 @@ impl WordBuffer {
         self.standalone_w_idx = None;
         self.undone_keys |= UNDO_W;
         self.explicit_undo = prev == LastAction::StandaloneW;
+        if self.explicit_undo {
+            self.raw.pop();
+        }
         self.last_action = LastAction::None;
         if find_tone_target(&self.letters).is_none() {
             self.tone = Tone::None;
@@ -409,6 +427,9 @@ impl WordBuffer {
         self.append_literal('w', upper);
         self.undone_keys |= UNDO_W;
         self.explicit_undo = prev == LastAction::WShape;
+        if self.explicit_undo {
+            self.raw.pop();
+        }
         self.last_action = LastAction::None;
         true
     }
@@ -535,7 +556,13 @@ impl WordBuffer {
         }
     }
 
-    fn handle_tone(&mut self, lower: char, upper: bool, prev: LastAction) -> bool {
+    fn handle_tone(
+        &mut self,
+        lower: char,
+        upper: bool,
+        prev: LastAction,
+        restore_double_tone_undo: bool,
+    ) -> bool {
         let Some(new_tone) = telex_tone_key(lower) else {
             self.append_literal(lower, upper);
             self.last_action = LastAction::None;
@@ -558,6 +585,7 @@ impl WordBuffer {
                 self.append_literal('z', upper);
                 self.undone_keys |= UNDO_Z;
                 self.explicit_undo = true;
+                self.raw.pop();
                 self.last_action = LastAction::None;
                 return true;
             }
@@ -577,6 +605,9 @@ impl WordBuffer {
             self.append_literal(lower, upper);
             self.undone_keys |= UNDO_TONE;
             self.explicit_undo = prev == LastAction::Tone(new_tone) && !self.tone_replaced;
+            if self.explicit_undo && !restore_double_tone_undo && self.has_only_plain_letters() {
+                self.raw.pop();
+            }
             self.last_action = LastAction::None;
             return true;
         }
@@ -618,6 +649,19 @@ impl WordBuffer {
         if let LetterKind::Vowel { shape, .. } = &mut self.letters[idx].kind {
             *shape = new_shape;
         }
+    }
+
+    fn has_only_plain_letters(&self) -> bool {
+        self.letters.iter().all(|l| {
+            matches!(
+                l.kind,
+                LetterKind::Consonant(_)
+                    | LetterKind::Vowel {
+                        shape: VowelShape::Plain,
+                        ..
+                    }
+            )
+        })
     }
 
     fn apply_tone_placement(&mut self) {

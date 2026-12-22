@@ -73,8 +73,12 @@ pub struct InputRouter {
 
 impl InputRouter {
     pub fn new(macros: MacroTable) -> Self {
+        Self::with_options(macros, false)
+    }
+
+    pub fn with_options(macros: MacroTable, restore_double_tone_undo: bool) -> Self {
         Self {
-            engine: TelexEngine::new(macros),
+            engine: TelexEngine::with_options(macros, restore_double_tone_undo),
             swallowed_keys: KeyBitset::new(),
             uinput_held: KeyBitset::new(),
             caps_lock: false,
@@ -82,7 +86,20 @@ impl InputRouter {
     }
 
     pub fn reload_macros(&mut self, macros: MacroTable) {
-        self.engine = TelexEngine::new(macros);
+        let restore = self.engine.restore_double_tone_undo();
+        self.engine = TelexEngine::with_options(macros, restore);
+    }
+
+    pub fn reload_config(&mut self, macros: MacroTable, restore_double_tone_undo: bool) {
+        self.engine = TelexEngine::with_options(macros, restore_double_tone_undo);
+    }
+
+    pub fn set_restore_double_tone_undo(&mut self, enabled: bool) {
+        self.engine.set_restore_double_tone_undo(enabled);
+    }
+
+    pub fn restore_double_tone_undo(&self) -> bool {
+        self.engine.restore_double_tone_undo()
     }
 
     pub fn flush(&mut self) {
@@ -179,6 +196,34 @@ impl InputRouter {
                         browser_safe,
                     });
                 }
+            }
+            return;
+        }
+
+        if mods.contains(ModifierMask::SHIFT) && matches!(code, EVDEV_ENTER | EVDEV_TAB) {
+            let boundary_ch = if code == EVDEV_ENTER { '\n' } else { '\t' };
+            if self.engine.is_composing() {
+                self.swallowed_keys.set(code);
+                let diff = self.engine.commit_boundary(boundary_ch);
+                if !diff.is_empty() {
+                    out.push(OutputOp::VkDiff {
+                        backspaces: diff.backspaces,
+                        text: diff.text,
+                        browser_safe,
+                    });
+                }
+                out.push(OutputOp::VkKeyTap {
+                    evdev_code: code,
+                    shift: true,
+                });
+            } else if value == 2 && self.swallowed_keys.contains(code) {
+                out.push(OutputOp::VkKeyTap {
+                    evdev_code: code,
+                    shift: true,
+                });
+            } else {
+                self.engine.flush();
+                self.emit_uinput(code, value, out);
             }
             return;
         }

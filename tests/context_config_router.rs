@@ -133,6 +133,7 @@ fn config_defaults_and_full_toml_parsing_behave_as_specified() {
         defaults.browser_safe_strategy,
         BrowserSafeStrategy::SpaceBackspace
     );
+    assert!(!defaults.restore_double_tone_undo);
     assert_eq!(defaults.profile_for_app("kitty"), AppProfile::AutoEn);
     assert_eq!(defaults.profile_for_app("Kitty"), AppProfile::AutoEn);
     assert_eq!(
@@ -164,6 +165,7 @@ fn config_defaults_and_full_toml_parsing_behave_as_specified() {
     let raw = r#"
 default_profile = "auto-en"
 browser_safe_strategy = "shift-left"
+restore_double_tone_undo = true
 
 [profiles]
 auto_en = ["kitty", "steam_app_*", "overlap"]
@@ -177,6 +179,7 @@ dc = "được"
     let parsed = parse_config_str(raw).expect("valid full TOML");
     assert_eq!(parsed.default_profile, AppProfile::AutoEn);
     assert_eq!(parsed.browser_safe_strategy, BrowserSafeStrategy::ShiftLeft);
+    assert!(parsed.restore_double_tone_undo);
     assert_eq!(parsed.profile_for_app("prio_vi"), AppProfile::StandardVi);
     assert_eq!(parsed.profile_for_app("PRIO_VI"), AppProfile::StandardVi);
     assert_eq!(parsed.profile_for_app("overlap"), AppProfile::BrowserSafe);
@@ -209,6 +212,10 @@ fn config_errors_distinguish_parse_and_io_failures() {
     ));
     assert!(matches!(
         parse_config_str("browser_safe_strategy = \"magic\""),
+        Err(ConfigError::Parse(_))
+    ));
+    assert!(matches!(
+        parse_config_str("restore_double_tone_undo = \"yes\""),
         Err(ConfigError::Parse(_))
     ));
 
@@ -1073,6 +1080,328 @@ fn router_repeated_space_after_word_stays_serialized_and_clears_undo() {
         &mut bs_ops,
     );
     assert!(!router.is_composing());
+}
+
+#[test]
+fn router_shift_enter_and_shift_tab_preserve_shift_and_order() {
+    for (key_code, boundary_label) in [(EVDEV_ENTER, "Enter"), (EVDEV_TAB, "Tab")] {
+        let mut router = InputRouter::new(MacroTable::new());
+
+        let (_, screen) = type_ascii_with_router(
+            &mut router,
+            "xin",
+            InputMode::Vietnamese,
+            AppProfile::StandardVi,
+        );
+        assert_eq!(screen, "xin");
+        assert!(router.is_composing());
+
+        let mut ops = Vec::new();
+        router.handle_key(
+            EVDEV_LEFTSHIFT,
+            1,
+            ModifierMask::SHIFT,
+            InputMode::Vietnamese,
+            AppProfile::StandardVi,
+            &mut ops,
+        );
+        router.handle_key(
+            key_code,
+            1,
+            ModifierMask::SHIFT,
+            InputMode::Vietnamese,
+            AppProfile::StandardVi,
+            &mut ops,
+        );
+        router.handle_key(
+            key_code,
+            2,
+            ModifierMask::SHIFT,
+            InputMode::Vietnamese,
+            AppProfile::StandardVi,
+            &mut ops,
+        );
+        router.handle_key(
+            key_code,
+            0,
+            ModifierMask::SHIFT,
+            InputMode::Vietnamese,
+            AppProfile::StandardVi,
+            &mut ops,
+        );
+        router.handle_key(
+            EVDEV_LEFTSHIFT,
+            0,
+            ModifierMask::NONE,
+            InputMode::Vietnamese,
+            AppProfile::StandardVi,
+            &mut ops,
+        );
+
+        assert!(!router.is_composing(), "Shift+{boundary_label} must commit");
+        assert_eq!(
+            ops,
+            vec![
+                OutputOp::UinputKey {
+                    code: EVDEV_LEFTSHIFT,
+                    value: 1,
+                },
+                OutputOp::VkKeyTap {
+                    evdev_code: key_code,
+                    shift: true,
+                },
+                OutputOp::VkKeyTap {
+                    evdev_code: key_code,
+                    shift: true,
+                },
+                OutputOp::UinputKey {
+                    code: EVDEV_LEFTSHIFT,
+                    value: 0,
+                },
+            ],
+            "plain composing word Shift+{boundary_label} ops mismatch"
+        );
+
+        let mut bs_ops = Vec::new();
+        router.handle_key(
+            EVDEV_BACKSPACE,
+            1,
+            ModifierMask::NONE,
+            InputMode::Vietnamese,
+            AppProfile::StandardVi,
+            &mut bs_ops,
+        );
+        router.handle_key(
+            EVDEV_BACKSPACE,
+            0,
+            ModifierMask::NONE,
+            InputMode::Vietnamese,
+            AppProfile::StandardVi,
+            &mut bs_ops,
+        );
+        assert!(
+            !router.is_composing(),
+            "Shift+{boundary_label} must clear undo stack"
+        );
+
+        let (_, mut restore_screen) = type_ascii_with_router(
+            &mut router,
+            "use",
+            InputMode::Vietnamese,
+            AppProfile::BrowserSafe,
+        );
+        assert_eq!(restore_screen, "ué");
+
+        let mut restore_ops = Vec::new();
+        router.handle_key(
+            key_code,
+            1,
+            ModifierMask::SHIFT,
+            InputMode::Vietnamese,
+            AppProfile::BrowserSafe,
+            &mut restore_ops,
+        );
+        router.handle_key(
+            key_code,
+            0,
+            ModifierMask::SHIFT,
+            InputMode::Vietnamese,
+            AppProfile::BrowserSafe,
+            &mut restore_ops,
+        );
+        assert!(!router.is_composing());
+        assert_eq!(
+            restore_ops,
+            vec![
+                OutputOp::VkDiff {
+                    backspaces: 1,
+                    text: "se".to_string(),
+                    browser_safe: true,
+                },
+                OutputOp::VkKeyTap {
+                    evdev_code: key_code,
+                    shift: true,
+                },
+            ],
+            "raw-restore Shift+{boundary_label} must emit VkDiff before VkKeyTap"
+        );
+        apply_vk_ops(&restore_ops[..1], &mut restore_screen);
+        assert_eq!(restore_screen, "use");
+
+        let mut macros = MacroTable::new();
+        macros.insert("ko", "không");
+        let mut macro_router = InputRouter::new(macros);
+        let (_, mut macro_screen) = type_ascii_with_router(
+            &mut macro_router,
+            "ko",
+            InputMode::Vietnamese,
+            AppProfile::StandardVi,
+        );
+        assert_eq!(macro_screen, "ko");
+        let mut macro_ops = Vec::new();
+        macro_router.handle_key(
+            key_code,
+            1,
+            ModifierMask::SHIFT,
+            InputMode::Vietnamese,
+            AppProfile::StandardVi,
+            &mut macro_ops,
+        );
+        macro_router.handle_key(
+            key_code,
+            0,
+            ModifierMask::SHIFT,
+            InputMode::Vietnamese,
+            AppProfile::StandardVi,
+            &mut macro_ops,
+        );
+        assert!(!macro_router.is_composing());
+        assert_eq!(
+            macro_ops,
+            vec![
+                OutputOp::VkDiff {
+                    backspaces: 1,
+                    text: "hông".to_string(),
+                    browser_safe: false,
+                },
+                OutputOp::VkKeyTap {
+                    evdev_code: key_code,
+                    shift: true,
+                },
+            ],
+            "macro Shift+{boundary_label} must expand before VkKeyTap"
+        );
+        apply_vk_ops(&macro_ops[..1], &mut macro_screen);
+        assert_eq!(macro_screen, "không");
+
+        let mut idle_router = InputRouter::new(MacroTable::new());
+        let _ = type_ascii_with_router(
+            &mut idle_router,
+            "xin ",
+            InputMode::Vietnamese,
+            AppProfile::StandardVi,
+        );
+        assert!(!idle_router.is_composing());
+
+        let mut idle_ops = Vec::new();
+        idle_router.handle_key(
+            key_code,
+            1,
+            ModifierMask::SHIFT,
+            InputMode::Vietnamese,
+            AppProfile::StandardVi,
+            &mut idle_ops,
+        );
+        idle_router.handle_key(
+            key_code,
+            2,
+            ModifierMask::SHIFT,
+            InputMode::Vietnamese,
+            AppProfile::StandardVi,
+            &mut idle_ops,
+        );
+        idle_router.handle_key(
+            key_code,
+            0,
+            ModifierMask::SHIFT,
+            InputMode::Vietnamese,
+            AppProfile::StandardVi,
+            &mut idle_ops,
+        );
+        assert_eq!(
+            idle_ops,
+            vec![
+                OutputOp::UinputKey {
+                    code: key_code,
+                    value: 1,
+                },
+                OutputOp::UinputKey {
+                    code: key_code,
+                    value: 2,
+                },
+                OutputOp::UinputKey {
+                    code: key_code,
+                    value: 0,
+                },
+            ],
+            "idle Shift+{boundary_label} must pass through uinput"
+        );
+        let mut idle_bs = Vec::new();
+        idle_router.handle_key(
+            EVDEV_BACKSPACE,
+            1,
+            ModifierMask::NONE,
+            InputMode::Vietnamese,
+            AppProfile::StandardVi,
+            &mut idle_bs,
+        );
+        idle_router.handle_key(
+            EVDEV_BACKSPACE,
+            0,
+            ModifierMask::NONE,
+            InputMode::Vietnamese,
+            AppProfile::StandardVi,
+            &mut idle_bs,
+        );
+        assert!(
+            !idle_router.is_composing(),
+            "idle Shift+{boundary_label} must flush previous undo stack"
+        );
+    }
+}
+
+#[test]
+fn router_restore_double_tone_undo_config_and_reload() {
+    let mut router = InputRouter::with_options(MacroTable::new(), true);
+    assert!(router.restore_double_tone_undo());
+
+    let (_, coffee_true) = type_ascii_with_router(
+        &mut router,
+        "coffee ",
+        InputMode::Vietnamese,
+        AppProfile::StandardVi,
+    );
+    assert_eq!(coffee_true, "coffee ");
+
+    let (_, loook_true) = type_ascii_with_router(
+        &mut router,
+        "loook ",
+        InputMode::Vietnamese,
+        AppProfile::StandardVi,
+    );
+    assert_eq!(loook_true, "look ");
+
+    let mut macros = MacroTable::new();
+    macros.insert("ko", "không");
+    router.reload_macros(macros);
+    assert!(router.restore_double_tone_undo());
+    let (_, buffer_after_macro_reload) = type_ascii_with_router(
+        &mut router,
+        "buffer ",
+        InputMode::Vietnamese,
+        AppProfile::StandardVi,
+    );
+    assert_eq!(buffer_after_macro_reload, "buffer ");
+
+    router.reload_config(MacroTable::new(), false);
+    assert!(!router.restore_double_tone_undo());
+    let (_, turrn_false) = type_ascii_with_router(
+        &mut router,
+        "turrn ",
+        InputMode::Vietnamese,
+        AppProfile::StandardVi,
+    );
+    assert_eq!(turrn_false, "turn ");
+
+    router.set_restore_double_tone_undo(true);
+    assert!(router.restore_double_tone_undo());
+    let (_, office_true) = type_ascii_with_router(
+        &mut router,
+        "office ",
+        InputMode::Vietnamese,
+        AppProfile::StandardVi,
+    );
+    assert_eq!(office_true, "office ");
 }
 
 #[test]

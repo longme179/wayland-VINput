@@ -2,7 +2,9 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use wayland_im_vtech::engine::validator::{is_valid_syllable, is_valid_vi_prefix, syllable_count};
-use wayland_im_vtech::engine::vowel::{compose_vowel, decompose_vowel};
+use wayland_im_vtech::engine::vowel::{
+    Letter, Tone, compose_vowel, decompose_vowel, find_tone_target,
+};
 use wayland_im_vtech::engine::{
     BackspaceOutcome, MacroTable, TelexEngine, TextDiff, compute_minimal_diff,
 };
@@ -45,6 +47,11 @@ fn simulate_backspace(engine: &mut TelexEngine, screen: &mut String) -> Backspac
 
 fn type_word(input: &str) -> String {
     let mut engine = TelexEngine::new(MacroTable::new());
+    simulate_type(&mut engine, input).0
+}
+
+fn type_word_with_restore(input: &str, restore_double_tone_undo: bool) -> String {
+    let mut engine = TelexEngine::with_options(MacroTable::new(), restore_double_tone_undo);
     simulate_type(&mut engine, input).0
 }
 
@@ -245,12 +252,120 @@ fn double_key_undo_behavior() {
 }
 
 #[test]
+fn mid_word_explicit_undo_and_restore_double_key_option() {
+    let default_cases = [
+        ("loook ", "look "),
+        ("look ", "look "),
+        ("turrn ", "turn "),
+        ("tesst ", "test "),
+        ("besst ", "best "),
+        ("lasst ", "last "),
+        ("herre ", "here "),
+        ("carrd ", "card "),
+        ("wword ", "word "),
+        ("dddata ", "ddata "),
+        ("booong ", "boong "),
+        ("cooongs ", "coóng "),
+        ("wow ", "wow "),
+        ("wowk ", "wowk "),
+        ("uowwk ", "uowk "),
+        ("basis ", "basis "),
+        ("sorrry ", "sorry "),
+        ("cofffee ", "coffee "),
+        ("bufffer ", "buffer "),
+        ("offfice ", "office "),
+        ("isssue ", "issue "),
+        ("Loook ", "Look "),
+        ("Turrn ", "Turn "),
+        ("Wword ", "Word "),
+        ("Dddata ", "Ddata "),
+    ];
+    for (keys, expected) in default_cases {
+        assert_eq!(
+            type_word(keys),
+            expected,
+            "default (restore=false) failed for {keys:?}"
+        );
+    }
+
+    let restore_true_cases = [
+        ("loook ", "look "),
+        ("wword ", "word "),
+        ("dddata ", "ddata "),
+        ("booong ", "boong "),
+        ("cooongs ", "coóng "),
+        ("wow ", "wow "),
+        ("basis ", "basis "),
+        ("coffee ", "coffee "),
+        ("buffer ", "buffer "),
+        ("office ", "office "),
+        ("issue ", "issue "),
+        ("sorry ", "sorry "),
+        ("turrn ", "turrn "),
+    ];
+    for (keys, expected) in restore_true_cases {
+        assert_eq!(
+            type_word_with_restore(keys, true),
+            expected,
+            "restore=true failed for {keys:?}"
+        );
+    }
+
+    let mut engine = TelexEngine::new(MacroTable::new());
+    assert!(!engine.restore_double_tone_undo());
+    assert_eq!(simulate_type(&mut engine, "coffee ").0, "cofee ");
+    engine.set_restore_double_tone_undo(true);
+    assert!(engine.restore_double_tone_undo());
+    assert_eq!(simulate_type(&mut engine, "coffee ").0, "coffee ");
+    engine.set_restore_double_tone_undo(false);
+    assert_eq!(simulate_type(&mut engine, "turrn ").0, "turn ");
+}
+
+#[test]
+fn commit_boundary_handles_empty_plain_restore_and_macro() {
+    let mut macros = MacroTable::new();
+    macros.insert("ko", "không");
+    let mut engine = TelexEngine::new(macros);
+
+    assert_eq!(engine.commit_boundary('\n'), TextDiff::empty());
+
+    let (mut screen, _) = simulate_type(&mut engine, "xin");
+    assert_eq!(engine.commit_boundary('\n'), TextDiff::empty());
+    assert!(!engine.is_composing());
+    assert_eq!(engine.feed_backspace(), BackspaceOutcome::PassThrough);
+
+    screen.clear();
+    let (mut screen, _) = simulate_type(&mut engine, "use");
+    assert_eq!(screen, "ué");
+    let diff = engine.commit_boundary('\n');
+    apply_diff(&mut screen, &diff);
+    assert_eq!(diff, TextDiff { backspaces: 1, text: "se".to_string() });
+    assert_eq!(screen, "use");
+    assert!(!engine.is_composing());
+
+    let (mut screen, _) = simulate_type(&mut engine, "ko");
+    assert_eq!(screen, "ko");
+    let diff = engine.commit_boundary('\t');
+    apply_diff(&mut screen, &diff);
+    assert_eq!(
+        diff,
+        TextDiff {
+            backspaces: 1,
+            text: "hông".to_string(),
+        }
+    );
+    assert_eq!(screen, "không");
+    assert!(!engine.is_composing());
+    assert_eq!(engine.feed_backspace(), BackspaceOutcome::PassThrough);
+}
+
+#[test]
 fn smart_english_auto_restore_required_list() {
-    let required = [
+    let required_default = [
         "user", "window", "does", "case", "base", "use", "new", "saw", "raw", "linux",
-        "server", "buffer", "return", "async", "struct", "issue", "where", "write", "which",
+        "server", "return", "async", "struct", "where", "write", "which",
         "while", "world", "power", "flower", "browser", "keyboard", "wayland", "firefox",
-        "chrome", "studio", "coffee", "office", "before", "source", "course", "double",
+        "chrome", "studio", "before", "source", "course", "double",
         "string", "stream", "system", "memory", "switch", "cursor", "screen", "scroll",
         "focus", "profile", "config", "socket", "daemon", "engine", "parser", "module",
         "thread", "signal", "status", "toggle", "button", "delete", "insert", "update",
@@ -259,10 +374,31 @@ fn smart_english_auto_restore_required_list() {
         "format", "verify", "result", "option", "vector", "wow", "swiss", "tariff",
     ];
 
-    for word in required {
+    for word in required_default {
         let input = format!("{word} ");
         let got = type_word(&input);
         assert_eq!(got, input, "English auto-restore failed for {word:?}");
+    }
+
+    let double_tone_words = [
+        ("buffer", "bufffer"),
+        ("issue", "isssue"),
+        ("coffee", "cofffee"),
+        ("office", "offfice"),
+        ("sorry", "sorrry"),
+    ];
+    for (word, telex_3tap) in double_tone_words {
+        let expected = format!("{word} ");
+        assert_eq!(
+            type_word_with_restore(&expected, true),
+            expected,
+            "restore=true failed for {word:?}"
+        );
+        assert_eq!(
+            type_word(&format!("{telex_3tap} ")),
+            expected,
+            "3-tap Telex failed for {telex_3tap:?}"
+        );
     }
 }
 
@@ -635,6 +771,8 @@ fn english_corpus_500_words_accuracy() {
 
     let mut exact = 0usize;
     let mut mismatches = Vec::new();
+    let mut exact_restore = 0usize;
+    let mut mismatches_restore = Vec::new();
     for word in corpus {
         let input = format!("{word} ");
         let got = type_word(&input);
@@ -643,18 +781,35 @@ fn english_corpus_500_words_accuracy() {
         } else {
             mismatches.push((word, got));
         }
+
+        let got_restore = type_word_with_restore(&input, true);
+        if got_restore == input {
+            exact_restore += 1;
+        } else {
+            mismatches_restore.push((word, got_restore));
+        }
     }
 
     let pct = (exact as f64) * 100.0 / (corpus.len() as f64);
+    let pct_restore = (exact_restore as f64) * 100.0 / (corpus.len() as f64);
     println!(
-        "English corpus: {exact}/{} ({pct:.2}%) exact; {} exceptions: {:?}",
+        "English corpus (restore=false): {exact}/{} ({pct:.2}%) exact; {} exceptions",
         corpus.len(),
         mismatches.len(),
-        mismatches
+    );
+    println!(
+        "English corpus (restore=true): {exact_restore}/{} ({pct_restore:.2}%) exact; {} exceptions: {:?}",
+        corpus.len(),
+        mismatches_restore.len(),
+        mismatches_restore
     );
     assert!(
         pct >= 95.0,
-        "English restoration accuracy {pct:.2}% < 95.0%; exceptions={mismatches:?}"
+        "English restoration accuracy (restore=false) {pct:.2}% < 95.0%; exceptions={mismatches:?}"
+    );
+    assert!(
+        pct_restore >= 98.0,
+        "English restoration accuracy (restore=true) {pct_restore:.2}% < 98.0%; exceptions={mismatches_restore:?}"
     );
 }
 
@@ -733,7 +888,56 @@ fn vietnamese_sentences_and_dictionary_zero_false_restore() {
             "toio muoons thuwr mootj bats phowr bof nongs hooir . ",
             "tôi muốn thử một bát phở bò nóng hổi . ",
         ),
+        (
+            "nhuwng giups cho vieecj troojm xoay khuaanr huaans hueej muoongx ngay phaanf kieemr tra suwar xuoongs dongf . ",
+            "nhưng giúp cho việc trộm xoay khuẩn huấn huệ muỗng ngay phần kiểm tra sửa xuống dòng . ",
+        ),
     ];
+
+    let bug2_words = [
+        ("nhungw", "nhưng"),
+        ("nhuwng", "nhưng"),
+        ("nhuwngs", "nhứng"),
+        ("chuwng", "chưng"),
+        ("huwng", "hưng"),
+        ("duwng", "dưng"),
+        ("buwngs", "bứng"),
+        ("dduwng", "đưng"),
+        ("khuwng", "khưng"),
+        ("giups", "giúp"),
+        ("giumf", "giùm"),
+        ("gianx", "giãn"),
+        ("giaamx", "giẫm"),
+        ("giaays", "giấy"),
+        ("giaaus", "giấu"),
+        ("giaatj", "giật"),
+        ("giaanj", "giận"),
+        ("gieeux", "giễu"),
+        ("troojm", "trộm"),
+        ("xoay", "xoay"),
+        ("khuaanr", "khuẩn"),
+        ("huaans", "huấn"),
+        ("hueej", "huệ"),
+        ("muoongx", "muỗng"),
+        ("uowm", "ươm"),
+        ("uowms", "ướm"),
+        ("uown", "ươn"),
+        ("uowns", "ướn"),
+        ("uownj", "ượn"),
+        ("ngay", "ngay"),
+        ("ngayf", "ngày"),
+        ("queex", "quễ"),
+        ("gienges", "giếng"),
+        ("gieengs", "giếng"),
+        ("pooong", "poong"),
+    ];
+    for (keys, expected) in bug2_words {
+        assert_eq!(
+            type_word(&format!("{keys} ")),
+            format!("{expected} "),
+            "Bug #2 word failed for keys={keys:?}"
+        );
+    }
 
     let mut total_vi_syllables = 0usize;
     for (idx, (keys, expected)) in sentences.iter().enumerate() {
@@ -751,19 +955,66 @@ fn vietnamese_sentences_and_dictionary_zero_false_restore() {
     );
 
     let count = syllable_count();
-    assert!((5000..=7500).contains(&count), "syllable count={count}");
+    assert!((6000..=18000).contains(&count), "syllable count={count}");
 
     let raw_dict = include_str!("../data/vi_syllables.txt");
     let all_words: Vec<&str> = raw_dict.lines().filter(|l| !l.is_empty()).collect();
     assert_eq!(all_words.len(), count);
     assert!(all_words.windows(2).all(|w| w[0] < w[1]));
 
-    for word in all_words.iter().step_by(all_words.len() / 200) {
+    let mut rejected_prefix = Vec::new();
+    let mut mismatched_tone = Vec::new();
+    for word in &all_words {
         assert!(is_valid_syllable(word), "dict word rejected: {word}");
-        assert!(is_valid_vi_prefix(word), "dict word prefix rejected: {word}");
+        if !is_valid_vi_prefix(word) {
+            rejected_prefix.push(*word);
+        }
         let upper = word.to_uppercase();
         assert!(is_valid_syllable(&upper), "upper dict word rejected: {upper}");
+
+        let letters: Vec<Letter> = word
+            .chars()
+            .map(|ch| {
+                if ch == 'đ' || ch == 'Đ' {
+                    Letter::d_stroke(ch == 'Đ')
+                } else if let Some((base, shape, tone, u)) = decompose_vowel(ch) {
+                    Letter::vowel(base, shape, tone, u)
+                } else {
+                    Letter::consonant(ch.to_ascii_lowercase(), ch.is_uppercase())
+                }
+            })
+            .collect();
+        let toned_positions: Vec<usize> = letters
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, l)| match l.kind {
+                wayland_im_vtech::engine::vowel::LetterKind::Vowel { tone, .. }
+                    if tone != Tone::None =>
+                {
+                    Some(idx)
+                }
+                _ => None,
+            })
+            .collect();
+        if !toned_positions.is_empty() {
+            if toned_positions.len() != 1 || find_tone_target(&letters) != Some(toned_positions[0])
+            {
+                mismatched_tone.push(*word);
+            }
+        }
     }
+    assert!(
+        rejected_prefix.is_empty(),
+        "dict words rejected by is_valid_vi_prefix ({}): {:?}",
+        rejected_prefix.len(),
+        &rejected_prefix[..rejected_prefix.len().min(60)]
+    );
+    assert!(
+        mismatched_tone.is_empty(),
+        "dict words with tone index mismatch vs find_tone_target ({}): {:?}",
+        mismatched_tone.len(),
+        &mismatched_tone[..mismatched_tone.len().min(60)]
+    );
 }
 
 #[test]

@@ -155,7 +155,7 @@ pub fn is_valid_vi_prefix(word: &str) -> bool {
         return true;
     }
 
-    is_valid_coda(parts.nucleus, parts.coda, parts.is_qu)
+    is_valid_coda(parts.nucleus, parts.coda, parts.is_qu, parts.is_gi)
 }
 
 struct SyllableParts<'a> {
@@ -353,7 +353,11 @@ fn is_valid_onset_vowel(
                 {
                     return false;
                 }
-                if nucleus.len() >= 2 {
+                if nucleus.len() >= 2
+                    && !(nucleus.len() == 2
+                        && vowel_key(nucleus[0]) == (BaseVowel::O, VowelShape::Plain)
+                        && vowel_key(nucleus[1]) == (BaseVowel::O, VowelShape::Plain))
+                {
                     return false;
                 }
             }
@@ -564,7 +568,7 @@ impl Coda {
     }
 }
 
-fn is_valid_coda(nucleus: &[Slot], coda: &[Slot], is_qu: bool) -> bool {
+fn is_valid_coda(nucleus: &[Slot], coda: &[Slot], is_qu: bool, is_gi: bool) -> bool {
     use BaseVowel::*;
     use VowelShape::*;
 
@@ -599,7 +603,7 @@ fn is_valid_coda(nucleus: &[Slot], coda: &[Slot], is_qu: bool) -> bool {
         }
         Coda::Ng => {
             if single {
-                !matches!(last, (E, Circumflex) | (I | Y, Plain) | (O, Horn))
+                !matches!(last, (I | Y, Plain) | (O, Horn)) && (is_gi || last != (E, Circumflex))
             } else if nucleus.len() == 2 {
                 !matches!(
                     (vowel_key(nucleus[0]), last),

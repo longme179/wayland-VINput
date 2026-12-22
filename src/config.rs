@@ -53,6 +53,7 @@ pub enum BrowserSafeStrategy {
 pub struct DaemonConfig {
     pub default_profile: AppProfile,
     pub browser_safe_strategy: BrowserSafeStrategy,
+    pub restore_double_tone_undo: bool,
     pub auto_en_apps: Vec<String>,
     pub browser_safe_apps: Vec<String>,
     pub standard_vi_apps: Vec<String>,
@@ -64,6 +65,7 @@ impl Default for DaemonConfig {
         Self {
             default_profile: AppProfile::StandardVi,
             browser_safe_strategy: BrowserSafeStrategy::SpaceBackspace,
+            restore_double_tone_undo: false,
             auto_en_apps: DEFAULT_AUTO_EN_APPS
                 .iter()
                 .map(|s| (*s).to_string())
@@ -129,6 +131,7 @@ impl std::error::Error for ConfigError {
 struct RawConfig {
     default_profile: Option<AppProfile>,
     browser_safe_strategy: Option<BrowserSafeStrategy>,
+    restore_double_tone_undo: Option<bool>,
     profiles: Option<RawProfiles>,
     macros: Option<HashMap<String, String>>,
 }
@@ -162,6 +165,9 @@ pub fn parse_config_str(raw: &str) -> Result<DaemonConfig, ConfigError> {
     }
     if let Some(strategy) = parsed.browser_safe_strategy {
         cfg.browser_safe_strategy = strategy;
+    }
+    if let Some(restore) = parsed.restore_double_tone_undo {
+        cfg.restore_double_tone_undo = restore;
     }
     if let Some(profiles) = parsed.profiles {
         if let Some(auto_en) = profiles.auto_en {

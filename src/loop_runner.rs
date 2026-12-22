@@ -386,8 +386,9 @@ fn handle_ipc_command(
         Ok(IpcCommand::ReloadConfig) => match load_config(ctx.config_path) {
             Ok(new_cfg) => {
                 let new_macros = new_cfg.macro_table();
+                let restore_double_tone_undo = new_cfg.restore_double_tone_undo;
                 ctx.context.reload_config(new_cfg);
-                ctx.router.reload_macros(new_macros);
+                ctx.router.reload_config(new_macros, restore_double_tone_undo);
                 ctx.stats.config_reloads += 1;
                 if !sync_ipc_state(ctx.ipc_server, ctx.context, ctx.last_ipc_state) {
                     send_ipc_state(ctx.ipc_server, fd, ctx.last_ipc_state);
@@ -422,8 +423,9 @@ pub fn run_daemon(
     let mut ipc_server = IpcServer::bind(sock_path)?;
 
     let macros = config.macro_table();
+    let restore_double_tone_undo = config.restore_double_tone_undo;
     let mut context = WindowContext::new(config);
-    let mut router = InputRouter::new(macros);
+    let mut router = InputRouter::with_options(macros, restore_double_tone_undo);
 
     let mut uinput = UinputPassthrough::create()?;
     let (mut vk, upload_dur) =
@@ -465,6 +467,7 @@ pub fn run_daemon(
 
     let mut hotkeys = HotkeyTracker::new();
     let mut stats = DaemonStats::default();
+    let mut vk_keymap_synced = false;
     let deadline = duration.map(|d| Instant::now() + d);
 
     let mut ready_kbs: Vec<(RawFd, bool)> = Vec::new();
@@ -590,8 +593,9 @@ pub fn run_daemon(
                 Ok(Some(libc::SIGHUP)) => match load_config(config_path) {
                     Ok(new_cfg) => {
                         let new_macros = new_cfg.macro_table();
+                        let restore_double_tone_undo = new_cfg.restore_double_tone_undo;
                         context.reload_config(new_cfg);
-                        router.reload_macros(new_macros);
+                        router.reload_config(new_macros, restore_double_tone_undo);
                         stats.config_reloads += 1;
                         sync_ipc_state(&mut ipc_server, &context, &mut last_ipc_state);
                         eprintln!("reloaded config (#{})", stats.config_reloads);
@@ -636,6 +640,7 @@ pub fn run_daemon(
                 let delta = context.apply_event(ev);
                 if delta.focus_changed {
                     stats.focus_changes += 1;
+                    vk_keymap_synced = false;
                 }
                 if delta.focus_changed || delta.mode_changed {
                     router.flush();
@@ -727,6 +732,13 @@ pub fn run_daemon(
                                     text,
                                     browser_safe,
                                 } => {
+                                    if !vk_keymap_synced {
+                                        if let Err(err) = vk.sync_keymap() {
+                                            loop_err = Some(io::Error::other(err.to_string()));
+                                            break 'event_loop;
+                                        }
+                                        vk_keymap_synced = true;
+                                    }
                                     let res = if browser_safe && backspaces > 0 {
                                         vk.emit_browser_safe_diff(
                                             backspaces,
@@ -748,6 +760,13 @@ pub fn run_daemon(
                                     }
                                 }
                                 OutputOp::VkKeyTap { evdev_code, shift } => {
+                                    if !vk_keymap_synced {
+                                        if let Err(err) = vk.sync_keymap() {
+                                            loop_err = Some(io::Error::other(err.to_string()));
+                                            break 'event_loop;
+                                        }
+                                        vk_keymap_synced = true;
+                                    }
                                     if let Err(err) = vk.emit_key_tap(evdev_code, shift) {
                                         loop_err = Some(io::Error::other(err.to_string()));
                                         break 'event_loop;

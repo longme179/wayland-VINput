@@ -1,6 +1,7 @@
 use std::fmt;
 use std::io;
 use std::os::fd::AsFd;
+use std::process;
 use std::time::{Duration, Instant};
 
 use wayland_client::backend::WaylandError;
@@ -15,7 +16,7 @@ use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
 
 use super::keymap::{
     EVDEV_BACKSPACE, EVDEV_LEFT, EVDEV_LEFTSHIFT, EVDEV_LVL5, EVDEV_RIGHTALT, EVDEV_SPACE,
-    LevelShift, build_xkb_keymap, lookup_char, write_keymap_memfd,
+    LevelShift, build_xkb_keymap_with_group_name, lookup_char, write_keymap_memfd,
 };
 use crate::config::BrowserSafeStrategy;
 use crate::types::ModifierMask;
@@ -101,6 +102,8 @@ pub struct VirtualKeyboard {
     event_queue: EventQueue<AppState>,
     state: AppState,
     vk: ZwpVirtualKeyboardV1,
+    keymap_variants: [String; 2],
+    keymap_slot: usize,
     start_time: Instant,
     shift_down: bool,
     level_shift: LevelShift,
@@ -126,9 +129,15 @@ impl VirtualKeyboard {
 
         let vk = vk_manager.create_virtual_keyboard(&seat, &qh, ());
 
+        let pid = process::id();
+        let keymap_variants = [
+            build_xkb_keymap_with_group_name(&format!("US-Vietnamese-{pid}-0")),
+            build_xkb_keymap_with_group_name(&format!("US-Vietnamese-{pid}-1")),
+        ];
+
         let upload_start = Instant::now();
-        let keymap = build_xkb_keymap();
-        let (fd, size) = write_keymap_memfd(&keymap).map_err(InjectorError::KeymapMemfd)?;
+        let (fd, size) =
+            write_keymap_memfd(&keymap_variants[0]).map_err(InjectorError::KeymapMemfd)?;
         vk.keymap(KEYMAP_FORMAT_XKB_V1, fd.as_fd(), size);
         vk.modifiers(0, 0, 0, 0);
         event_queue
@@ -142,12 +151,24 @@ impl VirtualKeyboard {
                 event_queue,
                 state,
                 vk,
+                keymap_variants,
+                keymap_slot: 0,
                 start_time: Instant::now(),
                 shift_down: false,
                 level_shift: LevelShift::Base,
             },
             upload_duration,
         ))
+    }
+
+    pub fn sync_keymap(&mut self) -> Result<(), InjectorError> {
+        self.reset_modifiers();
+        self.keymap_slot ^= 1;
+        let (fd, size) = write_keymap_memfd(&self.keymap_variants[self.keymap_slot])
+            .map_err(InjectorError::KeymapMemfd)?;
+        self.vk.keymap(KEYMAP_FORMAT_XKB_V1, fd.as_fd(), size);
+        self.vk.modifiers(0, 0, 0, 0);
+        self.conn.flush().map_err(InjectorError::WaylandFlush)
     }
 
     pub fn emit_backspace(&mut self, count: usize) -> Result<(), InjectorError> {

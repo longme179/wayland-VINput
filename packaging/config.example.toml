@@ -4,6 +4,8 @@ default_profile = "standard-vi"
 # Valid values: "space-backspace", "shift-left"
 browser_safe_strategy = "space-backspace"
 
+restore_double_tone_undo = false
+
 [profiles]
 auto_en = [
 	"kitty",

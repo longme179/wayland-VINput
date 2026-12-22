@@ -666,6 +666,7 @@ fn example_config_parses_cleanly() {
     let raw = include_str!("../packaging/config.example.toml");
     let cfg = parse_config_str(raw).expect("parse packaging/config.example.toml");
     assert_eq!(cfg.default_profile, AppProfile::StandardVi);
+    assert!(!cfg.restore_double_tone_undo);
     assert_eq!(cfg.profile_for_app("kitty"), AppProfile::AutoEn);
     assert_eq!(cfg.profile_for_app("helium"), AppProfile::BrowserSafe);
     assert_eq!(

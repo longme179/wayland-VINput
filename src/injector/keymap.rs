@@ -304,6 +304,10 @@ pub fn lookup_char(ch: char) -> Option<KeySpec> {
 }
 
 pub fn build_xkb_keymap() -> String {
+    build_xkb_keymap_with_group_name("US-Vietnamese")
+}
+
+pub fn build_xkb_keymap_with_group_name(group_name: &str) -> String {
     let mut out = String::with_capacity(8192);
     out.push_str("xkb_keymap {\n");
 
@@ -338,7 +342,7 @@ pub fn build_xkb_keymap() -> String {
     out.push_str("};\n");
 
     out.push_str("xkb_symbols \"(unnamed)\" {\n");
-    out.push_str("    name[Group1]=\"US-Vietnamese\";\n");
+    let _ = writeln!(out, "    name[Group1]=\"{group_name}\";");
     for entry in &SPECIAL_KEYS {
         let _ = writeln!(
             out,
