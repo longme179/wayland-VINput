@@ -333,6 +333,12 @@ fn is_event_device_node(path: &Path) -> bool {
         .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
 }
 
+fn sysfs_device_name(path: &Path) -> Option<String> {
+    let node = path.file_name()?.to_str()?;
+    let raw = fs::read_to_string(format!("/sys/class/input/{node}/device/name")).ok()?;
+    Some(raw.trim().to_string())
+}
+
 fn is_device_gone(err: &io::Error) -> bool {
     matches!(err.raw_os_error(), Some(libc::ENODEV | libc::EIO))
 }
@@ -377,6 +383,7 @@ impl Drop for GrabbedKeyboard {
 pub struct DeviceManager {
     keyboards: HashMap<PathBuf, GrabbedKeyboard>,
     pointers: HashMap<PathBuf, Device>,
+    ignored: HashSet<PathBuf>,
     inotify: Inotify,
 }
 
@@ -391,6 +398,7 @@ impl DeviceManager {
         let mut manager = Self {
             keyboards: HashMap::new(),
             pointers: HashMap::new(),
+            ignored: HashSet::new(),
             inotify,
         };
         manager.rescan()?;
@@ -411,39 +419,56 @@ impl DeviceManager {
 
         self.keyboards.retain(|path, _| present.contains(path));
         self.pointers.retain(|path, _| present.contains(path));
+        self.ignored.retain(|path| present.contains(path));
 
         for path in present {
-            if self.keyboards.contains_key(&path) || self.pointers.contains_key(&path) {
-                continue;
-            }
-            let Ok(dev) = Device::open(&path) else {
-                continue;
-            };
-            let caps = capabilities_from_evdev(&dev);
-            match classify_device(&caps) {
-                DeviceRole::GrabKeyboard => {
-                    if set_nonblocking(&dev).is_err() {
-                        continue;
-                    }
-                    if let Ok(grabbed) = GrabbedKeyboard::grab(dev) {
-                        self.keyboards.insert(path, grabbed);
-                    }
-                }
-                DeviceRole::WatchPointer => {
-                    if set_nonblocking(&dev).is_ok() {
-                        self.pointers.insert(path, dev);
-                    }
-                }
-                DeviceRole::Ignore => {}
-            }
+            self.probe_path(path);
         }
 
         Ok(())
     }
 
+    fn probe_path(&mut self, path: PathBuf) {
+        if self.keyboards.contains_key(&path)
+            || self.pointers.contains_key(&path)
+            || self.ignored.contains(&path)
+        {
+            return;
+        }
+        if let Some(name) = sysfs_device_name(&path)
+            && IGNORED_DEVICE_NAMES.contains(&name.as_str())
+        {
+            self.ignored.insert(path);
+            return;
+        }
+        let Ok(dev) = Device::open(&path) else {
+            return;
+        };
+        let caps = capabilities_from_evdev(&dev);
+        match classify_device(&caps) {
+            DeviceRole::GrabKeyboard => {
+                if set_nonblocking(&dev).is_err() {
+                    return;
+                }
+                if let Ok(grabbed) = GrabbedKeyboard::grab(dev) {
+                    self.keyboards.insert(path, grabbed);
+                }
+            }
+            DeviceRole::WatchPointer => {
+                if set_nonblocking(&dev).is_ok() {
+                    self.pointers.insert(path, dev);
+                }
+            }
+            DeviceRole::Ignore => {
+                self.ignored.insert(path);
+            }
+        }
+    }
+
     pub fn ungrab_all(&mut self) {
         self.keyboards.clear();
         self.pointers.clear();
+        self.ignored.clear();
     }
 
     pub fn inotify_fd(&self) -> BorrowedFd<'_> {
@@ -579,14 +604,24 @@ impl DeviceManager {
     pub fn drain_hotplug(&mut self) -> io::Result<()> {
         let mut buf = [0u8; 4096];
         let mut deleted = Vec::new();
+        let mut touched = Vec::new();
         loop {
             match self.inotify.read_events(&mut buf) {
                 Ok(events) => {
                     for event in events {
-                        if event.mask.contains(EventMask::DELETE)
-                            && let Some(name) = event.name
-                        {
-                            deleted.push(Path::new(DEV_INPUT_DIR).join(name));
+                        let Some(name) = event.name else {
+                            continue;
+                        };
+                        let path = Path::new(DEV_INPUT_DIR).join(name);
+                        if !is_event_device_node(&path) {
+                            continue;
+                        }
+                        if event.mask.contains(EventMask::DELETE) {
+                            deleted.push(path);
+                        } else if event.mask.intersects(
+                            EventMask::CREATE | EventMask::ATTRIB | EventMask::MOVED_TO,
+                        ) {
+                            touched.push(path);
                         }
                     }
                 }
@@ -597,7 +632,11 @@ impl DeviceManager {
         for path in deleted {
             self.keyboards.remove(&path);
             self.pointers.remove(&path);
+            self.ignored.remove(&path);
         }
-        self.rescan()
+        for path in touched {
+            self.probe_path(path);
+        }
+        Ok(())
     }
 }
