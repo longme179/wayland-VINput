@@ -1,5 +1,7 @@
 /target
 /.worktrees
+__pycache__/
+*.py[cod]
 *.swp
 *.swo
 .DS_Store
