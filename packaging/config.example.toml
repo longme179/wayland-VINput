@@ -1,0 +1,46 @@
+# Valid values: "standard-vi", "browser-safe", "auto-en"
+default_profile = "standard-vi"
+
+# Valid values: "space-backspace", "shift-left"
+browser_safe_strategy = "space-backspace"
+
+[profiles]
+auto_en = [
+	"kitty",
+	"foot",
+	"alacritty",
+	"wezterm",
+	"org.wezfurlong.wezterm",
+	"ghostty",
+	"com.mitchellh.ghostty",
+	"code",
+	"code-oss",
+	"codium",
+	"antigravity-app",
+	"neovide",
+	"steam",
+	"steam_app_*",
+	"gamescope",
+]
+
+browser_safe = [
+	"helium",
+	"chromium",
+	"chromium-browser",
+	"google-chrome",
+	"brave-browser",
+	"vivaldi-stable",
+	"firefox",
+	"zen",
+	"librewolf",
+	"microsoft-edge",
+]
+
+standard_vi = [
+	"org.telegram.desktop",
+]
+
+[macros]
+ko = "không"
+dc = "được"
+vn = "Việt Nam"

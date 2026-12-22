@@ -1,4 +1,6 @@
 use std::env;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -7,6 +9,10 @@ use wayland_im_vtech::cli::{Command, parse_args, usage};
 use wayland_im_vtech::engine::{BackspaceOutcome, MacroTable, TelexEngine, TextDiff};
 use wayland_im_vtech::injector::keymap::build_xkb_keymap;
 use wayland_im_vtech::injector::virtual_kb::VirtualKeyboard;
+use wayland_im_vtech::ipc::{
+    IpcCommand, IpcErrorReply, default_socket_path, fetch_status, ignore_sigpipe, send_command,
+    watch_events,
+};
 use wayland_im_vtech::loop_runner::{run_daemon, run_passthrough};
 
 const BENCH_WORD: &str = "tưởng";
@@ -14,6 +20,22 @@ const BENCH_WORD: &str = "tưởng";
 fn percentile(sorted: &[u128], pct: usize) -> u128 {
     let rank = (sorted.len() * pct).div_ceil(100).saturating_sub(1);
     sorted[rank.min(sorted.len() - 1)]
+}
+
+fn format_ipc_error(sock: &Path, err: &io::Error) -> String {
+    format!("IPC error ({}): {err}", sock.display())
+}
+
+fn run_ipc_command(socket: Option<PathBuf>, cmd: &IpcCommand) -> Result<(), String> {
+    let sock = socket.unwrap_or_else(default_socket_path);
+    let line = send_command(&sock, cmd).map_err(|err| format_ipc_error(&sock, &err))?;
+    println!("{line}");
+    if let Ok(reply) = serde_json::from_str::<IpcErrorReply>(&line)
+        && !reply.ok
+    {
+        return Err(reply.error);
+    }
+    Ok(())
 }
 
 fn run(cmd: Command) -> Result<(), String> {
@@ -24,11 +46,13 @@ fn run(cmd: Command) -> Result<(), String> {
         }
         Command::Daemon {
             config,
+            socket,
             stats,
             duration_secs,
         } => {
             let result = run_daemon(
                 config.as_deref(),
+                socket.as_deref(),
                 stats,
                 duration_secs.map(Duration::from_secs),
             )
@@ -63,6 +87,32 @@ fn run(cmd: Command) -> Result<(), String> {
                 );
             }
             Ok(())
+        }
+        Command::Status { socket } => {
+            let sock = socket.unwrap_or_else(default_socket_path);
+            let line = fetch_status(&sock).map_err(|err| format_ipc_error(&sock, &err))?;
+            println!("{line}");
+            Ok(())
+        }
+        Command::Toggle { socket } => run_ipc_command(socket, &IpcCommand::Toggle),
+        Command::On { socket } => run_ipc_command(socket, &IpcCommand::SetEnabled { enabled: true }),
+        Command::Off { socket } => {
+            run_ipc_command(socket, &IpcCommand::SetEnabled { enabled: false })
+        }
+        Command::Reload { socket } => run_ipc_command(socket, &IpcCommand::ReloadConfig),
+        Command::Watch { socket } => {
+            ignore_sigpipe();
+            let sock = socket.unwrap_or_else(default_socket_path);
+            let stdout = io::stdout();
+            let mut out = stdout.lock();
+            match watch_events(&sock, |line| {
+                writeln!(out, "{line}")?;
+                out.flush()
+            }) {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+                Err(err) => Err(format_ipc_error(&sock, &err)),
+            }
         }
         Command::DumpXkb => {
             print!("{}", build_xkb_keymap());

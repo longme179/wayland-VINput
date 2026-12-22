@@ -1,0 +1,719 @@
+use std::env;
+use std::fs;
+use std::io::{self, BufRead, BufReader, ErrorKind, Write};
+use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+use std::process::{Command as ProcessCommand, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use wayland_im_vtech::cli::{Command, parse_args};
+use wayland_im_vtech::config::{DaemonConfig, load_config, parse_config_str};
+use wayland_im_vtech::context::{NiriEvent, NiriWindow, WindowContext};
+use wayland_im_vtech::ipc::{
+    IpcCommand, IpcErrorReply, IpcServer, IpcStateEvent, fetch_status, send_command, watch_events,
+};
+use wayland_im_vtech::types::{AppProfile, InputMode, WindowId};
+
+static UNIQUE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn unique_temp_path(label: &str, ext: &str) -> PathBuf {
+    let seq = UNIQUE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    env::temp_dir().join(format!(
+        "wayland-im-vtech-ipc-{label}-{}-{seq}.{ext}",
+        std::process::id()
+    ))
+}
+
+fn parse_slice(args: &[&str]) -> Result<Command, String> {
+    parse_args(args.iter().map(|s| (*s).to_string()))
+}
+
+fn read_json_line<T: serde::de::DeserializeOwned>(reader: &mut BufReader<UnixStream>) -> T {
+    let mut line = String::new();
+    let n = reader.read_line(&mut line).expect("read JSONL line");
+    assert!(n > 0, "unexpected EOF while reading JSONL line");
+    serde_json::from_str(line.trim()).expect("parse JSONL line")
+}
+
+fn wait_for_client_fds(server: &mut IpcServer, initial: &IpcStateEvent, expected: usize) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        server.accept_ready(initial);
+        if server.client_fds().count() >= expected {
+            return;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    panic!(
+        "expected {expected} accepted client(s), got {}",
+        server.client_fds().count()
+    );
+}
+
+#[test]
+fn stale_socket_is_removed_and_rebound_cleanly() {
+    let sock_path = unique_temp_path("stale", "sock");
+    let _ = fs::remove_file(&sock_path);
+
+    let stale_listener = UnixListener::bind(&sock_path).expect("bind stale listener");
+    drop(stale_listener);
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while UnixStream::connect(&sock_path).is_ok() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(fs::symlink_metadata(&sock_path).is_ok());
+
+    let server = IpcServer::bind(sock_path.clone()).expect("recover stale socket");
+    let mode = fs::metadata(&sock_path)
+        .expect("stat bound socket")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600);
+
+    drop(server);
+    assert!(fs::symlink_metadata(&sock_path).is_err());
+}
+
+#[test]
+fn active_socket_rejects_second_server_with_addr_in_use() {
+    let sock_path = unique_temp_path("active", "sock");
+    let _ = fs::remove_file(&sock_path);
+
+    let mut server1 = IpcServer::bind(sock_path.clone()).expect("bind primary server");
+    let err = match IpcServer::bind(sock_path.clone()) {
+        Ok(_) => panic!("second bind must fail with AddrInUse"),
+        Err(err) => err,
+    };
+    assert_eq!(err.kind(), ErrorKind::AddrInUse);
+
+    let ctx = WindowContext::new(DaemonConfig::default());
+    let state = IpcStateEvent::from_context(&ctx);
+
+    let client = UnixStream::connect(&sock_path).expect("connect to primary server");
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("set read timeout");
+    wait_for_client_fds(&mut server1, &state, 1);
+
+    let mut reader = BufReader::new(client);
+    let received: IpcStateEvent = read_json_line(&mut reader);
+    assert_eq!(received, state);
+}
+
+#[test]
+fn snapshot_on_connect_broadcast_and_broken_pipe_isolation() {
+    let sock_path = unique_temp_path("broadcast", "sock");
+    let _ = fs::remove_file(&sock_path);
+
+    let mut ctx = WindowContext::new(DaemonConfig::default());
+    ctx.apply_event(NiriEvent::WindowOpenedOrChanged(NiriWindow {
+        id: WindowId(12),
+        app_id: "helium".to_string(),
+        is_focused: true,
+    }));
+    let state1 = IpcStateEvent::from_context(&ctx);
+    assert_eq!(
+        state1,
+        IpcStateEvent {
+            enabled: true,
+            mode: "telex".to_string(),
+            profile: AppProfile::BrowserSafe,
+            app_id: "helium".to_string(),
+            window_id: Some(12),
+        }
+    );
+
+    let mut server = IpcServer::bind(sock_path.clone()).expect("bind server");
+    let c1 = UnixStream::connect(&sock_path).expect("connect client 1");
+    let c2 = UnixStream::connect(&sock_path).expect("connect client 2");
+    c1.set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("c1 timeout");
+    c2.set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("c2 timeout");
+
+    wait_for_client_fds(&mut server, &state1, 2);
+
+    let mut r1 = BufReader::new(c1);
+    let mut r2 = BufReader::new(c2);
+    assert_eq!(read_json_line::<IpcStateEvent>(&mut r1), state1);
+    assert_eq!(read_json_line::<IpcStateEvent>(&mut r2), state1);
+
+    drop(r1);
+    thread::sleep(Duration::from_millis(15));
+
+    ctx.toggle_active_mode();
+    let state2 = IpcStateEvent::from_context(&ctx);
+    assert!(!state2.enabled);
+    server.broadcast(&state2);
+
+    ctx.apply_event(NiriEvent::WindowOpenedOrChanged(NiriWindow {
+        id: WindowId(99),
+        app_id: "kitty".to_string(),
+        is_focused: true,
+    }));
+    let state3 = IpcStateEvent::from_context(&ctx);
+    assert_eq!(state3.profile, AppProfile::AutoEn);
+    assert_eq!(state3.app_id, "kitty");
+    assert_eq!(state3.window_id, Some(99));
+    server.broadcast(&state3);
+
+    assert_eq!(read_json_line::<IpcStateEvent>(&mut r2), state2);
+    assert_eq!(read_json_line::<IpcStateEvent>(&mut r2), state3);
+    assert_eq!(server.client_fds().count(), 1);
+}
+
+#[test]
+fn drain_client_commands_parses_all_variants_and_handles_malformed_and_oversized() {
+    let sock_path = unique_temp_path("commands", "sock");
+    let _ = fs::remove_file(&sock_path);
+
+    let ctx = WindowContext::new(DaemonConfig::default());
+    let initial = IpcStateEvent::from_context(&ctx);
+    let mut server = IpcServer::bind(sock_path.clone()).expect("bind server");
+
+    let mut client = UnixStream::connect(&sock_path).expect("connect client");
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("read timeout");
+    wait_for_client_fds(&mut server, &initial, 1);
+
+    let mut reader = BufReader::new(client.try_clone().expect("clone stream"));
+    assert_eq!(read_json_line::<IpcStateEvent>(&mut reader), initial);
+
+    let fd = server
+        .client_fds()
+        .next()
+        .expect("accepted client fd")
+        .as_raw_fd();
+
+    client.write_all(b"{\"cmd\":\"tog").expect("write partial 1");
+    client.flush().expect("flush partial 1");
+    thread::sleep(Duration::from_millis(10));
+
+    let mut cmds = Vec::new();
+    server.drain_client_commands(fd, false, &mut cmds);
+    assert!(cmds.is_empty());
+
+    client
+        .write_all(
+            b"gle\"}\n{\"cmd\":\"set_enabled\",\"enabled\":false}\n{\"cmd\":\"set_enabled\",\"enabled\":true}\n{\"cmd\":\"get_state\"}\n{\"cmd\":\"reload_config\"}\n{\"cmd\":\"bogus\"}\nnot-json\n\n",
+        )
+        .expect("write command batch");
+    client.flush().expect("flush command batch");
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while cmds.len() < 7 && Instant::now() < deadline {
+        server.drain_client_commands(fd, false, &mut cmds);
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    assert_eq!(cmds.len(), 7);
+    assert_eq!(cmds[0], (fd, Ok(IpcCommand::Toggle)));
+    assert_eq!(cmds[1], (fd, Ok(IpcCommand::SetEnabled { enabled: false })));
+    assert_eq!(cmds[2], (fd, Ok(IpcCommand::SetEnabled { enabled: true })));
+    assert_eq!(cmds[3], (fd, Ok(IpcCommand::GetState)));
+    assert_eq!(cmds[4], (fd, Ok(IpcCommand::ReloadConfig)));
+    assert!(cmds[5].1.is_err());
+    assert!(cmds[6].1.is_err());
+
+    let err_reply = IpcErrorReply::new("invalid command");
+    let err_json = serde_json::to_string(&err_reply).expect("serialize error reply");
+    server.send_to(fd, &err_json);
+    assert_eq!(read_json_line::<IpcErrorReply>(&mut reader), err_reply);
+    assert_eq!(server.client_fds().count(), 1);
+
+    drop(reader);
+    drop(client);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while server.client_fds().count() > 0 && Instant::now() < deadline {
+        server.drain_client_commands(fd, false, &mut cmds);
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(server.client_fds().count(), 0);
+
+    let mut oversized_client = UnixStream::connect(&sock_path).expect("connect oversized client");
+    wait_for_client_fds(&mut server, &initial, 1);
+    let bad_fd = server
+        .client_fds()
+        .next()
+        .expect("oversized client fd")
+        .as_raw_fd();
+    let payload = vec![b'a'; 9000];
+    let _ = oversized_client.write_all(&payload);
+    let _ = oversized_client.flush();
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while server.client_fds().count() > 0 && Instant::now() < deadline {
+        server.drain_client_commands(bad_fd, false, &mut cmds);
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(server.client_fds().count(), 0);
+}
+
+#[test]
+fn client_helpers_and_cli_binary_end_to_end() {
+    let sock_path = unique_temp_path("e2e", "sock");
+    let cfg_path = unique_temp_path("e2e-cfg", "toml");
+    let _ = fs::remove_file(&sock_path);
+    fs::write(
+        &cfg_path,
+        "default_profile = \"standard-vi\"\n[profiles]\nauto_en = [\"kitty\"]\nbrowser_safe = [\"helium\"]\n",
+    )
+    .expect("write temp config");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let sock_srv = sock_path.clone();
+    let cfg_srv = cfg_path.clone();
+
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let server_thread = thread::spawn(move || {
+        let cfg = load_config(Some(&cfg_srv)).expect("load temp config");
+        let mut ctx = WindowContext::new(cfg);
+        ctx.apply_event(NiriEvent::WindowOpenedOrChanged(NiriWindow {
+            id: WindowId(7),
+            app_id: "helium".to_string(),
+            is_focused: true,
+        }));
+        let mut last_state = IpcStateEvent::from_context(&ctx);
+        let mut server = IpcServer::bind(sock_srv).expect("bind e2e server");
+        ready_tx.send(()).expect("signal server ready");
+
+        let mut ready_clients: Vec<(RawFd, bool)> = Vec::new();
+        let mut cmds: Vec<(RawFd, Result<IpcCommand, String>)> = Vec::new();
+        let dead_flags = PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL;
+        let active_flags = PollFlags::IN | dead_flags;
+        let timeout = Timespec {
+            tv_sec: 0,
+            tv_nsec: 20_000_000,
+        };
+
+        while !stop_srv.load(Ordering::Relaxed) {
+            ready_clients.clear();
+            let accept_ready;
+            {
+                let client_fds: Vec<BorrowedFd<'_>> = server.client_fds().collect();
+                let mut poll_fds = Vec::with_capacity(1 + client_fds.len());
+                poll_fds.push(PollFd::from_borrowed_fd(
+                    server.listener_fd(),
+                    PollFlags::IN,
+                ));
+                for &fd in &client_fds {
+                    poll_fds.push(PollFd::from_borrowed_fd(fd, PollFlags::IN));
+                }
+                match poll(&mut poll_fds, Some(&timeout)) {
+                    Ok(0) => continue,
+                    Ok(_) => {}
+                    Err(_) => continue,
+                }
+                accept_ready = poll_fds[0].revents().contains(PollFlags::IN);
+                for (offset, pfd) in poll_fds[1..].iter().enumerate() {
+                    let revents = pfd.revents();
+                    if revents.intersects(active_flags) {
+                        ready_clients
+                            .push((client_fds[offset].as_raw_fd(), revents.intersects(dead_flags)));
+                    }
+                }
+            }
+
+            if accept_ready {
+                server.accept_ready(&last_state);
+            }
+
+            for &(fd, dead_hint) in &ready_clients {
+                cmds.clear();
+                server.drain_client_commands(fd, dead_hint, &mut cmds);
+                for (client_fd, cmd_res) in cmds.drain(..) {
+                    match cmd_res {
+                        Ok(IpcCommand::GetState) => {
+                            let line = serde_json::to_string(&last_state).expect("encode state");
+                            server.send_to(client_fd, &line);
+                        }
+                        Ok(IpcCommand::Toggle) => {
+                            ctx.toggle_active_mode();
+                            let current = IpcStateEvent::from_context(&ctx);
+                            if current != last_state {
+                                last_state = current;
+                                server.broadcast(&last_state);
+                            } else {
+                                let line =
+                                    serde_json::to_string(&last_state).expect("encode state");
+                                server.send_to(client_fd, &line);
+                            }
+                        }
+                        Ok(IpcCommand::SetEnabled { enabled }) => {
+                            let mode = if enabled {
+                                InputMode::Vietnamese
+                            } else {
+                                InputMode::English
+                            };
+                            ctx.set_active_mode(mode);
+                            let current = IpcStateEvent::from_context(&ctx);
+                            if current != last_state {
+                                last_state = current;
+                                server.broadcast(&last_state);
+                            } else {
+                                let line =
+                                    serde_json::to_string(&last_state).expect("encode state");
+                                server.send_to(client_fd, &line);
+                            }
+                        }
+                        Ok(IpcCommand::ReloadConfig) => match load_config(Some(&cfg_srv)) {
+                            Ok(new_cfg) => {
+                                ctx.reload_config(new_cfg);
+                                let current = IpcStateEvent::from_context(&ctx);
+                                if current != last_state {
+                                    last_state = current;
+                                    server.broadcast(&last_state);
+                                } else {
+                                    let line =
+                                        serde_json::to_string(&last_state).expect("encode state");
+                                    server.send_to(client_fd, &line);
+                                }
+                            }
+                            Err(err) => {
+                                let reply = IpcErrorReply::new(err.to_string());
+                                let line = serde_json::to_string(&reply).expect("encode error");
+                                server.send_to(client_fd, &line);
+                            }
+                        },
+                        Err(msg) => {
+                            let reply = IpcErrorReply::new(msg);
+                            let line = serde_json::to_string(&reply).expect("encode error");
+                            server.send_to(client_fd, &line);
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    ready_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("server started");
+
+    let status_json = fetch_status(&sock_path).expect("fetch_status");
+    let status: IpcStateEvent = serde_json::from_str(&status_json).expect("parse status");
+    assert_eq!(
+        status,
+        IpcStateEvent {
+            enabled: true,
+            mode: "telex".to_string(),
+            profile: AppProfile::BrowserSafe,
+            app_id: "helium".to_string(),
+            window_id: Some(7),
+        }
+    );
+
+    let (watch_tx, watch_rx) = mpsc::channel();
+    let sock_watch = sock_path.clone();
+    let watcher = thread::spawn(move || {
+        let mut count = 0usize;
+        let _ = watch_events(&sock_watch, |line| {
+            let ev: IpcStateEvent = serde_json::from_str(line).expect("parse watched event");
+            watch_tx.send(ev).expect("send watched event");
+            count += 1;
+            if count >= 4 {
+                return Err(io::Error::new(ErrorKind::BrokenPipe, "done"));
+            }
+            Ok(())
+        });
+    });
+
+    let first_watch = watch_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("initial watch snapshot");
+    assert_eq!(first_watch, status);
+
+    let toggled: IpcStateEvent =
+        serde_json::from_str(&send_command(&sock_path, &IpcCommand::Toggle).expect("toggle"))
+            .expect("parse toggle");
+    assert!(!toggled.enabled);
+    assert_eq!(
+        watch_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("watch toggle broadcast"),
+        toggled
+    );
+
+    let noop_off: IpcStateEvent = serde_json::from_str(
+        &send_command(&sock_path, &IpcCommand::SetEnabled { enabled: false }).expect("set off"),
+    )
+    .expect("parse noop off");
+    assert!(!noop_off.enabled);
+    assert!(watch_rx.recv_timeout(Duration::from_millis(80)).is_err());
+
+    let turned_on: IpcStateEvent = serde_json::from_str(
+        &send_command(&sock_path, &IpcCommand::SetEnabled { enabled: true }).expect("set on"),
+    )
+    .expect("parse set on");
+    assert!(turned_on.enabled);
+    assert_eq!(
+        watch_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("watch on broadcast"),
+        turned_on
+    );
+
+    let got_state: IpcStateEvent =
+        serde_json::from_str(&send_command(&sock_path, &IpcCommand::GetState).expect("get_state"))
+            .expect("parse get_state");
+    assert_eq!(got_state, turned_on);
+
+    fs::write(
+        &cfg_path,
+        "[profiles]\nbrowser_safe = []\nauto_en = [\"helium\"]\n",
+    )
+    .expect("rewrite config");
+    let reloaded: IpcStateEvent = serde_json::from_str(
+        &send_command(&sock_path, &IpcCommand::ReloadConfig).expect("reload_config"),
+    )
+    .expect("parse reload");
+    assert_eq!(reloaded.profile, AppProfile::AutoEn);
+    assert!(!reloaded.enabled);
+    assert_eq!(
+        watch_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("watch reload broadcast"),
+        reloaded
+    );
+
+    watcher.join().expect("watcher thread");
+
+    let bin = env!("CARGO_BIN_EXE_wayland-im-vtech");
+
+    let out_status = ProcessCommand::new(bin)
+        .arg("status")
+        .env("WAYLAND_IM_VTECH_SOCKET", &sock_path)
+        .output()
+        .expect("run status with env socket");
+    assert!(out_status.status.success());
+    let env_state: IpcStateEvent =
+        serde_json::from_str(String::from_utf8(out_status.stdout).unwrap().trim())
+            .expect("parse bin status");
+    assert_eq!(env_state, reloaded);
+
+    let out_on = ProcessCommand::new(bin)
+        .args(["on", "--socket"])
+        .arg(&sock_path)
+        .output()
+        .expect("run on");
+    assert!(out_on.status.success());
+    let on_state: IpcStateEvent =
+        serde_json::from_str(String::from_utf8(out_on.stdout).unwrap().trim())
+            .expect("parse bin on");
+    assert!(on_state.enabled);
+
+    let out_off = ProcessCommand::new(bin)
+        .args(["off", "--socket"])
+        .arg(&sock_path)
+        .output()
+        .expect("run off");
+    assert!(out_off.status.success());
+    let off_state: IpcStateEvent =
+        serde_json::from_str(String::from_utf8(out_off.stdout).unwrap().trim())
+            .expect("parse bin off");
+    assert!(!off_state.enabled);
+
+    let out_toggle = ProcessCommand::new(bin)
+        .args(["toggle", "--socket"])
+        .arg(&sock_path)
+        .output()
+        .expect("run toggle");
+    assert!(out_toggle.status.success());
+    let toggle_state: IpcStateEvent =
+        serde_json::from_str(String::from_utf8(out_toggle.stdout).unwrap().trim())
+            .expect("parse bin toggle");
+    assert!(toggle_state.enabled);
+
+    let mut watch_child = ProcessCommand::new(bin)
+        .args(["watch", "--socket"])
+        .arg(&sock_path)
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn watch");
+    let mut watch_stdout = BufReader::new(watch_child.stdout.take().expect("watch stdout"));
+    let mut first_line = String::new();
+    watch_stdout
+        .read_line(&mut first_line)
+        .expect("read watch stdout line");
+    let watched_bin_state: IpcStateEvent =
+        serde_json::from_str(first_line.trim()).expect("parse watch stdout JSON");
+    assert_eq!(watched_bin_state, toggle_state);
+    drop(watch_stdout);
+    let _ = watch_child.kill();
+    let _ = watch_child.wait();
+
+    fs::write(&cfg_path, "default_profile = [\n").expect("write broken config");
+    let out_bad_reload = ProcessCommand::new(bin)
+        .args(["reload", "--socket"])
+        .arg(&sock_path)
+        .output()
+        .expect("run bad reload");
+    assert!(!out_bad_reload.status.success());
+    let bad_reply: IpcErrorReply =
+        serde_json::from_str(String::from_utf8(out_bad_reload.stdout).unwrap().trim())
+            .expect("parse reload error reply");
+    assert!(!bad_reply.ok);
+    assert!(!bad_reply.error.is_empty());
+
+    stop.store(true, Ordering::Relaxed);
+    server_thread.join().expect("server thread");
+    let _ = fs::remove_file(&cfg_path);
+}
+
+#[test]
+fn cli_parses_all_ipc_subcommands_and_rejects_invalid_flags() {
+    assert_eq!(
+        parse_slice(&[
+            "daemon",
+            "--config",
+            "/tmp/a.toml",
+            "--socket",
+            "/tmp/a.sock",
+            "--stats",
+            "--duration-secs",
+            "10",
+        ]),
+        Ok(Command::Daemon {
+            config: Some(PathBuf::from("/tmp/a.toml")),
+            socket: Some(PathBuf::from("/tmp/a.sock")),
+            stats: true,
+            duration_secs: Some(10),
+        })
+    );
+    assert!(parse_slice(&["daemon", "--socket"]).is_err());
+
+    let cases: &[(&str, Command, Command)] = &[
+        (
+            "status",
+            Command::Status { socket: None },
+            Command::Status {
+                socket: Some(PathBuf::from("/tmp/s.sock")),
+            },
+        ),
+        (
+            "toggle",
+            Command::Toggle { socket: None },
+            Command::Toggle {
+                socket: Some(PathBuf::from("/tmp/s.sock")),
+            },
+        ),
+        (
+            "on",
+            Command::On { socket: None },
+            Command::On {
+                socket: Some(PathBuf::from("/tmp/s.sock")),
+            },
+        ),
+        (
+            "off",
+            Command::Off { socket: None },
+            Command::Off {
+                socket: Some(PathBuf::from("/tmp/s.sock")),
+            },
+        ),
+        (
+            "watch",
+            Command::Watch { socket: None },
+            Command::Watch {
+                socket: Some(PathBuf::from("/tmp/s.sock")),
+            },
+        ),
+        (
+            "reload",
+            Command::Reload { socket: None },
+            Command::Reload {
+                socket: Some(PathBuf::from("/tmp/s.sock")),
+            },
+        ),
+    ];
+
+    for (subcmd, without_sock, with_sock) in cases {
+        assert_eq!(parse_slice(&[subcmd]), Ok(without_sock.clone()));
+        assert_eq!(
+            parse_slice(&[subcmd, "--socket", "/tmp/s.sock"]),
+            Ok(with_sock.clone())
+        );
+        assert!(parse_slice(&[subcmd, "--socket"]).is_err());
+        assert!(parse_slice(&[subcmd, "--bogus"]).is_err());
+    }
+
+    let bin = env!("CARGO_BIN_EXE_wayland-im-vtech");
+    let help = ProcessCommand::new(bin)
+        .arg("--help")
+        .output()
+        .expect("run --help");
+    assert!(help.status.success());
+    let help_text = String::from_utf8(help.stdout).expect("UTF-8 help");
+    for token in [
+        "--socket", "status", "toggle", "on", "off", "watch", "reload",
+    ] {
+        assert!(help_text.contains(token), "missing {token} in help text");
+    }
+}
+
+#[test]
+fn example_config_parses_cleanly() {
+    let raw = include_str!("../packaging/config.example.toml");
+    let cfg = parse_config_str(raw).expect("parse packaging/config.example.toml");
+    assert_eq!(cfg.default_profile, AppProfile::StandardVi);
+    assert_eq!(cfg.profile_for_app("kitty"), AppProfile::AutoEn);
+    assert_eq!(cfg.profile_for_app("helium"), AppProfile::BrowserSafe);
+    assert_eq!(
+        cfg.profile_for_app("org.telegram.desktop"),
+        AppProfile::StandardVi
+    );
+    let macros = cfg.macro_table();
+    assert_eq!(macros.expand("ko").as_deref(), Some("không"));
+    assert_eq!(macros.expand("dc").as_deref(), Some("được"));
+    assert_eq!(macros.expand("vn").as_deref(), Some("Việt Nam"));
+}
+
+#[test]
+fn socket_path_resolution_honors_env_xdg_and_tmp_fallback() {
+    let bin = env!("CARGO_BIN_EXE_wayland-im-vtech");
+
+    let xdg_dir = unique_temp_path("xdg-runtime", "dir");
+    fs::create_dir_all(&xdg_dir).expect("create temp xdg dir");
+    let expected_xdg_sock = xdg_dir.join("wayland-im-vtech.sock");
+
+    let out_xdg = ProcessCommand::new(bin)
+        .arg("status")
+        .env("WAYLAND_IM_VTECH_SOCKET", "")
+        .env("XDG_RUNTIME_DIR", &xdg_dir)
+        .output()
+        .expect("run status with XDG_RUNTIME_DIR");
+    assert!(!out_xdg.status.success());
+    let stderr_xdg = String::from_utf8(out_xdg.stderr).expect("UTF-8 stderr");
+    assert!(
+        stderr_xdg.contains(&expected_xdg_sock.display().to_string()),
+        "expected XDG socket path in stderr, got: {stderr_xdg}"
+    );
+    let _ = fs::remove_dir_all(&xdg_dir);
+
+    let uid = unsafe { libc::geteuid() };
+    let expected_tmp_sock = format!("/tmp/wayland-im-vtech-{uid}.sock");
+    if fs::symlink_metadata(&expected_tmp_sock).is_err() {
+        let out_tmp = ProcessCommand::new(bin)
+            .arg("status")
+            .env("WAYLAND_IM_VTECH_SOCKET", "")
+            .env("XDG_RUNTIME_DIR", "")
+            .output()
+            .expect("run status with tmp fallback");
+        assert!(!out_tmp.status.success());
+        let stderr_tmp = String::from_utf8(out_tmp.stderr).expect("UTF-8 stderr");
+        assert!(
+            stderr_tmp.contains(&expected_tmp_sock),
+            "expected tmp fallback socket path in stderr, got: {stderr_tmp}"
+        );
+    }
+}

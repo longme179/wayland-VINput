@@ -1081,6 +1081,7 @@ fn cli_daemon_and_no_args_parse_and_validate() {
         parse_slice(&[]),
         Ok(Command::Daemon {
             config: None,
+            socket: None,
             stats: false,
             duration_secs: None,
         })
@@ -1089,6 +1090,7 @@ fn cli_daemon_and_no_args_parse_and_validate() {
         parse_slice(&["daemon"]),
         Ok(Command::Daemon {
             config: None,
+            socket: None,
             stats: false,
             duration_secs: None,
         })
@@ -1104,6 +1106,7 @@ fn cli_daemon_and_no_args_parse_and_validate() {
         ]),
         Ok(Command::Daemon {
             config: Some(PathBuf::from("/tmp/custom.toml")),
+            socket: None,
             stats: true,
             duration_secs: Some(30),
         })
@@ -1112,6 +1115,7 @@ fn cli_daemon_and_no_args_parse_and_validate() {
         parse_slice(&["daemon", "--duration-secs", "5", "--config", "cfg.toml"]),
         Ok(Command::Daemon {
             config: Some(PathBuf::from("cfg.toml")),
+            socket: None,
             stats: false,
             duration_secs: Some(5),
         })

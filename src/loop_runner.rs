@@ -14,7 +14,11 @@ use crate::context::{NiriEvent, NiriIpc, WindowContext};
 use crate::hotkey::{HotkeyOutcome, HotkeyTracker};
 use crate::injector::virtual_kb::{InjectorError, VirtualKeyboard};
 use crate::input::{DeviceManager, RawKeyEvent, UinputPassthrough, install_panic_ungrab_hook};
+use crate::ipc::{
+    IpcCommand, IpcErrorReply, IpcServer, IpcStateEvent, default_socket_path, ignore_sigpipe,
+};
 use crate::router::{InputRouter, OutputOp};
+use crate::types::InputMode;
 
 const NIRI_RECONNECT_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -306,14 +310,117 @@ fn compute_poll_timeout(
     }))
 }
 
+fn sync_ipc_state(
+    ipc_server: &mut IpcServer,
+    context: &WindowContext,
+    last_state: &mut IpcStateEvent,
+) -> bool {
+    let current = IpcStateEvent::from_context(context);
+    if current != *last_state {
+        *last_state = current;
+        ipc_server.broadcast(last_state);
+        true
+    } else {
+        false
+    }
+}
+
+fn send_ipc_state(ipc_server: &mut IpcServer, fd: RawFd, state: &IpcStateEvent) {
+    if let Ok(line) = serde_json::to_string(state) {
+        ipc_server.send_to(fd, &line);
+    }
+}
+
+fn send_ipc_error(ipc_server: &mut IpcServer, fd: RawFd, error: String) {
+    let reply = IpcErrorReply::new(error);
+    if let Ok(line) = serde_json::to_string(&reply) {
+        ipc_server.send_to(fd, &line);
+    }
+}
+
+struct IpcCommandCtx<'a> {
+    config_path: Option<&'a Path>,
+    context: &'a mut WindowContext,
+    router: &'a mut InputRouter,
+    ipc_server: &'a mut IpcServer,
+    last_ipc_state: &'a mut IpcStateEvent,
+    stats: &'a mut DaemonStats,
+}
+
+fn handle_ipc_command(
+    fd: RawFd,
+    cmd_res: Result<IpcCommand, String>,
+    ctx: &mut IpcCommandCtx<'_>,
+) {
+    match cmd_res {
+        Ok(IpcCommand::GetState) => {
+            send_ipc_state(ctx.ipc_server, fd, ctx.last_ipc_state);
+        }
+        Ok(IpcCommand::Toggle) => {
+            let new_mode = ctx.context.toggle_active_mode();
+            ctx.router.flush();
+            ctx.stats.toggles += 1;
+            if !sync_ipc_state(ctx.ipc_server, ctx.context, ctx.last_ipc_state) {
+                send_ipc_state(ctx.ipc_server, fd, ctx.last_ipc_state);
+            }
+            eprintln!(
+                "ipc toggle (#{}): {:?} (app={:?})",
+                ctx.stats.toggles,
+                new_mode,
+                ctx.context.active_app_id()
+            );
+        }
+        Ok(IpcCommand::SetEnabled { enabled }) => {
+            let mode = if enabled {
+                InputMode::Vietnamese
+            } else {
+                InputMode::English
+            };
+            if ctx.context.set_active_mode(mode) {
+                ctx.router.flush();
+            }
+            if !sync_ipc_state(ctx.ipc_server, ctx.context, ctx.last_ipc_state) {
+                send_ipc_state(ctx.ipc_server, fd, ctx.last_ipc_state);
+            }
+        }
+        Ok(IpcCommand::ReloadConfig) => match load_config(ctx.config_path) {
+            Ok(new_cfg) => {
+                let new_macros = new_cfg.macro_table();
+                ctx.context.reload_config(new_cfg);
+                ctx.router.reload_macros(new_macros);
+                ctx.stats.config_reloads += 1;
+                if !sync_ipc_state(ctx.ipc_server, ctx.context, ctx.last_ipc_state) {
+                    send_ipc_state(ctx.ipc_server, fd, ctx.last_ipc_state);
+                }
+                eprintln!("ipc reloaded config (#{})", ctx.stats.config_reloads);
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                eprintln!("warning: ipc failed to reload config: {msg}");
+                send_ipc_error(ctx.ipc_server, fd, msg);
+            }
+        },
+        Err(msg) => {
+            send_ipc_error(ctx.ipc_server, fd, msg);
+        }
+    }
+}
+
 pub fn run_daemon(
     config_path: Option<&Path>,
+    socket_path: Option<&Path>,
     collect_stats: bool,
     duration: Option<Duration>,
 ) -> io::Result<DaemonStats> {
+    ignore_sigpipe();
     install_panic_ungrab_hook();
 
     let config = load_config(config_path).map_err(|err| io::Error::other(err.to_string()))?;
+    let sock_path = socket_path
+        .map(Path::to_path_buf)
+        .unwrap_or_else(default_socket_path);
+    let mut ipc_server = IpcServer::bind(sock_path)?;
+
     let macros = config.macro_table();
     let mut context = WindowContext::new(config);
     let mut router = InputRouter::new(macros);
@@ -338,8 +445,10 @@ pub fn run_daemon(
         None
     };
 
+    let mut last_ipc_state = IpcStateEvent::from_context(&context);
+
     eprintln!(
-        "daemon active: {} keyboard(s) {:?}, {} pointer(s) {:?}, niri={}, vk_upload={}us, mode={:?} (emergency ungrab: Ctrl+Alt+Shift+Escape)",
+        "daemon active: {} keyboard(s) {:?}, {} pointer(s) {:?}, niri={}, socket={}, vk_upload={}us, mode={:?} (emergency ungrab: Ctrl+Alt+Shift+Escape)",
         devices.keyboard_count(),
         devices.keyboard_names(),
         devices.pointer_count(),
@@ -349,6 +458,7 @@ pub fn run_daemon(
         } else {
             "offline"
         },
+        ipc_server.path().display(),
         upload_dur.as_micros(),
         context.active_mode(),
     );
@@ -359,9 +469,11 @@ pub fn run_daemon(
 
     let mut ready_kbs: Vec<(RawFd, bool)> = Vec::new();
     let mut ready_ptrs: Vec<(RawFd, bool)> = Vec::new();
+    let mut ready_ipc_clients: Vec<(RawFd, bool)> = Vec::new();
     let mut key_buf: Vec<RawKeyEvent> = Vec::new();
     let mut ops_buf: Vec<OutputOp> = Vec::new();
     let mut niri_events: Vec<NiriEvent> = Vec::new();
+    let mut ipc_cmds: Vec<(RawFd, Result<IpcCommand, String>)> = Vec::new();
     let mut loop_err: Option<io::Error> = None;
 
     let dead_flags = PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL;
@@ -392,21 +504,29 @@ pub fn run_daemon(
 
         ready_kbs.clear();
         ready_ptrs.clear();
+        ready_ipc_clients.clear();
         let signal_ready;
         let hotplug_ready;
+        let ipc_accept_ready;
         let niri_ready;
         let niri_dead;
 
         {
             let kb_fds: Vec<BorrowedFd<'_>> = devices.keyboard_fds().collect();
             let ptr_fds: Vec<BorrowedFd<'_>> = devices.pointer_fds().collect();
+            let ipc_client_fds: Vec<BorrowedFd<'_>> = ipc_server.client_fds().collect();
             let has_niri = niri_ipc.is_some();
-            let kb_start = if has_niri { 3 } else { 2 };
+            let kb_start = if has_niri { 4 } else { 3 };
             let ptr_start = kb_start + kb_fds.len();
+            let ipc_client_start = ptr_start + ptr_fds.len();
 
-            let mut poll_fds = Vec::with_capacity(ptr_start + ptr_fds.len());
+            let mut poll_fds = Vec::with_capacity(ipc_client_start + ipc_client_fds.len());
             poll_fds.push(PollFd::new(&signal_fd, PollFlags::IN));
             poll_fds.push(PollFd::from_borrowed_fd(devices.inotify_fd(), PollFlags::IN));
+            poll_fds.push(PollFd::from_borrowed_fd(
+                ipc_server.listener_fd(),
+                PollFlags::IN,
+            ));
             if let Some(ipc) = niri_ipc.as_ref() {
                 poll_fds.push(PollFd::new(ipc, PollFlags::IN));
             }
@@ -414,6 +534,9 @@ pub fn run_daemon(
                 poll_fds.push(PollFd::from_borrowed_fd(fd, PollFlags::IN));
             }
             for &fd in &ptr_fds {
+                poll_fds.push(PollFd::from_borrowed_fd(fd, PollFlags::IN));
+            }
+            for &fd in &ipc_client_fds {
                 poll_fds.push(PollFd::from_borrowed_fd(fd, PollFlags::IN));
             }
 
@@ -429,8 +552,9 @@ pub fn run_daemon(
 
             signal_ready = poll_fds[0].revents().contains(PollFlags::IN);
             hotplug_ready = poll_fds[1].revents().contains(PollFlags::IN);
+            ipc_accept_ready = poll_fds[2].revents().contains(PollFlags::IN);
             if has_niri {
-                let revents = poll_fds[2].revents();
+                let revents = poll_fds[3].revents();
                 niri_ready = revents.intersects(active_flags);
                 niri_dead = revents.intersects(dead_flags);
             } else {
@@ -444,10 +568,19 @@ pub fn run_daemon(
                     ready_kbs.push((kb_fds[offset].as_raw_fd(), revents.intersects(dead_flags)));
                 }
             }
-            for (offset, pfd) in poll_fds[ptr_start..].iter().enumerate() {
+            for (offset, pfd) in poll_fds[ptr_start..ipc_client_start].iter().enumerate() {
                 let revents = pfd.revents();
                 if revents.intersects(active_flags) {
                     ready_ptrs.push((ptr_fds[offset].as_raw_fd(), revents.intersects(dead_flags)));
+                }
+            }
+            for (offset, pfd) in poll_fds[ipc_client_start..].iter().enumerate() {
+                let revents = pfd.revents();
+                if revents.intersects(active_flags) {
+                    ready_ipc_clients.push((
+                        ipc_client_fds[offset].as_raw_fd(),
+                        revents.intersects(dead_flags),
+                    ));
                 }
             }
         }
@@ -460,6 +593,7 @@ pub fn run_daemon(
                         context.reload_config(new_cfg);
                         router.reload_macros(new_macros);
                         stats.config_reloads += 1;
+                        sync_ipc_state(&mut ipc_server, &context, &mut last_ipc_state);
                         eprintln!("reloaded config (#{})", stats.config_reloads);
                     }
                     Err(err) => {
@@ -507,12 +641,33 @@ pub fn run_daemon(
                     router.flush();
                 }
             }
+            sync_ipc_state(&mut ipc_server, &context, &mut last_ipc_state);
 
             if drop_niri {
                 niri_ipc = None;
                 if niri_enabled {
                     next_niri_retry = Some(Instant::now() + NIRI_RECONNECT_INTERVAL);
                 }
+            }
+        }
+
+        if ipc_accept_ready {
+            ipc_server.accept_ready(&last_ipc_state);
+        }
+
+        for &(fd, dead_hint) in &ready_ipc_clients {
+            ipc_cmds.clear();
+            ipc_server.drain_client_commands(fd, dead_hint, &mut ipc_cmds);
+            let mut cmd_ctx = IpcCommandCtx {
+                config_path,
+                context: &mut context,
+                router: &mut router,
+                ipc_server: &mut ipc_server,
+                last_ipc_state: &mut last_ipc_state,
+                stats: &mut stats,
+            };
+            for (client_fd, cmd_res) in ipc_cmds.drain(..) {
+                handle_ipc_command(client_fd, cmd_res, &mut cmd_ctx);
             }
         }
 
@@ -532,6 +687,7 @@ pub fn run_daemon(
                         stats.toggles += 1;
                         let new_mode = context.toggle_active_mode();
                         router.flush();
+                        sync_ipc_state(&mut ipc_server, &context, &mut last_ipc_state);
                         if let Err(err) = uinput.emit_key(ev.code, ev.value) {
                             loop_err = Some(err);
                             break 'event_loop;

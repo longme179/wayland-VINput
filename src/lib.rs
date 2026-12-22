@@ -5,6 +5,7 @@ pub mod engine;
 pub mod hotkey;
 pub mod injector;
 pub mod input;
+pub mod ipc;
 pub mod loop_runner;
 pub mod router;
 pub mod types;
