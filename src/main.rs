@@ -4,6 +4,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use wayland_im_vtech::cli::{Command, parse_args, usage};
+use wayland_im_vtech::engine::{BackspaceOutcome, MacroTable, TelexEngine, TextDiff};
 use wayland_im_vtech::injector::keymap::build_xkb_keymap;
 use wayland_im_vtech::injector::virtual_kb::VirtualKeyboard;
 use wayland_im_vtech::loop_runner::run_passthrough;
@@ -108,6 +109,72 @@ fn run(cmd: Command) -> Result<(), String> {
                 );
             }
             Ok(())
+        }
+        Command::Simulate { keystrokes } => {
+            run_simulate(&keystrokes);
+            Ok(())
+        }
+    }
+}
+
+fn apply_diff(screen: &mut String, diff: &TextDiff) {
+    for _ in 0..diff.backspaces {
+        screen.pop();
+    }
+    screen.push_str(&diff.text);
+}
+
+fn run_simulate(keystrokes: &str) {
+    let mut engine = TelexEngine::new(MacroTable::new());
+    let mut screen = String::new();
+    let mut rest = keystrokes;
+
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix("<BS>") {
+            rest = after;
+            handle_sim_backspace(&mut engine, &mut screen);
+            continue;
+        }
+        let mut chars = rest.chars();
+        let ch = chars.next().expect("non-empty slice");
+        rest = chars.as_str();
+
+        if ch == '\x08' {
+            handle_sim_backspace(&mut engine, &mut screen);
+            continue;
+        }
+
+        let diff = if ch.is_ascii_alphabetic() {
+            engine.feed_char(ch)
+        } else {
+            engine.feed_boundary(ch)
+        };
+        apply_diff(&mut screen, &diff);
+        println!(
+            "key={:?} bs={} text={:?} -> {:?}",
+            ch, diff.backspaces, diff.text, screen
+        );
+    }
+
+    println!("final: {screen}");
+}
+
+fn handle_sim_backspace(engine: &mut TelexEngine, screen: &mut String) {
+    match engine.feed_backspace() {
+        BackspaceOutcome::PassThrough => {
+            screen.pop();
+            println!("key=<BS> bs=1 text=\"\" (pass-through) -> {:?}", screen);
+        }
+        BackspaceOutcome::RestoredPreviousWord => {
+            screen.pop();
+            println!("key=<BS> bs=1 text=\"\" (restored) -> {:?}", screen);
+        }
+        BackspaceOutcome::EmitDiff(diff) => {
+            apply_diff(screen, &diff);
+            println!(
+                "key=<BS> bs={} text={:?} -> {:?}",
+                diff.backspaces, diff.text, screen
+            );
         }
     }
 }

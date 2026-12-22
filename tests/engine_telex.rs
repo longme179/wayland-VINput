@@ -1,0 +1,954 @@
+use std::hint::black_box;
+use std::time::Instant;
+
+use wayland_im_vtech::engine::validator::{is_valid_syllable, is_valid_vi_prefix, syllable_count};
+use wayland_im_vtech::engine::vowel::{compose_vowel, decompose_vowel};
+use wayland_im_vtech::engine::{
+    BackspaceOutcome, MacroTable, TelexEngine, TextDiff, compute_minimal_diff,
+};
+use wayland_im_vtech::injector::keymap::VI_ENTRIES;
+
+fn apply_diff(screen: &mut String, diff: &TextDiff) {
+    for _ in 0..diff.backspaces {
+        screen.pop();
+    }
+    screen.push_str(&diff.text);
+}
+
+fn simulate_type(engine: &mut TelexEngine, input: &str) -> (String, Vec<TextDiff>) {
+    let mut screen = String::new();
+    let mut diffs = Vec::new();
+    for ch in input.chars() {
+        let diff = if ch.is_ascii_alphabetic() {
+            engine.feed_char(ch)
+        } else {
+            engine.feed_boundary(ch)
+        };
+        apply_diff(&mut screen, &diff);
+        diffs.push(diff);
+    }
+    (screen, diffs)
+}
+
+fn simulate_backspace(engine: &mut TelexEngine, screen: &mut String) -> BackspaceOutcome {
+    let outcome = engine.feed_backspace();
+    match &outcome {
+        BackspaceOutcome::PassThrough | BackspaceOutcome::RestoredPreviousWord => {
+            screen.pop();
+        }
+        BackspaceOutcome::EmitDiff(diff) => {
+            apply_diff(screen, diff);
+        }
+    }
+    outcome
+}
+
+fn type_word(input: &str) -> String {
+    let mut engine = TelexEngine::new(MacroTable::new());
+    simulate_type(&mut engine, input).0
+}
+
+#[test]
+fn vowel_tables_match_xkb_keymap_entries() {
+    for entry in &VI_ENTRIES {
+        if entry.lower == 'đ' {
+            assert_eq!(entry.upper, 'Đ');
+            continue;
+        }
+        let (base, shape, tone, upper) =
+            decompose_vowel(entry.lower).expect("every VI_ENTRIES vowel must decompose");
+        assert!(!upper);
+        assert_eq!(compose_vowel(base, shape, tone, false), Some(entry.lower));
+        assert_eq!(compose_vowel(base, shape, tone, true), Some(entry.upper));
+
+        let (u_base, u_shape, u_tone, u_upper) =
+            decompose_vowel(entry.upper).expect("upper VI_ENTRIES vowel must decompose");
+        assert!(u_upper);
+        assert_eq!((u_base, u_shape, u_tone), (base, shape, tone));
+    }
+}
+
+#[test]
+fn minimal_diff_exact_backspaces() {
+    assert_eq!(
+        compute_minimal_diff("tuong", "tưởng"),
+        TextDiff {
+            backspaces: 4,
+            text: "ưởng".to_string(),
+        }
+    );
+    assert_eq!(
+        compute_minimal_diff("tương", "tưởng"),
+        TextDiff {
+            backspaces: 3,
+            text: "ởng".to_string(),
+        }
+    );
+    assert_eq!(compute_minimal_diff("abc", "abc"), TextDiff::empty());
+}
+
+#[test]
+fn free_tone_placement_and_minimal_diffs() {
+    let mut engine = TelexEngine::new(MacroTable::new());
+    let (mut screen, _) = simulate_type(&mut engine, "tuong");
+    assert_eq!(screen, "tuong");
+
+    let diff_w = engine.feed_char('w');
+    apply_diff(&mut screen, &diff_w);
+    assert_eq!(
+        diff_w,
+        TextDiff {
+            backspaces: 4,
+            text: "ương".to_string(),
+        }
+    );
+    assert_eq!(screen, "tương");
+
+    let diff_r = engine.feed_char('r');
+    apply_diff(&mut screen, &diff_r);
+    assert_eq!(
+        diff_r,
+        TextDiff {
+            backspaces: 3,
+            text: "ởng".to_string(),
+        }
+    );
+    assert_eq!(screen, "tưởng");
+
+    let free_mark_cases = [
+        ("tuowngr", "tưởng"),
+        ("vietej", "việt"),
+        ("nguoiwf", "người"),
+        ("nguowif", "người"),
+        ("dduowcj", "được"),
+        ("dduocwj", "được"),
+        ("tieengs", "tiếng"),
+        ("muoons", "muốn"),
+        ("xuaan", "xuân"),
+        ("chuyeenr", "chuyển"),
+        ("hoawcj", "hoặc"),
+        ("hoacwj", "hoặc"),
+        ("muaw", "mưa"),
+        ("luawr", "lửa"),
+        ("cuuws", "cứu"),
+        ("guiwr", "gửi"),
+        ("quawng", "quăng"),
+        ("quowf", "quờ"),
+        ("ngoao", "ngoao"),
+        ("ngoeof", "ngoèo"),
+        ("ngoawnf", "ngoằn"),
+        ("ngueechj", "nguệch"),
+        ("khuya", "khuya"),
+        ("khuyur", "khuỷu"),
+        ("booong", "boong"),
+        ("xooong", "xoong"),
+        ("cooongs", "coóng"),
+    ];
+    let tone_replacement_cases = [("asf", "à"), ("thuyfs", "thuý")];
+    let new_style_tone_cases = [
+        ("hoaf", "hoà"),
+        ("hoef", "hoè"),
+        ("thuys", "thuý"),
+        ("uyr", "uỷ"),
+        ("toaf", "toà"),
+        ("loef", "loè"),
+        ("huyr", "huỷ"),
+        ("quaf", "quà"),
+        ("quas", "quá"),
+        ("quys", "quý"),
+        ("queen", "quên"),
+        ("quyeenf", "quyền"),
+        ("quyeenr", "quyển"),
+        ("quyr", "quỷ"),
+        ("quoocs", "quốc"),
+        ("giar", "giả"),
+        ("giaf", "già"),
+        ("giof", "giò"),
+        ("giowf", "giờ"),
+        ("gif", "gì"),
+        ("giuwx", "giữ"),
+        ("giuwax", "giữa"),
+        ("giuowngf", "giường"),
+    ];
+    let case_preservation_cases = [
+        ("Vietej", "Việt"),
+        ("VIETEJ", "VIỆT"),
+        ("DDuowcj", "Được"),
+        ("Hoaf", "Hoà"),
+        ("THUYS", "THUÝ"),
+    ];
+
+    for (keys, expected) in free_mark_cases
+        .into_iter()
+        .chain(tone_replacement_cases)
+        .chain(new_style_tone_cases)
+        .chain(case_preservation_cases)
+    {
+        assert_eq!(type_word(keys), expected, "keys={keys}");
+        assert_eq!(
+            type_word(&format!("{keys} ")),
+            format!("{expected} "),
+            "with boundary keys={keys}"
+        );
+    }
+}
+
+#[test]
+fn dynamic_tone_movement_step_by_step() {
+    let mut engine = TelexEngine::new(MacroTable::new());
+    let mut screen = String::new();
+    let steps = [
+        ('t', "t"),
+        ('i', "ti"),
+        ('s', "tí"),
+        ('e', "tié"),
+        ('e', "tiế"),
+        ('n', "tiến"),
+        ('g', "tiếng"),
+    ];
+    for (ch, expected) in steps {
+        let diff = engine.feed_char(ch);
+        apply_diff(&mut screen, &diff);
+        assert_eq!(screen, expected, "after typing {ch:?}");
+        assert_eq!(engine.current_text(), expected);
+    }
+}
+
+#[test]
+fn double_key_undo_behavior() {
+    let cases = [
+        ("aaa", "aa"),
+        ("eee", "ee"),
+        ("ooo", "oo"),
+        ("ddd", "dd"),
+        ("aww", "aw"),
+        ("oww", "ow"),
+        ("uww", "uw"),
+        ("ww", "w"),
+        ("ass", "as"),
+        ("aff", "af"),
+        ("arr", "ar"),
+        ("axx", "ax"),
+        ("ajj", "aj"),
+        ("asz", "a"),
+        ("aszz", "az"),
+    ];
+
+    for (keys, expected) in cases {
+        assert_eq!(type_word(keys), expected, "mid-word undo keys={keys}");
+        assert_eq!(
+            type_word(&format!("{keys} ")),
+            format!("{expected} "),
+            "boundary undo keys={keys}"
+        );
+    }
+}
+
+#[test]
+fn smart_english_auto_restore_required_list() {
+    let required = [
+        "user", "window", "does", "case", "base", "use", "new", "saw", "raw", "linux",
+        "server", "buffer", "return", "async", "struct", "issue", "where", "write", "which",
+        "while", "world", "power", "flower", "browser", "keyboard", "wayland", "firefox",
+        "chrome", "studio", "coffee", "office", "before", "source", "course", "double",
+        "string", "stream", "system", "memory", "switch", "cursor", "screen", "scroll",
+        "focus", "profile", "config", "socket", "daemon", "engine", "parser", "module",
+        "thread", "signal", "status", "toggle", "button", "delete", "insert", "update",
+        "create", "remove", "search", "filter", "render", "layout", "margin", "border",
+        "shadow", "radius", "device", "kernel", "driver", "folder", "binary", "target",
+        "format", "verify", "result", "option", "vector", "wow", "swiss", "tariff",
+    ];
+
+    for word in required {
+        let input = format!("{word} ");
+        let got = type_word(&input);
+        assert_eq!(got, input, "English auto-restore failed for {word:?}");
+    }
+}
+
+#[test]
+fn english_corpus_500_words_accuracy() {
+    let corpus = [
+        "about", "above", "abstract", "accept", "access", "account", "action", "active", "actual", "adapter",
+        "address", "admin", "advance", "after", "again", "against", "agent", "agree", "ahead", "alert",
+        "alias", "align", "alloc", "allow", "almost", "alone", "along", "alpha", "already", "alter",
+        "always", "among", "amount", "anchor", "android", "angle", "animate", "another", "answer", "anyone",
+        "apache", "append", "apple", "apply", "archive", "area", "arena", "argue", "around", "array",
+        "arrow", "assert", "asset", "assign", "assist", "assume", "async", "atomic", "attach", "attack",
+        "attempt", "audio", "audit", "author", "auto", "avail", "avatar", "avoid", "await", "awake",
+        "award", "aware", "away", "awesome", "backend", "backup", "badge", "balance", "banner", "barrel",
+        "base", "basic", "batch", "battery", "battle", "beacon", "before", "begin", "behave", "behind",
+        "below", "bench", "benefit", "better", "between", "beyond", "binary", "binding", "bitmap", "black",
+        "blade", "blank", "blast", "blend", "block", "blood", "board", "bonus", "book", "boolean",
+        "boost", "boot", "border", "borrow", "bottle", "bottom", "bounce", "bound", "branch", "brand",
+        "break", "bridge", "brief", "bright", "bring", "broad", "broken", "broker", "browse", "browser",
+        "brush", "bubble", "bucket", "budget", "buffer", "build", "builder", "built", "bundle", "burden",
+        "burger", "button", "buyer", "bypass", "bytes", "cable", "cache", "cached", "caller", "camera",
+        "cancel", "canvas", "cargo", "carpet", "carry", "case", "cases", "catch", "cause", "center",
+        "central", "chain", "chair", "chance", "change", "channel", "chapter", "charge", "chart", "check",
+        "checker", "cherry", "choice", "choose", "chrome", "chunk", "cipher", "circle", "circuit", "citizen",
+        "claim", "clamp", "class", "classic", "clause", "clean", "cleanup", "clear", "click", "client",
+        "climb", "clippy", "clock", "clone", "close", "closed", "closer", "closure", "cloud", "cluster",
+        "coach", "coast", "codec", "coffee", "cohort", "collect", "college", "color", "column", "combat",
+        "combo", "command", "comment", "commit", "common", "compact", "compare", "compile", "complex", "compose",
+        "compute", "concat", "concept", "concern", "cond", "config", "confirm", "connect", "console", "const",
+        "contact", "contain", "content", "context", "control", "convert", "cookie", "cool", "copied", "copper",
+        "corner", "correct", "counter", "country", "couple", "course", "cover", "craft", "crash", "create",
+        "creator", "credit", "critical", "cross", "crowd", "crown", "crude", "crypto", "crystal", "culture",
+        "current", "cursor", "curve", "custom", "cycle", "daemon", "daily", "damage", "danger", "dark",
+        "dashed", "data", "dataset", "date", "dealer", "debate", "debug", "decade", "decide", "decimal",
+        "deck", "declare", "decode", "decoder", "default", "defect", "defend", "defer", "define", "degree",
+        "delay", "delete", "deliver", "delta", "demand", "demo", "dense", "density", "depend", "deploy",
+        "depth", "derive", "descent", "desert", "design", "desire", "desk", "desktop", "detail", "detect",
+        "device", "devote", "dialog", "differ", "digest", "digit", "digital", "dinner", "direct", "dirty",
+        "disable", "discard", "discover", "discuss", "disk", "dispatch", "display", "dispose", "dist", "divide",
+        "docker", "doctor", "document", "does", "domain", "donate", "double", "doubt", "down", "draft",
+        "drain", "drama", "draw", "drawer", "dream", "dress", "drift", "drill", "drink", "drive",
+        "driver", "drop", "dropped", "dual", "dump", "duplex", "durable", "during", "dust", "duty",
+        "dynamic", "eager", "early", "earth", "easier", "easily", "east", "echo", "edge", "edit",
+        "editor", "effect", "effort", "either", "elastic", "elder", "elect", "element", "elevate", "email",
+        "embed", "emerge", "emit", "emitter", "empire", "employ", "empty", "enable", "encode", "encoder",
+        "encrypt", "ending", "energy", "enforce", "engage", "engine", "enhance", "enjoy", "enough", "ensure",
+        "enter", "entire", "entity", "entry", "enum", "environ", "epoch", "equal", "equip", "erase",
+        "error", "escape", "essay", "estate", "eval", "evdev", "event", "ever", "every", "evict",
+        "exact", "exam", "example", "exceed", "excel", "except", "excess", "exclude", "exec", "execute",
+        "exempt", "exist", "exit", "expand", "expect", "expense", "expert", "expire", "explain", "export",
+        "expose", "express", "extend", "extern", "extra", "extract", "fabric", "facade", "face", "factor",
+        "factory", "fail", "failed", "failure", "fair", "faith", "fall", "false", "family", "famous",
+        "fancy", "fast", "faster", "fatal", "father", "fault", "favor", "feature", "federal", "feed",
+        "feel", "fellow", "female", "fence", "fetch", "fiber", "field", "fifth", "fifty", "fight",
+        "figure", "file", "files", "fill", "film", "filter", "final", "finance", "find", "finder",
+        "finger", "finish", "finite", "fire", "firefox", "firm", "first", "fiscal", "fixed", "fixture",
+        "flag", "flags", "flame", "flash", "flat", "flavor", "fleet", "flesh", "flex", "flight",
+        "flip", "float", "flood", "floor", "flow", "flower", "fluid", "flush", "focus", "fold",
+        "folder", "follow", "font", "food", "foot", "force", "foreign", "forest", "forever", "forget",
+        "fork", "form", "format", "former", "formula", "forth", "fortune", "forum", "forward", "found",
+        "founder", "four", "fourth", "frame", "frank", "fraud", "free", "freedom", "freeze", "fresh",
+        "friend", "from", "front", "frozen", "fruit", "fuel", "full", "fully", "func", "fund",
+        "future", "gadget", "gain", "galaxy", "gallery", "game", "garden", "gateway", "gather", "gauge",
+        "gear", "gender", "general", "generic", "genome", "gentle", "gesture", "getter", "ghost", "giant",
+        "gift", "given", "glad", "glass", "global", "globe", "glory", "gloss", "glow", "glyph",
+        "goal", "gold", "golden", "good", "google", "govern", "grab", "grace", "grade", "grain",
+        "grand", "grant", "graph", "graphic", "grasp", "grass", "grave", "gravity", "gray", "great",
+        "green", "grid", "grief", "grill", "grind", "grip", "gross", "ground", "group", "grow",
+        "growth", "guard", "guess", "guest", "guide", "guild", "guilt", "guitar", "gutter", "habit",
+        "hack", "hacker", "half", "hall", "halt", "handle", "handler", "happen", "happy", "harbor",
+        "hard", "hardly", "harm", "hash", "has", "haste", "hatch", "have", "haven", "hazard",
+        "head", "header", "health", "heap", "hear", "heart", "heat", "heavy", "hedge", "height",
+        "hello", "help", "helper", "hence", "hero", "hidden", "hide", "high", "higher", "highly",
+        "hint", "hire", "history", "hold", "holder", "hole", "holiday", "hollow", "home", "honest",
+        "honor", "hook", "hope", "horizon", "horror", "horse", "host", "hotel", "hour", "house",
+        "hover", "however", "huge", "human", "humble", "humor", "hundred", "hunger", "hunt", "hurry",
+        "hurt", "hybrid", "hyper", "icon", "idea", "ideal", "ident", "idle", "ignore", "image",
+        "imagine", "impact", "import", "impose", "improve", "impulse", "inbox", "inch", "include", "income",
+        "indeed", "index", "indian", "induce", "infant", "infer", "infix", "inform", "infra", "ingest",
+        "init", "initial", "inject", "injury", "inline", "inner", "input", "inquire", "insert", "inside",
+        "insight", "insist", "inspect", "install", "instant", "instead", "intact", "intake", "integer", "intend",
+        "intent", "intern", "into", "intro", "invade", "invalid", "invent", "invert", "invest", "invite",
+        "invoke", "inward", "iron", "island", "isolate", "issue", "item", "iter", "iterate", "itself",
+        "jacket", "java", "jersey", "joint", "joke", "journal", "journey", "joyful", "judge", "juice",
+        "jump", "jungle", "junior", "jury", "just", "justice", "justify", "keep", "keeper", "kernel",
+        "key", "keyboard", "keycode", "keymap", "keyword", "kick", "kill", "kind", "king", "kingdom",
+        "kitchen", "knee", "knife", "knock", "knot", "know", "known", "label", "labor", "lack",
+        "ladder", "lady", "lake", "lambda", "lamp", "land", "lane", "laptop", "large", "larger",
+        "laser", "last", "latch", "late", "latency", "later", "latest", "latter", "launch", "layer",
+        "layout", "lazy", "lead", "leader", "leaf", "league", "leak", "lean", "leap", "learn",
+        "lease", "least", "leather", "leave", "lecture", "ledger", "left", "legacy", "legal", "legend",
+        "lemon", "length", "lens", "lesson", "letter", "level", "lever", "lexer", "liable", "liberal",
+        "liberty", "library", "license", "life", "lift", "light", "like", "likely", "limit", "limited",
+        "line", "linear", "link", "linked", "linker", "linux", "liquid", "list", "listen", "literal",
+        "little", "live", "lively", "liver", "load", "loader", "loan", "lobby", "local", "locate",
+        "lock", "locked", "locker", "lodge", "loft", "log", "logger", "logic", "logical", "login",
+        "logo", "logout", "lone", "lonely", "long", "longer", "look", "lookup", "loop", "loose",
+        "lord", "lose", "loses", "loss", "lost", "loud", "lounge", "love", "lovely", "lover",
+        "lower", "loyal", "luck", "lucky", "lumber", "lunch", "luxury", "lyric", "machine", "macro",
+        "magic", "magnet", "mail", "main", "major", "make", "maker", "male", "mall", "manage",
+        "manager", "mandate", "manner", "manual", "many", "map", "mapper", "mapping", "marble", "march",
+        "margin", "marine", "mark", "marker", "market", "markup", "marry", "mask", "master", "match",
+        "mate", "matrix", "matter", "mature", "maximum", "maybe", "mayor", "meal", "mean", "meaning",
+        "measure", "meat", "medal", "media", "median", "medical", "medium", "meet", "meeting", "member",
+        "memcpy", "memory", "mental", "mention", "menu", "mercy", "mere", "merely", "merge", "merger",
+        "merit", "mesh", "message", "metal", "meter", "method", "metric", "micro", "middle", "might",
+        "migrate", "mild", "mile", "milk", "mill", "million", "mind", "mine", "mineral", "minimal",
+        "minimum", "mining", "minor", "mint", "minus", "minute", "miracle", "mirror", "misery", "missile",
+        "mission", "mistake", "mix", "mixed", "mixer", "mixture", "mobile", "mock", "mode", "model",
+        "modem", "modern", "modest", "modify", "module", "modulo", "moment", "money", "monitor", "monkey",
+        "month", "mood", "moral", "more", "morning", "mortal", "most", "mostly", "mother", "motion",
+        "motive", "motor", "mount", "mouse", "mouth", "move", "movie", "moving", "much", "multi",
+        "murder", "muscle", "museum", "music", "musical", "must", "mutable", "mutate", "mutex", "mutual",
+        "myself", "mystery", "myth", "nail", "naive", "naked", "name", "named", "namely", "narrow",
+        "nation", "native", "natural", "nature", "naval", "near", "nearby", "nearly", "neat", "neck",
+        "need", "needle", "negate", "neither", "neon", "nephew", "nerve", "nest", "nested", "network",
+        "neural", "neutral", "never", "new", "newly", "news", "next", "nice", "niche", "nick",
+        "night", "nine", "ninety", "ninth", "noble", "node", "noise", "noisy", "nominal", "none",
+        "noodle", "noon", "norm", "normal", "north", "nose", "notable", "note", "nothing", "notice",
+        "notify", "notion", "noun", "novel", "nowhere", "nuclear", "null", "number", "numeric", "nurse",
+        "object", "oblige", "obscure", "observe", "obtain", "obvious", "occur", "ocean", "octal", "octave",
+        "odd", "offend", "offer", "office", "officer", "offline", "offset", "often", "okay", "older",
+        "olive", "omega", "omit", "once", "onion", "online", "only", "onset", "onto", "opaque",
+        "open", "opened", "opener", "opening", "opera", "operate", "opinion", "oppose", "optic", "optimal",
+        "option", "oracle", "orange", "orbit", "order", "ordered", "organ", "organic", "orient", "origin",
+        "orphan", "other", "ought", "ounce", "ours", "outcome", "outdoor", "outer", "outfit", "outlet",
+        "outline", "output", "outrage", "outside", "oval", "oven", "over", "overall", "overlap", "overlay",
+        "owner", "oxygen", "pace", "pack", "package", "packed", "packet", "pad", "padded", "padding",
+        "paddle", "page", "pager", "paid", "pain", "paint", "painter", "pair", "palace", "pale",
+        "palm", "panel", "panic", "paper", "parade", "parcel", "pardon", "parent", "park", "parse",
+        "parser", "part", "partial", "partly", "partner", "party", "passage", "passive", "past", "paste",
+        "patch", "patent", "path", "patient", "patrol", "patron", "pattern", "pause", "pave", "payload",
+        "payment", "peace", "peach", "peak", "peanut", "pearl", "peasant", "pedal", "peer", "penalty",
+        "pencil", "pending", "penny", "people", "pepper", "percent", "perfect", "perform", "perhaps", "period",
+        "permit", "persist", "person", "phase", "phone", "photo", "phrase", "physics", "piano", "pick",
+        "picker", "pickle", "picture", "piece", "pier", "pierce", "pigeon", "pile", "pill", "pillar",
+        "pillow", "pilot", "pinch", "pine", "pink", "pinned", "pint", "pioneer", "pipe", "piped",
+        "pirate", "pistol", "pitch", "pivot", "pixel", "pixmap", "pizza", "place", "placed", "plain",
+        "plan", "plane", "planet", "plank", "planned", "planner", "plant", "plasma", "plastic", "plate",
+        "plaza", "plea", "plead", "please", "pledge", "plenty", "plot", "plow", "plug", "plugin",
+        "plunge", "plural", "plus", "pocket", "podcast", "poem", "poet", "poetry", "point", "pointer",
+        "poison", "poke", "polar", "pole", "police", "policy", "polish", "polite", "poll", "poller",
+        "polling", "polygon", "pond", "pool", "pooled", "poor", "poorly", "pop", "popup", "porch",
+        "pork", "port", "portal", "porter", "portion", "pose", "posit", "post", "postal", "poster",
+        "potato", "potent", "pottery", "pouch", "pound", "pour", "powder", "power", "pragma", "praise",
+        "pray", "prayer", "preach", "predict", "prefer", "prefix", "prelude", "premier", "premise", "premium",
+        "prepare", "present", "preset", "press", "presume", "pretend", "pretty", "prev", "prevail", "prevent",
+        "preview", "price", "pride", "priest", "primary", "prime", "prince", "print", "printer", "prior",
+        "prism", "prison", "privacy", "private", "prize", "probe", "problem", "proc", "proceed", "process",
+        "produce", "product", "profile", "profit", "program", "project", "promise", "promote", "prompt", "prone",
+        "proof", "proper", "propose", "prose", "protect", "protein", "protest", "proto", "proud", "prove",
+        "proven", "provide", "proxy", "prune", "public", "publish", "puddle", "pull", "pulled", "pulse",
+        "pump", "punch", "punish", "pupil", "puppet", "puppy", "pure", "purely", "purge", "purple",
+        "purpose", "purse", "pursue", "push", "pushed", "pusher", "puzzle", "python", "quad", "quaint",
+        "qualify", "quality", "quantum", "quarter", "quartz", "queen", "query", "quest", "queue", "queued",
+        "quick", "quickly", "quiet", "quilt", "quit", "quite", "quiz", "quota", "quote", "quoted",
+        "rabbit", "race", "racial", "rack", "radar", "radial", "radio", "radius", "raft", "rage",
+        "raid", "rail", "railway", "rain", "rainbow", "raise", "raised", "rake", "rally", "ramp",
+        "ranch", "random", "range", "ranged", "ranger", "rank", "ranked", "rapid", "rapidly", "rare",
+        "rarely", "rash", "rate", "rated", "rather", "rating", "ratio", "raw", "razor", "reach",
+        "react", "reactor", "read", "reader", "readily", "reading", "ready", "real", "reality", "realize",
+        "really", "realm", "reap", "rear", "reason", "rebel", "reboot", "rebuild", "recall", "receipt",
+        "receive", "recent", "recipe", "reckon", "record", "recover", "rect", "recycle", "red", "redeem",
+        "reduce", "reducer", "redux", "reed", "reef", "reel", "refine", "reflect", "reform", "refresh",
+        "refuge", "refund", "refusal", "refuse", "regain", "regard", "regex", "regime", "region", "regret",
+        "regular", "reign", "reject", "relate", "related", "relax", "relay", "release", "rely", "remain",
+        "remake", "remark", "remedy", "remind", "remit", "remote", "removal", "remove", "removed", "rename",
+        "render", "renew", "rent", "rental", "repair", "repay", "repeat", "replace", "replay", "reply",
+        "report", "repose", "request", "require", "rescue", "reserve", "reset", "reside", "resign", "resist",
+        "resolve", "resort", "respect", "respond", "rest", "restore", "result", "resume", "retail", "retain",
+        "retire", "retreat", "retry", "return", "reuse", "reveal", "revenge", "revenue", "reverse", "review",
+        "revise", "revival", "revive", "revolt", "reward", "rewrite", "rhythm", "ribbon", "rice", "rich",
+        "ride", "rider", "ridge", "rifle", "right", "rigid", "ring", "rinse", "riot", "ripe",
+        "rise", "risen", "rises", "risk", "risky", "ritual", "rival", "river", "road", "roam",
+        "roar", "roast", "robe", "robot", "robust", "rock", "rocket", "rocky", "role", "roll",
+        "roller", "roman", "romance", "roof", "rookie", "root", "rope", "rose", "roses", "rotate",
+        "rotor", "rough", "roughly", "round", "rounded", "route", "router", "routine", "royal", "rubber",
+        "rubric", "ruby", "rude", "rugged", "ruin", "rule", "ruler", "rumor", "run", "runner",
+        "running", "runtime", "runway", "rural", "rush", "rust", "rustic", "rustix", "rusty", "sacred",
+        "saddle", "sadly", "safe", "safely", "safety", "saga", "sage", "said", "sail", "sailor",
+        "saint", "sake", "salad", "salary", "sale", "salmon", "salon", "salt", "salty", "salute",
+        "same", "sample", "sampler", "sand", "sandbox", "sandy", "sane", "sanity", "santa", "satire",
+        "satisfy", "sauce", "sauna", "savage", "save", "saved", "saver", "saving", "savor", "saw",
+        "say", "scalar", "scale", "scaled", "scaler", "scalp", "scan", "scandal", "scanner", "scar",
+        "scarce", "scare", "scared", "scarf", "scatter", "scene", "scenic", "scent", "schema", "scheme",
+        "scholar", "school", "science", "scissor", "scoop", "scope", "scoped", "score", "scored", "scorn",
+        "scout", "scrap", "scrape", "scratch", "scream", "screen", "screw", "script", "scroll", "scrub",
+        "seal", "sealed", "seam", "search", "season", "seat", "seated", "second", "secret", "section",
+        "sector", "secure", "seed", "seek", "seeker", "seem", "seemed", "segment", "seize", "seldom",
+        "select", "self", "sell", "seller", "semi", "senate", "send", "sender", "senior", "sense",
+        "sensor", "sent", "sequel", "serde", "serial", "series", "serious", "sermon", "serve", "server",
+        "service", "servo", "session", "set", "setter", "setting", "settle", "setup", "seven", "seventy",
+        "several", "severe", "sew", "shade", "shaded", "shader", "shadow", "shaft", "shake", "shaken",
+        "shall", "shallow", "shame", "shape", "shaped", "shard", "share", "shared", "shark", "sharp",
+        "sharply", "shave", "shed", "sheep", "sheer", "sheet", "shelf", "shell", "shelter", "shield",
+        "shift", "shifted", "shimmer", "shine", "shining", "shiny", "ship", "shirt", "shiver", "shock",
+        "shoe", "shoot", "shop", "shore", "short", "shorter", "shortly", "shot", "should", "shout",
+        "shove", "shovel", "show", "shower", "shown", "shred", "shrewd", "shriek", "shrimp", "shrine",
+        "shrink", "shroud", "shrug", "shut", "shutter", "shuttle", "shy", "sibling", "sick", "side",
+        "sidebar", "siege", "sift", "sigh", "sight", "sigma", "sign", "signal", "signed", "signer",
+        "silence", "silent", "silicon", "silk", "silly", "silver", "similar", "simple", "simply", "since",
+        "sincere", "sing", "singer", "single", "sink", "siren", "sister", "sit", "site", "sitter",
+        "six", "sixteen", "sixth", "sixty", "size", "sized", "skate", "sketch", "skew", "ski",
+        "skid", "skill", "skilled", "skim", "skin", "skinny", "skip", "skipped", "skirt", "skull",
+        "sky", "slab", "slack", "slam", "slang", "slant", "slap", "slash", "slate", "slave",
+        "slay", "sled", "sleek", "sleep", "sleepy", "sleeve", "slice", "sliced", "slick", "slide",
+        "slider", "slight", "slim", "slime", "sling", "slip", "slit", "slogan", "slope", "slot",
+        "slow", "slower", "slowly", "sludge", "slug", "slump", "small", "smaller", "smart", "smash",
+        "smear", "smell", "smile", "smith", "smoke", "smoky", "smooth", "smudge", "snack", "snag",
+        "snail", "snake", "snap", "snare", "snarl", "snatch", "sneak", "sneer", "sneeze", "sniff",
+        "snippet", "snore", "snort", "snout", "snow", "snowy", "snug", "soak", "soap", "soar",
+        "sober", "soccer", "social", "sock", "socket", "soda", "sodium", "sofa", "soft", "soften",
+        "softly", "soil", "solar", "sold", "solder", "soldier", "sole", "solely", "solemn", "solid",
+        "solo", "solve", "solved", "solver", "some", "somehow", "someone", "sonar", "song", "sonic",
+        "soothe", "sore", "sorrow", "sorry", "sort", "sorted", "sorter", "sorts", "soul", "sound",
+        "soup", "sour", "source", "south", "space", "spaced", "spacer", "spade", "span", "spare",
+        "spark", "sparkle", "sparse", "spasm", "spawn", "speak", "speaker", "spear", "spec", "special",
+        "species", "specify", "speck", "speech", "speed", "speedy", "spell", "spend", "spent", "sphere",
+        "spice", "spicy", "spider", "spike", "spill", "spin", "spinal", "spindle", "spine", "spiral",
+        "spirit", "spit", "spite", "splash", "spleen", "splice", "splint", "split", "spoil", "spoke",
+        "spoken", "sponge", "sponsor", "spooky", "spool", "spoon", "sport", "spot", "spouse", "spout",
+        "spray", "spread", "spree", "sprig", "spring", "sprint", "sprite", "sprout", "spruce", "spur",
+        "spurn", "squad", "square", "squash", "squat", "squeak", "squeal", "squeeze", "squid", "squint",
+        "squirm", "squirt", "stab", "stable", "stack", "stacked", "stadium", "staff", "stage", "staged",
+        "stagger", "stain", "stair", "stake", "stale", "stalk", "stall", "stamp", "stance", "stand",
+        "staple", "star", "starch", "stare", "stark", "starry", "start", "starter", "startup", "starve",
+        "stash", "state", "stated", "static", "station", "stats", "statue", "status", "stay", "stead",
+        "steady", "steak", "steal", "stealth", "steam", "steed", "steel", "steep", "steer", "stem",
+        "stencil", "step", "stepper", "stereo", "stern", "stew", "stick", "sticker", "sticky", "stiff",
+        "stifle", "stigma", "still", "stilt", "sting", "stingy", "stink", "stint", "stir", "stitch",
+        "stock", "stocky", "stoic", "stoke", "stole", "stolen", "stomp", "stone", "stony", "stood",
+        "stool", "stoop", "stop", "stopper", "storage", "store", "stored", "stork", "storm", "stormy",
+        "story", "stout", "stove", "stow", "strace", "strain", "strait", "strand", "strange", "strap",
+        "strata", "straw", "stray", "streak", "stream", "street", "stress", "stretch", "strew", "strict",
+        "stride", "strife", "strike", "string", "strip", "stripe", "strive", "strobe", "strode", "stroke",
+        "stroll", "strong", "strove", "struck", "struct", "strung", "strut", "stub", "stuck", "stud",
+        "student", "studio", "study", "stuff", "stuffy", "stumble", "stump", "stun", "stung", "stunk",
+        "stunt", "stupid", "sturdy", "style", "styled", "stylus", "suave", "sub", "subject", "sublime",
+        "submit", "subnet", "subset", "subtle", "subtly", "suburb", "succeed", "success", "such", "suck",
+        "suction", "sudden", "suffer", "suffice", "suffix", "sugar", "suggest", "suit", "suite", "suitor",
+        "sulfur", "sulk", "sullen", "summary", "summer", "summit", "summon", "sun", "sunday", "sundry",
+        "sunk", "sunken", "sunny", "sunrise", "sunset", "super", "superb", "supper", "supple", "supply",
+        "support", "suppose", "supreme", "sure", "surely", "surf", "surface", "surge", "surgeon", "surgery",
+        "surly", "surplus", "survey", "survive", "suspect", "suspend", "sustain", "swab", "swallow", "swamp",
+        "swan", "swap", "swarm", "swat", "swatch", "sway", "swear", "sweat", "sweaty", "sweep",
+        "sweet", "swell", "swept", "swerve", "swift", "swim", "swindle", "swine", "swing", "swipe",
+        "swirl", "swish", "swiss", "switch", "swivel", "swoon", "swoop", "sword", "swore", "sworn",
+        "swung", "symbol", "symlink", "symptom", "sync", "synced", "synonym", "syntax", "syrup", "system",
+        "table", "tablet", "taboo", "tacit", "tack", "tackle", "tacky", "taco", "tact", "tactic",
+        "tag", "tagged", "tail", "tailor", "taint", "take", "taken", "taker", "tale", "talent",
+        "talk", "tall", "tally", "talon", "tame", "tamper", "tan", "tandem", "tang", "tanger",
+        "tangle", "tango", "tangy", "tank", "tanker", "tanned", "taper", "tapir", "tardy", "target",
+        "tariff", "tarmac", "tarot", "tarp", "tart", "task", "tassel", "taste", "tasty", "tatter",
+        "tattle", "tattoo", "taught", "taunt", "taut", "tavern", "tax", "taxi", "teach", "teacher",
+        "teak", "teal", "team", "tear", "tease", "tech", "tedious", "teeth", "telex", "tell",
+        "teller", "temp", "temper", "temple", "tempo", "tempt", "tenant", "tend", "tender", "tenet",
+        "tennis", "tenor", "tense", "tensor", "tent", "tenth", "tepid", "term", "terrace", "terrain",
+        "terse", "test", "tested", "tester", "testing", "tether", "text", "texts", "texture", "thank",
+        "thanks", "that", "thaw", "the", "theater", "theft", "their", "them", "theme", "then",
+        "thence", "theory", "therapy", "there", "thermal", "these", "thesis", "thick", "thicken", "thief",
+        "thigh", "thin", "thing", "think", "third", "thirst", "thirty", "this", "thistle", "thong",
+        "thorn", "thorny", "those", "though", "thought", "thread", "threat", "three", "threw", "thrift",
+        "thrill", "thrive", "throat", "throb", "throne", "throng", "through", "throw", "thrown", "thru",
+        "thrush", "thrust", "thud", "thug", "thumb", "thump", "thunder", "thus", "thwart", "thyme",
+        "tiara", "tibia", "tick", "ticker", "ticket", "tickle", "tidal", "tide", "tidy", "tier",
+        "tiger", "tight", "tighten", "tightly", "tilde", "tile", "tiled", "till", "tilt", "timber",
+        "time", "timed", "timely", "timeout", "timer", "timid", "timing", "tinder", "tinge", "tingle",
+        "tinker", "tinkle", "tinsel", "tint", "tiny", "tip", "tipper", "tiptoe", "tirade", "tire",
+        "tired", "tissue", "titan", "title", "titled", "toast", "toasty", "tobacco", "today", "toddle",
+        "tofu", "toga", "toggle", "toil", "toilet", "token", "told", "toll", "tomato", "tomb",
+        "tome", "tonal", "tone", "toned", "tongs", "tongue", "tonic", "tonight", "tonne", "tons",
+        "tool", "toolbar", "toolkit", "toot", "tooth", "top", "topaz", "topic", "topple", "torch",
+        "tore", "torment", "torn", "tornado", "torpedo", "torque", "torrent", "torso", "tort", "torture",
+        "total", "totally", "tote", "totem", "touch", "touchy", "tough", "tour", "tourist", "tourn",
+        "tout", "tow", "toward", "towel", "tower", "town", "toxic", "toxin", "toy", "trace",
+        "traced", "tracer", "track", "tracker", "tract", "tractor", "trade", "trader", "traffic", "tragedy",
+        "tragic", "trail", "trailer", "train", "trained", "trainer", "trait", "traitor", "tram", "tramp",
+        "trample", "trance", "transit", "trap", "trash", "trauma", "travel", "tray", "tread", "treat",
+        "treaty", "treble", "trek", "tremble", "tremor", "trench", "trend", "trendy", "trial", "tribe",
+        "tribute", "trick", "trickle", "tricky", "tried", "trifle", "trigger", "trilogy", "trim", "trimmed",
+        "trinity", "trinket", "trio", "trip", "triple", "triplet", "tripod", "trite", "triumph", "trivia",
+        "trivial", "troll", "trolley", "troop", "trooper", "trophy", "tropic", "trot", "trouble", "trough",
+        "trout", "trove", "trowel", "truce", "truck", "trudge", "true", "truly", "trump", "trumpet",
+        "trunc", "trunk", "truss", "trust", "trusted", "trustee", "trusty", "truth", "try", "trying",
+        "tryst", "tub", "tuba", "tube", "tubular", "tuck", "tuft", "tug", "tuition", "tulip",
+        "tumble", "tumbler", "tummy", "tumor", "tumult", "tuna", "tundra", "tune", "tuned", "tuner",
+        "tunic", "tunnel", "tuple", "turban", "turbine", "turbo", "turf", "turkey", "turmoil", "turn",
+        "turned", "turnip", "turret", "turtle", "tusk", "tussle", "tutor", "tuxedo", "twang", "tweak",
+        "tweed", "tweet", "twelve", "twenty", "twice", "twig", "twill", "twin", "twine", "twinge",
+        "twinkle", "twirl", "twist", "twisted", "twit", "twitch", "two", "tycoon", "type", "typed",
+        "typedef", "typeof", "typer", "types", "typhoon", "typical", "typing", "typo", "tyrant", "ubuntu",
+        "udder", "ugly", "ulcer", "ultra", "umber", "umbra", "umpire", "unable", "unarmed", "unary",
+        "unaware", "unborn", "unbox", "unboxed", "uncanny", "uncle", "unclear", "uncover", "under", "undergo",
+        "undo", "undone", "undue", "unduly", "unearth", "uneasy", "uneven", "unfair", "unfit", "unfold",
+        "unhappy", "unheard", "unholy", "unicode", "unify", "union", "unique", "unison", "unit", "unite",
+        "united", "unity", "unix", "unjust", "unkind", "unknown", "unleash", "unless", "unlike", "unload",
+        "unlock", "unlucky", "unmask", "unnamed", "unpack", "unpaid", "unplug", "unread", "unreal", "unrest",
+        "unroll", "unsafe", "unseen", "unset", "unsure", "untamed", "untidy", "untie", "until", "untold",
+        "untrue", "unused", "unusual", "unveil", "unwind", "unwise", "unwrap", "upbeat", "update", "updated",
+        "upgrade", "upheld", "uphill", "uphold", "upkeep", "upland", "uplift", "upload", "upon", "upper",
+        "upright", "uproar", "uproot", "upset", "upshot", "upside", "upstage", "upstart", "upstate", "uptake",
+        "uptight", "uptown", "upturn", "upward", "uranium", "urban", "urchin", "urge", "urgency", "urgent",
+        "usage", "use", "used", "useful", "useless", "user", "userid", "users", "uses", "usher",
+        "using", "usual", "usually", "usurp", "utensil", "utf", "utility", "utilize", "utmost", "utopia",
+        "utter", "utterly", "vacant", "vacate", "vaccine", "vacuum", "vague", "vaguely", "vain", "vale",
+        "valet", "valid", "valley", "valor", "value", "valued", "values", "valve", "vampire", "van",
+        "vandal", "vane", "vanilla", "vanish", "vanity", "vantage", "vapor", "var", "variant", "variety",
+        "various", "varnish", "vars", "vary", "varying", "vase", "vast", "vastly", "vat", "vault",
+        "vaunt", "vector", "veer", "vegan", "vehicle", "veil", "vein", "velcro", "velvet", "vendor",
+        "veneer", "venom", "vent", "venture", "venue", "verb", "verbal", "verdict", "verge", "verify",
+        "vermin", "versa", "verse", "version", "versus", "vertex", "vertigo", "very", "vessel", "vest",
+        "vestige", "vet", "veteran", "veto", "vex", "via", "viable", "vial", "vibe", "vibrant",
+        "vibrate", "vicar", "vice", "vicious", "victim", "victor", "victory", "video", "view", "viewer",
+        "vigil", "vigor", "viking", "vile", "villa", "village", "villain", "vim", "vine", "vinegar",
+        "vintage", "vinyl", "viola", "violate", "violent", "violet", "violin", "viper", "viral", "virgin",
+        "virtual", "virtue", "virus", "visa", "visage", "viscera", "viscous", "vise", "visible", "visibly",
+        "vision", "visit", "visitor", "visor", "vista", "visual", "vital", "vitamin", "vivid", "vividly",
+        "vixen", "vocal", "vodka", "vogue", "voice", "voiced", "void", "volcano", "volley", "volt",
+        "voltage", "volume", "vomit", "voodoo", "vortex", "vote", "voter", "voting", "vouch", "voucher",
+        "vow", "vowel", "voyage", "vulgar", "vulture", "wad", "waddle", "wade", "wafer", "waffle",
+        "waft", "wag", "wage", "wager", "wagon", "waif", "wail", "waist", "wait", "waiter",
+        "waiting", "waive", "waiver", "wake", "waken", "waking", "walk", "walker", "walking", "walkway",
+        "wall", "walled", "wallet", "wallop", "wallow", "walnut", "walrus", "waltz", "wand", "wander",
+        "wane", "want", "wanted", "wanton", "war", "warble", "ward", "warden", "warder", "ware",
+        "warfare", "warhead", "warily", "warlock", "warlord", "warm", "warmer", "warmly", "warmth", "warmup",
+        "warn", "warning", "warp", "warped", "warrant", "warren", "warrior", "wart", "wary", "was",
+        "wash", "washer", "washing", "wasp", "waste", "wasted", "watch", "watcher", "water", "watery",
+        "watt", "wattage", "wave", "waved", "waver", "waving", "wavy", "wax", "waxen", "waxy",
+        "way", "wayland", "ways", "wayside", "wayward", "weak", "weaken", "weaker", "weakly", "wealth",
+        "wealthy", "wean", "weapon", "wear", "wearer", "wearing", "weary", "weasel", "weather", "weave",
+        "weaver", "web", "webbing", "webcam", "weblog", "webpage", "website", "wed", "wedding", "wedge",
+        "wedlock", "weed", "weedy", "week", "weekday", "weekend", "weekly", "weep", "weeping", "weevil",
+        "weigh", "weight", "weighty", "weir", "weird", "weirdo", "welcome", "weld", "welder", "welfare",
+        "well", "welling", "welt", "welter", "wench", "wend", "went", "wept", "were", "west",
+        "western", "wet", "wetland", "whack", "whale", "whaler", "wharf", "what", "wheat", "wheedle",
+        "wheel", "wheeled", "wheeler", "wheeze", "wheezy", "whelp", "when", "whence", "where", "whereas",
+        "whereby", "wherein", "whereof", "whereon", "whereto", "whet", "whether", "whey", "which", "whiff",
+        "while", "whilst", "whim", "whimper", "whimsy", "whine", "whiny", "whip", "whippet", "whir",
+        "whirl", "whisk", "whisker", "whiskey", "whisky", "whisper", "whist", "whistle", "whit", "white",
+        "whiten", "whiter", "whither", "whittle", "whiz", "who", "whoa", "whoever", "whole", "wholly",
+        "whom", "whoop", "whopper", "whorl", "whose", "why", "wick", "wicked", "wicker", "wicket",
+        "wide", "widely", "widen", "wider", "widest", "widget", "widow", "widower", "width", "wield",
+        "wife", "wig", "wiggle", "wiggly", "wigwam", "wild", "wildcat", "wilder", "wildly", "wile",
+        "will", "willful", "willing", "willow", "willowy", "wilt", "wily", "wimp", "wimpy", "win",
+        "wince", "winch", "wind", "windbag", "winder", "winding", "window", "windy", "wine", "winery",
+        "wing", "winged", "winger", "wink", "winner", "winning", "winnow", "wino", "winter", "wintry",
+        "wipe", "wiper", "wire", "wired", "wiring", "wiry", "wisdom", "wise", "wisely", "wiser",
+        "wish", "wishful", "wisp", "wispy", "wistful", "wit", "witch", "with", "within", "without",
+        "witness", "witty", "wizard", "wobble", "wobbly", "woe", "woeful", "woke", "woken", "wolf",
+        "wolfish", "woman", "womb", "wombat", "women", "won", "wonder", "wondrous", "wont", "woo",
+        "wood", "wooded", "wooden", "woody", "woofer", "wool", "woolen", "woolly", "woozy", "word",
+        "worded", "wording", "wordy", "wore", "work", "workday", "worked", "worker", "working", "workout",
+        "world", "worldly", "worm", "wormy", "worn", "worried", "worry", "worse", "worsen", "worship",
+        "worst", "worth", "worthy", "would", "wound", "wove", "woven", "wow", "wrack", "wraith",
+        "wrangle", "wrap", "wrapped", "wrapper", "wrath", "wreak", "wreath", "wreathe", "wreck", "wren",
+        "wrench", "wrest", "wrestle", "wretch", "wriggle", "wring", "wringer", "wrinkle", "wrinkly", "wrist",
+        "writ", "write", "writer", "writhe", "writing", "written", "wrong", "wrongly", "wrote", "wrought",
+        "wrung", "wry", "wryly", "xkb", "xml", "xor", "yacht", "yak", "yam", "yank",
+        "yap", "yard", "yarn", "yaw", "yawn", "yea", "yeah", "year", "yearly", "yearn",
+        "yeast", "yeasty", "yell", "yellow", "yelp", "yen", "yeoman", "yep", "yes", "yet",
+        "yeti", "yew", "yield", "yodel", "yoga", "yogi", "yogurt", "yoke", "yokel", "yolk",
+        "yonder", "you", "young", "younger", "your", "yours", "youth", "yowl", "yucca", "yuck",
+        "yucky", "yule", "yummy", "yup", "yuppie", "zany", "zap", "zapper", "zeal", "zealot",
+        "zealous", "zebra", "zen", "zenith", "zephyr", "zero", "zest", "zesty", "zeta", "zigzag",
+        "zilch", "zinc", "zing", "zinger", "zip", "zipper", "zippy", "zircon", "zither", "zodiac",
+        "zombie", "zonal", "zone", "zoned", "zoning", "zoo", "zoom", "zoomed", "zoon", "zucchini",
+    ];
+
+    assert!(corpus.len() >= 500, "corpus has {} words", corpus.len());
+
+    let mut exact = 0usize;
+    let mut mismatches = Vec::new();
+    for word in corpus {
+        let input = format!("{word} ");
+        let got = type_word(&input);
+        if got == input {
+            exact += 1;
+        } else {
+            mismatches.push((word, got));
+        }
+    }
+
+    let pct = (exact as f64) * 100.0 / (corpus.len() as f64);
+    println!(
+        "English corpus: {exact}/{} ({pct:.2}%) exact; {} exceptions: {:?}",
+        corpus.len(),
+        mismatches.len(),
+        mismatches
+    );
+    assert!(
+        pct >= 95.0,
+        "English restoration accuracy {pct:.2}% < 95.0%; exceptions={mismatches:?}"
+    );
+}
+
+#[test]
+fn vietnamese_sentences_and_dictionary_zero_false_restore() {
+    let sentences: &[(&str, &str)] = &[
+        (
+            "xin chaof cacs banj , toio laf nguoiwf vieetj nam . ",
+            "xin chào các bạn , tôi là người việt nam . ",
+        ),
+        (
+            "hoom nay troiwf ddepj quas , chungs ta ddi uoongs caf phee nhes ! ",
+            "hôm nay trời đẹp quá , chúng ta đi uống cà phê nhé ! ",
+        ),
+        (
+            "booj gox tieengs vieetj treen wayland phair nhanh vaf chinhs xacs . ",
+            "bộ gõ tiếng việt trên wayland phải nhanh và chính xác . ",
+        ),
+        (
+            "ngooi nhaf cuar oong baf owr been bowf soong hoongf . ",
+            "ngôi nhà của ông bà ở bên bờ sông hồng . ",
+        ),
+        (
+            "em gais toio hojc gioir toans vaf tieengs anh lawms . ",
+            "em gái tôi học giỏi toán và tiếng anh lắm . ",
+        ),
+        (
+            "muaf xuaan ddeens , hoa ddaof nowr rujwc rowx khawps phoos . ",
+            "mùa xuân đến , hoa đào nở rực rỡ khắp phố . ",
+        ),
+        (
+            "anh aays ddang chuyeenr duwx lieeuj tuwf mays chur sang mays khachs . ",
+            "anh ấy đang chuyển dữ liệu từ máy chủ sang máy khách . ",
+        ),
+        (
+            "chuowng trinhf nayf suwr dujng thuaatj toans timf kieems nhij phaan . ",
+            "chương trình này sử dụng thuật toán tìm kiếm nhị phân . ",
+        ),
+        (
+            "toaf nhaf cao taangf nawmf giuwax trung taam thanhf phoos . ",
+            "toà nhà cao tầng nằm giữa trung tâm thành phố . ",
+        ),
+        (
+            "banj cos theer ddojc cacs quyeenr sachs hay veef lichj suwr . ",
+            "bạn có thể đọc các quyển sách hay về lịch sử . ",
+        ),
+        (
+            "khuya rooif maf ngoaif dduowngf vaaxn cofn tieengs xe buyts chajy . ",
+            "khuya rồi mà ngoài đường vẫn còn tiếng xe buýt chạy . ",
+        ),
+        (
+            "cajnh giuowngf ngur cos mootj chieecs ghees goox cux . ",
+            "cạnh giường ngủ có một chiếc ghế gỗ cũ . ",
+        ),
+        (
+            "nhuwngx ngoawnf ngoeof cuar con dduowngf mieenf nuis . ",
+            "những ngoằn ngoèo của con đường miền núi . ",
+        ),
+        (
+            "banj thuys lamf vieecj owr uyr ban nhaan daan tinhr . ",
+            "bạn thuý làm việc ở uỷ ban nhân dân tỉnh . ",
+        ),
+        (
+            "hoa hoef nowr ddaayf vuownf vaf huowng thowm ngaof ngatj . ",
+            "hoa hoè nở đầy vườn và hương thơm ngào ngạt . ",
+        ),
+        (
+            "chungs ta caanf giuwx gifn vawn hoas truyeenf thoongs daan toocj . ",
+            "chúng ta cần giữ gìn văn hoá truyền thống dân tộc . ",
+        ),
+        (
+            "con huouw cao coor ddang awn las treen caay cao . ",
+            "con hươu cao cổ đang ăn lá trên cây cao . ",
+        ),
+        (
+            "toio muoons thuwr mootj bats phowr bof nongs hooir . ",
+            "tôi muốn thử một bát phở bò nóng hổi . ",
+        ),
+    ];
+
+    let mut total_vi_syllables = 0usize;
+    for (idx, (keys, expected)) in sentences.iter().enumerate() {
+        let mut engine = TelexEngine::new(MacroTable::new());
+        let (got, _) = simulate_type(&mut engine, keys);
+        assert_eq!(got, *expected, "sentence #{idx} failed");
+        total_vi_syllables += expected
+            .split_whitespace()
+            .filter(|w| w.chars().all(|c| c.is_alphabetic()) && *w != "wayland")
+            .count();
+    }
+    assert!(
+        total_vi_syllables >= 150,
+        "tested {total_vi_syllables} Vietnamese syllables in sentences"
+    );
+
+    let count = syllable_count();
+    assert!((5000..=7500).contains(&count), "syllable count={count}");
+
+    let raw_dict = include_str!("../data/vi_syllables.txt");
+    let all_words: Vec<&str> = raw_dict.lines().filter(|l| !l.is_empty()).collect();
+    assert_eq!(all_words.len(), count);
+    assert!(all_words.windows(2).all(|w| w[0] < w[1]));
+
+    for word in all_words.iter().step_by(all_words.len() / 200) {
+        assert!(is_valid_syllable(word), "dict word rejected: {word}");
+        assert!(is_valid_vi_prefix(word), "dict word prefix rejected: {word}");
+        let upper = word.to_uppercase();
+        assert!(is_valid_syllable(&upper), "upper dict word rejected: {upper}");
+    }
+}
+
+#[test]
+fn undo_stack_restores_previous_word_for_tone_edit() {
+    let mut engine = TelexEngine::new(MacroTable::new());
+    let (mut screen, _) = simulate_type(&mut engine, "xin chao ");
+    assert_eq!(screen, "xin chao ");
+
+    let outcome = simulate_backspace(&mut engine, &mut screen);
+    assert_eq!(outcome, BackspaceOutcome::RestoredPreviousWord);
+    assert_eq!(screen, "xin chao");
+    assert!(engine.is_composing());
+    assert_eq!(engine.current_text(), "chao");
+
+    let diff_f = engine.feed_char('f');
+    apply_diff(&mut screen, &diff_f);
+    assert_eq!(screen, "xin chào");
+    assert_eq!(diff_f.backspaces, 2);
+    assert_eq!(diff_f.text, "ào");
+
+    let diff_sp = engine.feed_boundary(' ');
+    apply_diff(&mut screen, &diff_sp);
+    assert_eq!(screen, "xin chào ");
+}
+
+#[test]
+fn undo_stack_evicts_oldest_word_past_depth_five() {
+    let mut engine = TelexEngine::new(MacroTable::new());
+    let (mut screen, _) = simulate_type(&mut engine, "mot hai ba bon nam sau ");
+    assert_eq!(screen, "mot hai ba bon nam sau ");
+
+    for expected_word in ["sau", "nam", "bon", "ba", "hai"] {
+        assert_eq!(
+            simulate_backspace(&mut engine, &mut screen),
+            BackspaceOutcome::RestoredPreviousWord
+        );
+        assert_eq!(engine.current_text(), expected_word);
+        for _ in 0..expected_word.chars().count() {
+            simulate_backspace(&mut engine, &mut screen);
+        }
+        assert!(!engine.is_composing());
+    }
+    assert_eq!(
+        simulate_backspace(&mut engine, &mut screen),
+        BackspaceOutcome::PassThrough
+    );
+    assert!(!engine.is_composing());
+}
+
+#[test]
+fn flush_clears_active_buffer_and_undo_stack() {
+    let mut engine = TelexEngine::new(MacroTable::new());
+    let (mut screen, _) = simulate_type(&mut engine, "xin chao ");
+    engine.flush();
+    assert!(!engine.is_composing());
+    assert_eq!(
+        simulate_backspace(&mut engine, &mut screen),
+        BackspaceOutcome::PassThrough
+    );
+    assert!(!engine.is_composing());
+}
+
+#[test]
+fn backspace_repositions_tone_and_stays_in_sync() {
+    let mut engine = TelexEngine::new(MacroTable::new());
+    let (mut screen, _) = simulate_type(&mut engine, "hoaf");
+    assert_eq!(screen, "hoà");
+
+    let out = simulate_backspace(&mut engine, &mut screen);
+    assert_eq!(
+        out,
+        BackspaceOutcome::EmitDiff(TextDiff {
+            backspaces: 2,
+            text: "ò".to_string(),
+        })
+    );
+    assert_eq!(screen, "hò");
+
+    let mut engine = TelexEngine::new(MacroTable::new());
+    let (mut screen, _) = simulate_type(&mut engine, "tuongwr");
+    assert_eq!(screen, "tưởng");
+    assert_eq!(
+        simulate_backspace(&mut engine, &mut screen),
+        BackspaceOutcome::PassThrough
+    );
+    assert_eq!(screen, "tưởn");
+    assert_eq!(
+        simulate_backspace(&mut engine, &mut screen),
+        BackspaceOutcome::PassThrough
+    );
+    assert_eq!(screen, "tưở");
+    assert_eq!(
+        simulate_backspace(&mut engine, &mut screen),
+        BackspaceOutcome::EmitDiff(TextDiff {
+            backspaces: 2,
+            text: "ử".to_string(),
+        })
+    );
+    assert_eq!(screen, "tử");
+}
+
+#[test]
+fn macro_expansion_case_preservation_and_undo_sync() {
+    let mut macros = MacroTable::new();
+    macros.insert("ko", "không");
+    macros.insert("dc", "được");
+
+    let cases = [
+        ("ko ", "không "),
+        ("Ko ", "Không "),
+        ("KO ", "KHÔNG "),
+        ("dc ", "được "),
+        ("Dc ", "Được "),
+        ("DC ", "ĐƯỢC "),
+    ];
+    for (input, expected) in cases {
+        let mut engine = TelexEngine::new(macros.clone());
+        let (got, _) = simulate_type(&mut engine, input);
+        assert_eq!(got, expected, "macro input={input:?}");
+    }
+
+    let mut engine = TelexEngine::new(macros);
+    let (mut screen, _) = simulate_type(&mut engine, "ko ");
+    assert_eq!(screen, "không ");
+    assert_eq!(
+        simulate_backspace(&mut engine, &mut screen),
+        BackspaceOutcome::RestoredPreviousWord
+    );
+    assert_eq!(screen, "không");
+    assert_eq!(engine.current_text(), "không");
+    simulate_backspace(&mut engine, &mut screen);
+    assert_eq!(screen, "khôn");
+    assert_eq!(engine.current_text(), "khôn");
+}
+
+#[test]
+fn bench_feed_key() {
+    let mut macros = MacroTable::new();
+    macros.insert("ko", "không");
+    macros.insert("dc", "được");
+
+    let mut engine = TelexEngine::new(macros);
+    assert!(syllable_count() > 0);
+    let _ = simulate_type(&mut engine, "tuongwr user ");
+    engine.flush();
+
+    let script: Vec<char> =
+        "tuongwr vietej nguoiwf dduowcj tieengs hoaf thuys user window does case buffer return async struct ko dc "
+            .chars()
+            .collect();
+
+    const TOTAL_KEYS: usize = 100_000;
+    let mut samples_ns = Vec::with_capacity(TOTAL_KEYS);
+    let mut emitted_chars = 0usize;
+    let mut emitted_bs = 0usize;
+
+    for i in 0..TOTAL_KEYS {
+        let ch = black_box(script[i % script.len()]);
+        let t0 = Instant::now();
+        let diff = if ch.is_ascii_alphabetic() {
+            engine.feed_char(ch)
+        } else {
+            engine.feed_boundary(ch)
+        };
+        let elapsed_ns = t0.elapsed().as_nanos() as u64;
+        emitted_bs += black_box(diff.backspaces);
+        emitted_chars += black_box(diff.text.len());
+        samples_ns.push(elapsed_ns);
+    }
+
+    assert!(emitted_chars > TOTAL_KEYS, "work check: emitted_chars={emitted_chars}");
+    assert!(emitted_bs > 10_000, "work check: emitted_bs={emitted_bs}");
+
+    samples_ns.sort_unstable();
+    let p50 = samples_ns[TOTAL_KEYS * 50 / 100];
+    let p95 = samples_ns[TOTAL_KEYS * 95 / 100];
+    let p99 = samples_ns[TOTAL_KEYS * 99 / 100];
+    let max = samples_ns[TOTAL_KEYS - 1];
+    println!(
+        "bench_feed_key ({TOTAL_KEYS} keys, emitted_chars={emitted_chars}, emitted_bs={emitted_bs}): p50={p50} ns p95={p95} ns p99={p99} ns max={max} ns"
+    );
+
+    #[cfg(not(debug_assertions))]
+    assert!(
+        p99 <= 20_000,
+        "release p99 latency {p99} ns exceeded 20 us (20_000 ns)"
+    );
+}

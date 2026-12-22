@@ -18,10 +18,13 @@ pub enum Command {
         stats: bool,
         duration_secs: Option<u64>,
     },
+    Simulate {
+        keystrokes: String,
+    },
 }
 
 pub fn usage() -> &'static str {
-    "Usage:\n  wayland-im-vtech --dump-xkb\n  wayland-im-vtech --poc-type <text> [--delay-ms <ms>] [--backspaces <n>]\n  wayland-im-vtech --bench-vk [--iters <n>] [--delay-ms <ms>]\n  wayland-im-vtech --passthrough-test [--stats] [--duration-secs <n>]"
+    "Usage:\n  wayland-im-vtech --dump-xkb\n  wayland-im-vtech --poc-type <text> [--delay-ms <ms>] [--backspaces <n>]\n  wayland-im-vtech --bench-vk [--iters <n>] [--delay-ms <ms>]\n  wayland-im-vtech --passthrough-test [--stats] [--duration-secs <n>]\n  wayland-im-vtech --simulate <keystrokes>"
 }
 
 pub fn parse_args<I>(mut args: I) -> Result<Command, String>
@@ -133,6 +136,15 @@ where
                 stats,
                 duration_secs,
             })
+        }
+        "--simulate" => {
+            let keystrokes = args
+                .next()
+                .ok_or_else(|| format!("missing <keystrokes> after --simulate\n{}", usage()))?;
+            if let Some(extra) = args.next() {
+                return Err(format!("unexpected argument: {extra}\n{}", usage()));
+            }
+            Ok(Command::Simulate { keystrokes })
         }
         "-h" | "--help" => Ok(Command::Help),
         other => Err(format!("unknown command: {other}\n{}", usage())),

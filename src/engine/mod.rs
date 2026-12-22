@@ -1,0 +1,263 @@
+pub mod buffer;
+pub mod validator;
+pub mod vowel;
+
+use std::collections::{HashMap, VecDeque};
+
+use buffer::WordBuffer;
+
+pub const UNDO_MAX_DEPTH: usize = 5;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextDiff {
+    pub backspaces: usize,
+    pub text: String,
+}
+
+impl TextDiff {
+    pub fn empty() -> Self {
+        Self {
+            backspaces: 0,
+            text: String::new(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.backspaces == 0 && self.text.is_empty()
+    }
+}
+
+pub fn compute_minimal_diff(old: &str, new: &str) -> TextDiff {
+    let mut old_chars = old.chars();
+    let mut new_chars = new.chars();
+    let mut common_bytes_new = 0usize;
+
+    loop {
+        match (old_chars.clone().next(), new_chars.clone().next()) {
+            (Some(o), Some(n)) if o == n => {
+                old_chars.next();
+                new_chars.next();
+                common_bytes_new += n.len_utf8();
+            }
+            _ => break,
+        }
+    }
+
+    TextDiff {
+        backspaces: old_chars.count(),
+        text: new[common_bytes_new..].to_string(),
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CommittedWord {
+    pub buffer: WordBuffer,
+    pub separator: char,
+}
+
+#[derive(Debug, Default)]
+pub struct UndoStack {
+    entries: VecDeque<CommittedWord>,
+}
+
+impl UndoStack {
+    pub fn push(&mut self, buffer: WordBuffer, separator: char) {
+        if self.entries.len() == UNDO_MAX_DEPTH {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(CommittedWord { buffer, separator });
+    }
+
+    pub fn pop(&mut self) -> Option<CommittedWord> {
+        self.entries.pop_back()
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MacroTable {
+    entries: HashMap<String, String>,
+}
+
+impl MacroTable {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert(&mut self, trigger: impl Into<String>, replacement: impl Into<String>) {
+        let key = trigger.into().to_ascii_lowercase();
+        self.entries.insert(key, replacement.into());
+    }
+
+    pub fn expand(&self, raw_word: &str) -> Option<String> {
+        if raw_word.is_empty() || self.entries.is_empty() {
+            return None;
+        }
+
+        let key = raw_word.to_ascii_lowercase();
+        let replacement = self.entries.get(&key)?;
+
+        let mut chars = raw_word.chars();
+        let first = chars.next()?;
+        let char_count = 1 + chars.clone().count();
+        let all_upper = first.is_uppercase() && chars.all(|c| !c.is_alphabetic() || c.is_uppercase());
+
+        if all_upper && char_count >= 2 {
+            return Some(replacement.to_uppercase());
+        }
+        if first.is_uppercase() {
+            let mut rep_chars = replacement.chars();
+            let Some(rep_first) = rep_chars.next() else {
+                return Some(String::new());
+            };
+            let mut out = String::with_capacity(replacement.len());
+            for up in rep_first.to_uppercase() {
+                out.push(up);
+            }
+            out.push_str(rep_chars.as_str());
+            return Some(out);
+        }
+
+        Some(replacement.clone())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackspaceOutcome {
+    PassThrough,
+    EmitDiff(TextDiff),
+    RestoredPreviousWord,
+}
+
+#[derive(Debug, Default)]
+pub struct TelexEngine {
+    active: WordBuffer,
+    undo_stack: UndoStack,
+    macros: MacroTable,
+}
+
+impl TelexEngine {
+    pub fn new(macros: MacroTable) -> Self {
+        Self {
+            active: WordBuffer::default(),
+            undo_stack: UndoStack::default(),
+            macros,
+        }
+    }
+
+    pub fn feed_char(&mut self, ch: char) -> TextDiff {
+        if !ch.is_ascii_alphabetic() {
+            return self.feed_boundary(ch);
+        }
+
+        let old = self.active.rendered().to_string();
+        self.active.push_char(ch);
+
+        if !self.active.is_raw_locked()
+            && !self.active.has_explicit_undo()
+            && !validator::is_valid_vi_prefix(self.active.rendered())
+        {
+            self.active.force_restore_raw();
+        }
+
+        compute_minimal_diff(&old, self.active.rendered())
+    }
+
+    pub fn feed_boundary(&mut self, ch: char) -> TextDiff {
+        let clears_undo = matches!(ch, '\n' | '\r' | '\t');
+
+        if self.active.is_empty() {
+            self.undo_stack.clear();
+            return TextDiff {
+                backspaces: 0,
+                text: ch.to_string(),
+            };
+        }
+
+        let old = self.active.rendered().to_string();
+
+        if let Some(expanded) = self.macros.expand(self.active.raw()) {
+            let mut diff = compute_minimal_diff(&old, &expanded);
+            diff.text.push(ch);
+            if clears_undo {
+                self.undo_stack.clear();
+            } else {
+                self.undo_stack
+                    .push(WordBuffer::from_committed(&expanded), ch);
+            }
+            self.active.clear();
+            return diff;
+        }
+
+        let keep_undo = self.active.has_explicit_undo() && self.active.rendered().is_ascii();
+        if !self.active.is_raw_locked()
+            && !keep_undo
+            && self.active.rendered() != self.active.raw()
+            && !validator::is_valid_syllable(self.active.rendered())
+        {
+            self.active.force_restore_raw();
+        }
+
+        let mut diff = compute_minimal_diff(&old, self.active.rendered());
+        diff.text.push(ch);
+
+        let committed = std::mem::take(&mut self.active);
+        if clears_undo {
+            self.undo_stack.clear();
+        } else {
+            self.undo_stack.push(committed, ch);
+        }
+
+        diff
+    }
+
+    pub fn feed_backspace(&mut self) -> BackspaceOutcome {
+        if !self.active.is_empty() {
+            let old = self.active.rendered().to_string();
+            self.active.backspace();
+            let new = self.active.rendered();
+            if is_pop_last_char(&old, new) {
+                return BackspaceOutcome::PassThrough;
+            }
+            return BackspaceOutcome::EmitDiff(compute_minimal_diff(&old, new));
+        }
+
+        if let Some(committed) = self.undo_stack.pop() {
+            self.active = committed.buffer;
+            return BackspaceOutcome::RestoredPreviousWord;
+        }
+
+        BackspaceOutcome::PassThrough
+    }
+
+    pub fn flush(&mut self) {
+        self.active.clear();
+        self.undo_stack.clear();
+    }
+
+    pub fn is_composing(&self) -> bool {
+        !self.active.is_empty()
+    }
+
+    pub fn current_text(&self) -> &str {
+        self.active.rendered()
+    }
+}
+
+fn is_pop_last_char(old: &str, new: &str) -> bool {
+    let Some((last_idx, _)) = old.char_indices().next_back() else {
+        return false;
+    };
+    &old[..last_idx] == new
+}
