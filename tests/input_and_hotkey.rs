@@ -323,89 +323,87 @@ fn ctrl_shift_clean_taps_toggle_in_all_orders_and_sides() {
 }
 
 #[test]
-fn poisoned_ctrl_shift_chords_and_pointer_clicks_never_toggle() {
+fn poisoned_ctrl_shift_chords_never_toggle() {
+    let cases: &[(&str, &[(u16, i32)])] = &[
+        (
+            "Ctrl+Shift+C",
+            &[
+                (KEY_LEFTCTRL, 1),
+                (KEY_LEFTSHIFT, 1),
+                (KEY_C, 1),
+                (KEY_C, 0),
+                (KEY_LEFTSHIFT, 0),
+                (KEY_LEFTCTRL, 0),
+            ],
+        ),
+        (
+            "Ctrl+Shift+Tab",
+            &[
+                (KEY_LEFTCTRL, 1),
+                (KEY_LEFTSHIFT, 1),
+                (KEY_TAB, 1),
+                (KEY_TAB, 0),
+                (KEY_LEFTSHIFT, 0),
+                (KEY_LEFTCTRL, 0),
+            ],
+        ),
+        (
+            "Ctrl+Shift+Super",
+            &[
+                (KEY_LEFTCTRL, 1),
+                (KEY_LEFTSHIFT, 1),
+                (KEY_LEFTMETA, 1),
+                (KEY_LEFTMETA, 0),
+                (KEY_LEFTSHIFT, 0),
+                (KEY_LEFTCTRL, 0),
+            ],
+        ),
+        (
+            "Ctrl+C then Shift while holding Ctrl",
+            &[
+                (KEY_LEFTCTRL, 1),
+                (KEY_C, 1),
+                (KEY_C, 0),
+                (KEY_LEFTSHIFT, 1),
+                (KEY_LEFTSHIFT, 0),
+                (KEY_LEFTCTRL, 0),
+            ],
+        ),
+        (
+            "non-modifier held before Ctrl+Shift",
+            &[
+                (KEY_A, 1),
+                (KEY_LEFTCTRL, 1),
+                (KEY_LEFTSHIFT, 1),
+                (KEY_LEFTSHIFT, 0),
+                (KEY_LEFTCTRL, 0),
+                (KEY_A, 0),
+            ],
+        ),
+        (
+            "Alt+Ctrl release Alt then Shift",
+            &[
+                (KEY_LEFTALT, 1),
+                (KEY_LEFTCTRL, 1),
+                (KEY_LEFTALT, 0),
+                (KEY_LEFTSHIFT, 1),
+                (KEY_LEFTSHIFT, 0),
+                (KEY_LEFTCTRL, 0),
+            ],
+        ),
+    ];
+
     let mut tracker = HotkeyTracker::new();
-
-    // Ctrl+Shift+C
-    for (code, val) in [
-        (KEY_LEFTCTRL, 1),
-        (KEY_LEFTSHIFT, 1),
-        (KEY_C, 1),
-        (KEY_C, 0),
-        (KEY_LEFTSHIFT, 0),
-        (KEY_LEFTCTRL, 0),
-    ] {
-        assert_eq!(tracker.on_key(code, val), HotkeyOutcome::None);
+    for &(label, sequence) in cases {
+        for &(code, val) in sequence {
+            assert_eq!(
+                tracker.on_key(code, val),
+                HotkeyOutcome::None,
+                "poisoned case '{label}' unexpectedly toggled"
+            );
+        }
     }
 
-    // Ctrl+Shift+Tab
-    for (code, val) in [
-        (KEY_LEFTCTRL, 1),
-        (KEY_LEFTSHIFT, 1),
-        (KEY_TAB, 1),
-        (KEY_TAB, 0),
-        (KEY_LEFTSHIFT, 0),
-        (KEY_LEFTCTRL, 0),
-    ] {
-        assert_eq!(tracker.on_key(code, val), HotkeyOutcome::None);
-    }
-
-    // Ctrl+Shift+Super
-    for (code, val) in [
-        (KEY_LEFTCTRL, 1),
-        (KEY_LEFTSHIFT, 1),
-        (KEY_LEFTMETA, 1),
-        (KEY_LEFTMETA, 0),
-        (KEY_LEFTSHIFT, 0),
-        (KEY_LEFTCTRL, 0),
-    ] {
-        assert_eq!(tracker.on_key(code, val), HotkeyOutcome::None);
-    }
-
-    // Ctrl+Shift + pointer click
-    assert_eq!(tracker.on_key(KEY_LEFTCTRL, 1), HotkeyOutcome::None);
-    assert_eq!(tracker.on_key(KEY_LEFTSHIFT, 1), HotkeyOutcome::None);
-    tracker.on_pointer_activity();
-    assert_eq!(tracker.on_key(KEY_LEFTSHIFT, 0), HotkeyOutcome::None);
-    assert_eq!(tracker.on_key(KEY_LEFTCTRL, 0), HotkeyOutcome::None);
-
-    // Ctrl+C then press Shift while still holding Ctrl
-    for (code, val) in [
-        (KEY_LEFTCTRL, 1),
-        (KEY_C, 1),
-        (KEY_C, 0),
-        (KEY_LEFTSHIFT, 1),
-        (KEY_LEFTSHIFT, 0),
-        (KEY_LEFTCTRL, 0),
-    ] {
-        assert_eq!(tracker.on_key(code, val), HotkeyOutcome::None);
-    }
-
-    // Non-modifier held before Ctrl+Shift
-    for (code, val) in [
-        (KEY_A, 1),
-        (KEY_LEFTCTRL, 1),
-        (KEY_LEFTSHIFT, 1),
-        (KEY_LEFTSHIFT, 0),
-        (KEY_LEFTCTRL, 0),
-        (KEY_A, 0),
-    ] {
-        assert_eq!(tracker.on_key(code, val), HotkeyOutcome::None);
-    }
-
-    // Alt+Ctrl -> release Alt -> press Shift -> release Ctrl+Shift
-    for (code, val) in [
-        (KEY_LEFTALT, 1),
-        (KEY_LEFTCTRL, 1),
-        (KEY_LEFTALT, 0),
-        (KEY_LEFTSHIFT, 1),
-        (KEY_LEFTSHIFT, 0),
-        (KEY_LEFTCTRL, 0),
-    ] {
-        assert_eq!(tracker.on_key(code, val), HotkeyOutcome::None);
-    }
-
-    // Subsequent clean Ctrl+Shift still toggles
     assert_eq!(tracker.on_key(KEY_LEFTCTRL, 1), HotkeyOutcome::None);
     assert_eq!(tracker.on_key(KEY_LEFTSHIFT, 1), HotkeyOutcome::None);
     assert_eq!(tracker.on_key(KEY_LEFTSHIFT, 0), HotkeyOutcome::None);
@@ -413,6 +411,16 @@ fn poisoned_ctrl_shift_chords_and_pointer_clicks_never_toggle() {
         tracker.on_key(KEY_LEFTCTRL, 0),
         HotkeyOutcome::ToggleLanguage
     );
+}
+
+#[test]
+fn pointer_activity_poisons_ctrl_shift_toggle() {
+    let mut tracker = HotkeyTracker::new();
+    assert_eq!(tracker.on_key(KEY_LEFTCTRL, 1), HotkeyOutcome::None);
+    assert_eq!(tracker.on_key(KEY_LEFTSHIFT, 1), HotkeyOutcome::None);
+    tracker.on_pointer_activity();
+    assert_eq!(tracker.on_key(KEY_LEFTSHIFT, 0), HotkeyOutcome::None);
+    assert_eq!(tracker.on_key(KEY_LEFTCTRL, 0), HotkeyOutcome::None);
 }
 
 #[test]
@@ -461,7 +469,7 @@ fn left_and_right_modifier_sides_track_independently() {
 }
 
 #[test]
-fn emergency_release_chord_triggers_immediately_and_reset_clears_state() {
+fn emergency_release_triggers_on_left_modifiers_and_suppresses_post_release_toggle() {
     let mut tracker = HotkeyTracker::new();
 
     assert_eq!(tracker.on_key(KEY_LEFTCTRL, 1), HotkeyOutcome::None);
@@ -474,13 +482,18 @@ fn emergency_release_chord_triggers_immediately_and_reset_clears_state() {
         HotkeyOutcome::EmergencyRelease
     );
 
-    // Releasing held keys after emergency exit must not emit a toggle
     assert_eq!(tracker.on_key(KEY_ESC, 0), HotkeyOutcome::None);
     assert_eq!(tracker.on_key(KEY_LEFTSHIFT, 0), HotkeyOutcome::None);
     assert_eq!(tracker.on_key(KEY_LEFTALT, 0), HotkeyOutcome::None);
     assert_eq!(tracker.on_key(KEY_LEFTCTRL, 0), HotkeyOutcome::None);
 
-    // Right-side modifiers also trigger emergency release
+    install_panic_ungrab_hook();
+    install_panic_ungrab_hook();
+}
+
+#[test]
+fn emergency_release_triggers_on_right_modifiers_and_requires_alt() {
+    let mut tracker = HotkeyTracker::new();
     tracker.on_key(KEY_RIGHTCTRL, 1);
     tracker.on_key(KEY_RIGHTALT, 1);
     tracker.on_key(KEY_RIGHTSHIFT, 1);
@@ -492,15 +505,11 @@ fn emergency_release_chord_triggers_immediately_and_reset_clears_state() {
     tracker.reset();
     assert!(tracker.modifiers().is_empty());
 
-    // Missing Alt does not trigger emergency release
     tracker.on_key(KEY_LEFTCTRL, 1);
     tracker.on_key(KEY_LEFTSHIFT, 1);
     assert_eq!(tracker.on_key(KEY_ESC, 1), HotkeyOutcome::None);
     tracker.reset();
     assert!(tracker.modifiers().is_empty());
-
-    install_panic_ungrab_hook();
-    install_panic_ungrab_hook();
 }
 
 #[test]
