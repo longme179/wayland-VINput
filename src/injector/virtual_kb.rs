@@ -14,9 +14,10 @@ use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
 };
 
 use super::keymap::{
-    EVDEV_BACKSPACE, EVDEV_LEFTSHIFT, EVDEV_LVL5, EVDEV_RIGHTALT, LevelShift, build_xkb_keymap,
-    lookup_char, write_keymap_memfd,
+    EVDEV_BACKSPACE, EVDEV_LEFT, EVDEV_LEFTSHIFT, EVDEV_LVL5, EVDEV_RIGHTALT, EVDEV_SPACE,
+    LevelShift, build_xkb_keymap, lookup_char, write_keymap_memfd,
 };
+use crate::config::BrowserSafeStrategy;
 use crate::types::ModifierMask;
 
 const KEYMAP_FORMAT_XKB_V1: u32 = 1;
@@ -179,6 +180,69 @@ impl VirtualKeyboard {
             self.reset_modifiers();
         }
 
+        self.conn.flush().map_err(InjectorError::WaylandFlush)
+    }
+
+    pub fn emit_browser_safe_diff(
+        &mut self,
+        backspaces: usize,
+        text: &str,
+        strategy: BrowserSafeStrategy,
+    ) -> Result<(), InjectorError> {
+        if backspaces == 0 {
+            return self.emit_diff(0, text);
+        }
+
+        let specs: Vec<_> = text
+            .chars()
+            .map(|ch| lookup_char(ch).ok_or(InjectorError::UnsupportedChar(ch)))
+            .collect::<Result<_, _>>()?;
+
+        match strategy {
+            BrowserSafeStrategy::SpaceBackspace => {
+                self.reset_modifiers();
+                self.tap_key(EVDEV_SPACE);
+                for _ in 0..=backspaces {
+                    self.tap_key(EVDEV_BACKSPACE);
+                }
+                for spec in specs {
+                    self.set_mods(spec.needs_shift, spec.level_shift);
+                    self.tap_key(spec.evdev_code);
+                }
+                if self.shift_down || self.level_shift != LevelShift::Base {
+                    self.reset_modifiers();
+                }
+            }
+            BrowserSafeStrategy::ShiftLeft => {
+                self.reset_modifiers();
+                self.set_mods(true, LevelShift::Base);
+                for _ in 0..backspaces {
+                    self.tap_key(EVDEV_LEFT);
+                }
+                self.reset_modifiers();
+                if specs.is_empty() {
+                    self.tap_key(EVDEV_BACKSPACE);
+                } else {
+                    for spec in specs {
+                        self.set_mods(spec.needs_shift, spec.level_shift);
+                        self.tap_key(spec.evdev_code);
+                    }
+                    if self.shift_down || self.level_shift != LevelShift::Base {
+                        self.reset_modifiers();
+                    }
+                }
+            }
+        }
+
+        self.conn.flush().map_err(InjectorError::WaylandFlush)
+    }
+
+    pub fn emit_key_tap(&mut self, evdev_code: u16, shift: bool) -> Result<(), InjectorError> {
+        self.set_mods(shift, LevelShift::Base);
+        self.tap_key(evdev_code);
+        if self.shift_down || self.level_shift != LevelShift::Base {
+            self.reset_modifiers();
+        }
         self.conn.flush().map_err(InjectorError::WaylandFlush)
     }
 

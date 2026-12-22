@@ -7,7 +7,7 @@ use wayland_im_vtech::cli::{Command, parse_args, usage};
 use wayland_im_vtech::engine::{BackspaceOutcome, MacroTable, TelexEngine, TextDiff};
 use wayland_im_vtech::injector::keymap::build_xkb_keymap;
 use wayland_im_vtech::injector::virtual_kb::VirtualKeyboard;
-use wayland_im_vtech::loop_runner::run_passthrough;
+use wayland_im_vtech::loop_runner::{run_daemon, run_passthrough};
 
 const BENCH_WORD: &str = "tưởng";
 
@@ -20,6 +20,48 @@ fn run(cmd: Command) -> Result<(), String> {
     match cmd {
         Command::Help => {
             println!("{}", usage());
+            Ok(())
+        }
+        Command::Daemon {
+            config,
+            stats,
+            duration_secs,
+        } => {
+            let result = run_daemon(
+                config.as_deref(),
+                stats,
+                duration_secs.map(Duration::from_secs),
+            )
+            .map_err(|e| e.to_string())?;
+            println!(
+                "daemon summary: key_events={} vk_diffs={} vk_taps={} uinput_events={} pointer_flushes={} toggles={} focus_changes={} config_reloads={} emergency_exit={}",
+                result.key_events,
+                result.vk_diffs,
+                result.vk_taps,
+                result.uinput_events,
+                result.pointer_flushes,
+                result.toggles,
+                result.focus_changes,
+                result.config_reloads,
+                result.emergency_exit,
+            );
+            if stats && !result.latencies_ns.is_empty() {
+                let mut sorted_us: Vec<u128> = result
+                    .latencies_ns
+                    .iter()
+                    .map(|&ns| ns / 1_000)
+                    .collect();
+                sorted_us.sort_unstable();
+                println!(
+                    "daemon latency ({} samples): min={} us p50={} us p95={} us p99={} us max={} us",
+                    sorted_us.len(),
+                    sorted_us[0],
+                    percentile(&sorted_us, 50),
+                    percentile(&sorted_us, 95),
+                    percentile(&sorted_us, 99),
+                    sorted_us[sorted_us.len() - 1]
+                );
+            }
             Ok(())
         }
         Command::DumpXkb => {

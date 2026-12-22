@@ -1,0 +1,1135 @@
+use std::env;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixListener;
+use std::path::PathBuf;
+use std::process::Command as ProcessCommand;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use wayland_im_vtech::cli::{Command, parse_args};
+use wayland_im_vtech::config::{
+    BrowserSafeStrategy, ConfigError, DaemonConfig, default_config_path, load_config,
+    parse_config_str,
+};
+use wayland_im_vtech::context::{ContextDelta, NiriEvent, NiriIpc, NiriWindow, WindowContext};
+use wayland_im_vtech::engine::MacroTable;
+use wayland_im_vtech::injector::keymap::{
+    EVDEV_BACKSPACE, EVDEV_CAPSLOCK, EVDEV_ENTER, EVDEV_ESC, EVDEV_LEFT, EVDEV_LEFTALT,
+    EVDEV_LEFTCTRL, EVDEV_LEFTMETA, EVDEV_LEFTSHIFT, EVDEV_SPACE, EVDEV_TAB, lookup_char,
+};
+use wayland_im_vtech::router::{InputRouter, OutputOp, evdev_to_ascii};
+use wayland_im_vtech::types::{AppProfile, InputMode, ModifierMask, WindowId};
+
+static UNIQUE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn unique_temp_path(label: &str, ext: &str) -> PathBuf {
+    let seq = UNIQUE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    env::temp_dir().join(format!(
+        "wayland-im-vtech-{label}-{}-{seq}.{ext}",
+        std::process::id()
+    ))
+}
+
+fn parse_slice(args: &[&str]) -> Result<Command, String> {
+    parse_args(args.iter().map(|s| (*s).to_string()))
+}
+
+fn char_to_key(ch: char) -> (u16, bool) {
+    let spec = lookup_char(ch).unwrap_or_else(|| panic!("no evdev mapping for {ch:?}"));
+    (spec.evdev_code, spec.needs_shift)
+}
+
+fn apply_vk_ops(ops: &[OutputOp], screen: &mut String) {
+    for op in ops {
+        match op {
+            OutputOp::VkDiff {
+                backspaces, text, ..
+            } => {
+                for _ in 0..*backspaces {
+                    screen.pop();
+                }
+                screen.push_str(text);
+            }
+            OutputOp::VkKeyTap {
+                evdev_code, shift, ..
+            } => {
+                if *evdev_code == EVDEV_BACKSPACE {
+                    screen.pop();
+                } else if let Some(ch) = evdev_to_ascii(*evdev_code, *shift, false) {
+                    screen.push(ch);
+                }
+            }
+            OutputOp::UinputKey { .. } => {}
+        }
+    }
+}
+
+fn type_ascii_with_router(
+    router: &mut InputRouter,
+    text: &str,
+    mode: InputMode,
+    profile: AppProfile,
+) -> (Vec<OutputOp>, String) {
+    let mut all_ops = Vec::new();
+    let mut screen = String::new();
+    let mut shift_held = false;
+
+    for ch in text.chars() {
+        let (code, needs_shift) = char_to_key(ch);
+        if needs_shift && !shift_held {
+            router.handle_key(
+                EVDEV_LEFTSHIFT,
+                1,
+                ModifierMask::SHIFT,
+                mode,
+                profile,
+                &mut all_ops,
+            );
+            shift_held = true;
+        } else if !needs_shift && shift_held {
+            router.handle_key(
+                EVDEV_LEFTSHIFT,
+                0,
+                ModifierMask::NONE,
+                mode,
+                profile,
+                &mut all_ops,
+            );
+            shift_held = false;
+        }
+
+        let mods = if shift_held {
+            ModifierMask::SHIFT
+        } else {
+            ModifierMask::NONE
+        };
+        let start = all_ops.len();
+        router.handle_key(code, 1, mods, mode, profile, &mut all_ops);
+        router.handle_key(code, 0, mods, mode, profile, &mut all_ops);
+        apply_vk_ops(&all_ops[start..], &mut screen);
+    }
+
+    if shift_held {
+        router.handle_key(
+            EVDEV_LEFTSHIFT,
+            0,
+            ModifierMask::NONE,
+            mode,
+            profile,
+            &mut all_ops,
+        );
+    }
+
+    (all_ops, screen)
+}
+
+#[test]
+fn config_defaults_and_full_toml_parsing_behave_as_specified() {
+    let defaults = DaemonConfig::default();
+    assert_eq!(defaults.default_profile, AppProfile::StandardVi);
+    assert_eq!(
+        defaults.browser_safe_strategy,
+        BrowserSafeStrategy::SpaceBackspace
+    );
+    assert_eq!(defaults.profile_for_app("kitty"), AppProfile::AutoEn);
+    assert_eq!(defaults.profile_for_app("Kitty"), AppProfile::AutoEn);
+    assert_eq!(
+        defaults.profile_for_app("steam_app_1245620"),
+        AppProfile::AutoEn
+    );
+    assert_eq!(
+        defaults.profile_for_app("STEAM_APP_730"),
+        AppProfile::AutoEn
+    );
+    assert_eq!(
+        defaults.profile_for_app("steam_other"),
+        AppProfile::StandardVi
+    );
+    assert_eq!(defaults.profile_for_app("helium"), AppProfile::BrowserSafe);
+    assert_eq!(defaults.profile_for_app("FIREFOX"), AppProfile::BrowserSafe);
+    assert_eq!(
+        defaults.profile_for_app("org.telegram.desktop"),
+        AppProfile::StandardVi
+    );
+    assert!(defaults.macros.is_empty());
+
+    assert_eq!(parse_config_str("").expect("empty TOML"), defaults);
+
+    if let Some(path) = default_config_path() {
+        assert!(path.ends_with("wayland-im-vtech/config.toml"));
+    }
+
+    let raw = r#"
+default_profile = "auto-en"
+browser_safe_strategy = "shift-left"
+
+[profiles]
+auto_en = ["kitty", "steam_app_*", "overlap"]
+browser_safe = ["helium", "overlap", "prio_vi"]
+standard_vi = ["org.telegram.desktop", "prio_vi"]
+
+[macros]
+ko = "không"
+dc = "được"
+"#;
+    let parsed = parse_config_str(raw).expect("valid full TOML");
+    assert_eq!(parsed.default_profile, AppProfile::AutoEn);
+    assert_eq!(parsed.browser_safe_strategy, BrowserSafeStrategy::ShiftLeft);
+    assert_eq!(parsed.profile_for_app("prio_vi"), AppProfile::StandardVi);
+    assert_eq!(parsed.profile_for_app("PRIO_VI"), AppProfile::StandardVi);
+    assert_eq!(parsed.profile_for_app("overlap"), AppProfile::BrowserSafe);
+    assert_eq!(
+        parsed.profile_for_app("steam_app_999"),
+        AppProfile::AutoEn
+    );
+    assert_eq!(parsed.profile_for_app("unknown-app"), AppProfile::AutoEn);
+
+    let table = parsed.macro_table();
+    assert_eq!(table.expand("ko").as_deref(), Some("không"));
+    assert_eq!(table.expand("Dc").as_deref(), Some("Được"));
+
+    let partial = parse_config_str("[macros]\nvn = \"Việt Nam\"\n").expect("partial TOML");
+    assert_eq!(partial.default_profile, defaults.default_profile);
+    assert_eq!(partial.auto_en_apps, defaults.auto_en_apps);
+    assert_eq!(partial.browser_safe_apps, defaults.browser_safe_apps);
+    assert_eq!(partial.macros.get("vn").map(String::as_str), Some("Việt Nam"));
+}
+
+#[test]
+fn config_errors_distinguish_parse_and_io_failures() {
+    assert!(matches!(
+        parse_config_str("default_profile = ["),
+        Err(ConfigError::Parse(_))
+    ));
+    assert!(matches!(
+        parse_config_str("default_profile = \"nonexistent\""),
+        Err(ConfigError::Parse(_))
+    ));
+    assert!(matches!(
+        parse_config_str("browser_safe_strategy = \"magic\""),
+        Err(ConfigError::Parse(_))
+    ));
+
+    let missing = unique_temp_path("missing-cfg", "toml");
+    assert!(matches!(
+        load_config(Some(&missing)),
+        Err(ConfigError::Io(_))
+    ));
+
+    let valid_path = unique_temp_path("valid-cfg", "toml");
+    fs::write(
+        &valid_path,
+        "browser_safe_strategy = \"shift-left\"\n[macros]\ntk = \"thanks\"\n",
+    )
+    .expect("write temp config");
+    let loaded = load_config(Some(&valid_path)).expect("load valid temp config");
+    let _ = fs::remove_file(&valid_path);
+    assert_eq!(loaded.browser_safe_strategy, BrowserSafeStrategy::ShiftLeft);
+    assert_eq!(loaded.macros.get("tk").map(String::as_str), Some("thanks"));
+
+    let bad_path = unique_temp_path("bad-cfg", "toml");
+    fs::write(&bad_path, "default_profile = 123\n").expect("write bad temp config");
+    let bad_res = load_config(Some(&bad_path));
+    let _ = fs::remove_file(&bad_path);
+    assert!(matches!(bad_res, Err(ConfigError::Parse(_))));
+}
+
+#[test]
+fn niri_ipc_json_parser_handles_real_26_04_payloads() {
+    use wayland_im_vtech::context::parse_niri_line;
+
+    assert_eq!(parse_niri_line(r#"{"Ok":"Handled"}"#), None);
+    assert_eq!(parse_niri_line(r#"{"Err":"unsupported"}"#), None);
+    assert_eq!(parse_niri_line("   "), None);
+    assert_eq!(parse_niri_line("not json"), None);
+
+    let windows_line = r#"{"WindowsChanged":{"windows":[{"id":3,"title":"Helium","app_id":"helium","pid":1200,"workspace_id":1,"is_focused":false,"is_floating":false,"is_urgent":false,"layout":{"pos_in_scrolling_layout":[1,1]}},{"id":4,"title":"Scratch","app_id":null,"pid":1201,"workspace_id":1,"is_focused":true}]}}"#;
+    assert_eq!(
+        parse_niri_line(windows_line),
+        Some(NiriEvent::WindowsChanged(vec![
+            NiriWindow {
+                id: WindowId(3),
+                app_id: "helium".to_string(),
+                is_focused: false,
+            },
+            NiriWindow {
+                id: WindowId(4),
+                app_id: String::new(),
+                is_focused: true,
+            },
+        ]))
+    );
+
+    let opened_line = r#"{"WindowOpenedOrChanged":{"window":{"id":9,"title":"Editor","app_id":"antigravity-app","is_focused":true,"workspace_id":2}}}"#;
+    assert_eq!(
+        parse_niri_line(opened_line),
+        Some(NiriEvent::WindowOpenedOrChanged(NiriWindow {
+            id: WindowId(9),
+            app_id: "antigravity-app".to_string(),
+            is_focused: true,
+        }))
+    );
+
+    assert_eq!(
+        parse_niri_line(r#"{"WindowFocusChanged":{"id":3}}"#),
+        Some(NiriEvent::WindowFocusChanged(Some(WindowId(3))))
+    );
+    assert_eq!(
+        parse_niri_line(r#"{"WindowFocusChanged":{"id":null}}"#),
+        Some(NiriEvent::WindowFocusChanged(None))
+    );
+    assert_eq!(
+        parse_niri_line(r#"{"WindowClosed":{"id":3}}"#),
+        Some(NiriEvent::WindowClosed(WindowId(3)))
+    );
+    assert_eq!(
+        parse_niri_line(r#"{"OverviewOpenedOrClosed":{"is_open":true}}"#),
+        Some(NiriEvent::OverviewOpenedOrClosed(true))
+    );
+    assert_eq!(
+        parse_niri_line(r#"{"OverviewOpenedOrClosed":{"is_open":false}}"#),
+        Some(NiriEvent::OverviewOpenedOrClosed(false))
+    );
+    assert_eq!(
+        parse_niri_line(r#"{"WorkspacesChanged":{"workspaces":[]}}"#),
+        Some(NiriEvent::Other)
+    );
+}
+
+#[test]
+fn niri_ipc_socket_reassembles_partial_chunks_and_detects_eof() {
+    let sock_path = unique_temp_path("niri-mock", "sock");
+    let _ = fs::remove_file(&sock_path);
+    let listener = UnixListener::bind(&sock_path).expect("bind mock niri socket");
+
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept client");
+        let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+        let mut req = String::new();
+        reader.read_line(&mut req).expect("read EventStream request");
+        assert_eq!(req, "\"EventStream\"\n");
+
+        stream
+            .write_all(b"{\"Ok\":\"Handled\"}\n{\"WindowsChanged\":{\"windows\":[{\"id\":1,")
+            .expect("write chunk 1");
+        stream.flush().expect("flush chunk 1");
+        thread::sleep(Duration::from_millis(25));
+
+        stream
+            .write_all(
+                b"\"app_id\":\"helium\",\"is_focused\":true}]}}\n{\"WindowFocusChanged\":{\"id\":1}}\n{\"WorkspacesChanged\":{\"workspaces\":[]}}\n",
+            )
+            .expect("write chunk 2");
+        stream.flush().expect("flush chunk 2");
+        thread::sleep(Duration::from_millis(25));
+    });
+
+    let mut ipc = NiriIpc::connect(&sock_path).expect("connect NiriIpc");
+    let mut events = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut saw_eof = false;
+
+    while Instant::now() < deadline {
+        let open = ipc.drain_events(&mut events).expect("drain_events");
+        if !open {
+            saw_eof = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    server.join().expect("mock niri server thread");
+    let _ = fs::remove_file(&sock_path);
+
+    assert!(saw_eof, "expected EOF when mock server closed socket");
+    assert_eq!(
+        events,
+        vec![
+            NiriEvent::WindowsChanged(vec![NiriWindow {
+                id: WindowId(1),
+                app_id: "helium".to_string(),
+                is_focused: true,
+            }]),
+            NiriEvent::WindowFocusChanged(Some(WindowId(1))),
+            NiriEvent::Other,
+        ]
+    );
+}
+
+#[test]
+fn window_context_tracks_per_window_modes_profiles_overview_and_reload() {
+    let mut ctx = WindowContext::new(DaemonConfig::default());
+    assert_eq!(ctx.active_mode(), InputMode::Vietnamese);
+    assert_eq!(ctx.active_profile(), AppProfile::StandardVi);
+    assert_eq!(ctx.active_window_id(), None);
+
+    let delta = ctx.apply_event(NiriEvent::WindowsChanged(vec![
+        NiriWindow {
+            id: WindowId(1),
+            app_id: "kitty".to_string(),
+            is_focused: true,
+        },
+        NiriWindow {
+            id: WindowId(2),
+            app_id: "helium".to_string(),
+            is_focused: false,
+        },
+        NiriWindow {
+            id: WindowId(3),
+            app_id: "org.telegram.desktop".to_string(),
+            is_focused: false,
+        },
+    ]));
+    assert_eq!(
+        delta,
+        ContextDelta {
+            focus_changed: true,
+            mode_changed: true,
+        }
+    );
+    assert_eq!(ctx.active_window_id(), Some(WindowId(1)));
+    assert_eq!(ctx.active_app_id(), "kitty");
+    assert_eq!(ctx.active_profile(), AppProfile::AutoEn);
+    assert_eq!(ctx.active_mode(), InputMode::English);
+
+    assert_eq!(ctx.toggle_active_mode(), InputMode::Vietnamese);
+    assert!(!ctx.set_active_mode(InputMode::Vietnamese));
+    assert_eq!(ctx.active_mode(), InputMode::Vietnamese);
+
+    let delta = ctx.apply_event(NiriEvent::WindowFocusChanged(Some(WindowId(2))));
+    assert_eq!(
+        delta,
+        ContextDelta {
+            focus_changed: true,
+            mode_changed: false,
+        }
+    );
+    assert_eq!(ctx.active_app_id(), "helium");
+    assert_eq!(ctx.active_profile(), AppProfile::BrowserSafe);
+    assert_eq!(ctx.active_mode(), InputMode::Vietnamese);
+
+    assert_eq!(ctx.toggle_active_mode(), InputMode::English);
+
+    let delta = ctx.apply_event(NiriEvent::WindowFocusChanged(Some(WindowId(3))));
+    assert_eq!(
+        delta,
+        ContextDelta {
+            focus_changed: true,
+            mode_changed: true,
+        }
+    );
+    assert_eq!(ctx.active_profile(), AppProfile::StandardVi);
+    assert_eq!(ctx.active_mode(), InputMode::Vietnamese);
+
+    let delta = ctx.apply_event(NiriEvent::WindowsChanged(vec![
+        NiriWindow {
+            id: WindowId(1),
+            app_id: "kitty".to_string(),
+            is_focused: true,
+        },
+        NiriWindow {
+            id: WindowId(2),
+            app_id: "helium".to_string(),
+            is_focused: false,
+        },
+        NiriWindow {
+            id: WindowId(3),
+            app_id: "org.telegram.desktop".to_string(),
+            is_focused: false,
+        },
+    ]));
+    assert!(delta.focus_changed);
+    assert!(!delta.mode_changed);
+    assert_eq!(ctx.active_mode(), InputMode::Vietnamese);
+
+    ctx.apply_event(NiriEvent::WindowFocusChanged(Some(WindowId(2))));
+    assert_eq!(ctx.active_mode(), InputMode::English);
+
+    ctx.apply_event(NiriEvent::WindowFocusChanged(Some(WindowId(3))));
+    let open_overview = ctx.apply_event(NiriEvent::OverviewOpenedOrClosed(true));
+    assert_eq!(
+        open_overview,
+        ContextDelta {
+            focus_changed: true,
+            mode_changed: true,
+        }
+    );
+    assert_eq!(ctx.active_mode(), InputMode::English);
+
+    let close_overview = ctx.apply_event(NiriEvent::OverviewOpenedOrClosed(false));
+    assert_eq!(
+        close_overview,
+        ContextDelta {
+            focus_changed: false,
+            mode_changed: true,
+        }
+    );
+    assert_eq!(ctx.active_mode(), InputMode::Vietnamese);
+
+    ctx.apply_event(NiriEvent::WindowClosed(WindowId(2)));
+    ctx.apply_event(NiriEvent::WindowOpenedOrChanged(NiriWindow {
+        id: WindowId(2),
+        app_id: "helium".to_string(),
+        is_focused: true,
+    }));
+    assert_eq!(ctx.active_mode(), InputMode::Vietnamese);
+
+    let new_cfg = parse_config_str(
+        "browser_safe_strategy = \"shift-left\"\n[profiles]\nbrowser_safe = []\nauto_en = [\"helium\"]\n",
+    )
+    .expect("parse reload config");
+    ctx.reload_config(new_cfg);
+    assert_eq!(ctx.browser_safe_strategy(), BrowserSafeStrategy::ShiftLeft);
+    assert_eq!(ctx.active_profile(), AppProfile::AutoEn);
+    assert_eq!(ctx.active_mode(), InputMode::English);
+}
+
+#[test]
+fn evdev_to_ascii_maps_letters_digits_shift_capslock_and_whitespace() {
+    let (key_a, _) = char_to_key('a');
+    let (key_1, _) = char_to_key('1');
+
+    assert_eq!(evdev_to_ascii(key_a, false, false), Some('a'));
+    assert_eq!(evdev_to_ascii(key_a, true, false), Some('A'));
+    assert_eq!(evdev_to_ascii(key_a, false, true), Some('A'));
+    assert_eq!(evdev_to_ascii(key_a, true, true), Some('a'));
+
+    assert_eq!(evdev_to_ascii(key_1, false, false), Some('1'));
+    assert_eq!(evdev_to_ascii(key_1, false, true), Some('1'));
+    assert_eq!(evdev_to_ascii(key_1, true, false), Some('!'));
+    assert_eq!(evdev_to_ascii(key_1, true, true), Some('!'));
+
+    assert_eq!(evdev_to_ascii(EVDEV_SPACE, false, false), Some(' '));
+    assert_eq!(evdev_to_ascii(EVDEV_TAB, false, false), Some('\t'));
+    assert_eq!(evdev_to_ascii(EVDEV_ENTER, false, false), Some('\n'));
+    assert_eq!(evdev_to_ascii(EVDEV_LEFT, false, false), None);
+    assert_eq!(evdev_to_ascii(EVDEV_ESC, false, false), None);
+}
+
+#[test]
+fn router_en_mode_passes_all_keys_directly_to_uinput() {
+    let mut router = InputRouter::new(MacroTable::new());
+    let (ops, _) = type_ascii_with_router(
+        &mut router,
+        "tuongwr ",
+        InputMode::English,
+        AppProfile::AutoEn,
+    );
+
+    assert!(!ops.is_empty());
+    assert!(
+        ops.iter()
+            .all(|op| matches!(op, OutputOp::UinputKey { .. }))
+    );
+    assert!(!router.is_composing());
+}
+
+#[test]
+fn router_vi_mode_serializes_word_on_vk_and_swallows_key_releases() {
+    let mut router = InputRouter::new(MacroTable::new());
+    let (ops, screen) = type_ascii_with_router(
+        &mut router,
+        "tuongwr ",
+        InputMode::Vietnamese,
+        AppProfile::StandardVi,
+    );
+
+    assert_eq!(screen, "tưởng ");
+    assert!(!router.is_composing());
+    assert!(
+        ops.iter()
+            .all(|op| matches!(op, OutputOp::VkDiff { browser_safe: false, .. })),
+        "expected pure VkDiff stream without interleaved UinputKey, got {ops:?}"
+    );
+    assert!(ops.iter().any(|op| matches!(
+        op,
+        OutputOp::VkDiff {
+            backspaces,
+            browser_safe: false,
+            ..
+        } if *backspaces > 0
+    )));
+}
+
+#[test]
+fn router_browser_safe_marks_diffs_and_shortcuts_flush_to_uinput() {
+    let mut router = InputRouter::new(MacroTable::new());
+    let (ops, screen) = type_ascii_with_router(
+        &mut router,
+        "tuongwr ",
+        InputMode::Vietnamese,
+        AppProfile::BrowserSafe,
+    );
+    assert_eq!(screen, "tưởng ");
+    assert!(ops.iter().any(|op| matches!(
+        op,
+        OutputOp::VkDiff {
+            backspaces,
+            browser_safe: true,
+            ..
+        } if *backspaces > 0
+    )));
+
+    let (key_c, _) = char_to_key('c');
+    let (key_a, _) = char_to_key('a');
+    let mut out = Vec::new();
+
+    router.handle_key(
+        key_a,
+        1,
+        ModifierMask::NONE,
+        InputMode::Vietnamese,
+        AppProfile::StandardVi,
+        &mut out,
+    );
+    router.handle_key(
+        key_a,
+        0,
+        ModifierMask::NONE,
+        InputMode::Vietnamese,
+        AppProfile::StandardVi,
+        &mut out,
+    );
+    assert!(router.is_composing());
+
+    let shortcuts = [
+        (EVDEV_LEFTCTRL, ModifierMask::CTRL, key_c),
+        (EVDEV_LEFTMETA, ModifierMask::SUPER, EVDEV_SPACE),
+        (EVDEV_LEFTALT, ModifierMask::ALT, EVDEV_TAB),
+    ];
+    for (mod_code, mod_mask, key_code) in shortcuts {
+        router.handle_key(
+            key_a,
+            1,
+            ModifierMask::NONE,
+            InputMode::Vietnamese,
+            AppProfile::StandardVi,
+            &mut out,
+        );
+        router.handle_key(
+            key_a,
+            0,
+            ModifierMask::NONE,
+            InputMode::Vietnamese,
+            AppProfile::StandardVi,
+            &mut out,
+        );
+        assert!(router.is_composing());
+
+        out.clear();
+        router.handle_key(
+            mod_code,
+            1,
+            mod_mask,
+            InputMode::Vietnamese,
+            AppProfile::StandardVi,
+            &mut out,
+        );
+        router.handle_key(
+            key_code,
+            1,
+            mod_mask,
+            InputMode::Vietnamese,
+            AppProfile::StandardVi,
+            &mut out,
+        );
+        router.handle_key(
+            key_code,
+            0,
+            mod_mask,
+            InputMode::Vietnamese,
+            AppProfile::StandardVi,
+            &mut out,
+        );
+        router.handle_key(
+            mod_code,
+            0,
+            ModifierMask::NONE,
+            InputMode::Vietnamese,
+            AppProfile::StandardVi,
+            &mut out,
+        );
+
+        assert!(!router.is_composing());
+        assert_eq!(
+            out,
+            vec![
+                OutputOp::UinputKey {
+                    code: mod_code,
+                    value: 1,
+                },
+                OutputOp::UinputKey {
+                    code: key_code,
+                    value: 1,
+                },
+                OutputOp::UinputKey {
+                    code: key_code,
+                    value: 0,
+                },
+                OutputOp::UinputKey {
+                    code: mod_code,
+                    value: 0,
+                },
+            ]
+        );
+    }
+}
+
+#[test]
+fn router_handles_shift_capslock_macros_backspace_navigation_and_mid_hold_switches() {
+    let mut macros = MacroTable::new();
+    macros.insert("ko", "không");
+    let mut router = InputRouter::new(macros);
+
+    let (ops, screen) = type_ascii_with_router(
+        &mut router,
+        "Vietej",
+        InputMode::Vietnamese,
+        AppProfile::StandardVi,
+    );
+    assert_eq!(screen, "Việt");
+    assert!(ops.contains(&OutputOp::UinputKey {
+        code: EVDEV_LEFTSHIFT,
+        value: 1,
+    }));
+    assert!(ops.contains(&OutputOp::UinputKey {
+        code: EVDEV_LEFTSHIFT,
+        value: 0,
+    }));
+
+    router.flush();
+    let (_, macro_screen) = type_ascii_with_router(
+        &mut router,
+        "ko ",
+        InputMode::Vietnamese,
+        AppProfile::StandardVi,
+    );
+    assert_eq!(macro_screen, "không ");
+
+    let mut reloaded_macros = MacroTable::new();
+    reloaded_macros.insert("dc", "được");
+    router.reload_macros(reloaded_macros);
+    let (_, reloaded_macro_screen) = type_ascii_with_router(
+        &mut router,
+        "dc ",
+        InputMode::Vietnamese,
+        AppProfile::StandardVi,
+    );
+    assert_eq!(reloaded_macro_screen, "được ");
+
+    let mut caps_ops = Vec::new();
+    router.handle_key(
+        EVDEV_CAPSLOCK,
+        1,
+        ModifierMask::NONE,
+        InputMode::Vietnamese,
+        AppProfile::StandardVi,
+        &mut caps_ops,
+    );
+    router.handle_key(
+        EVDEV_CAPSLOCK,
+        0,
+        ModifierMask::NONE,
+        InputMode::Vietnamese,
+        AppProfile::StandardVi,
+        &mut caps_ops,
+    );
+    let (_, caps_screen) = type_ascii_with_router(
+        &mut router,
+        "vietej",
+        InputMode::Vietnamese,
+        AppProfile::StandardVi,
+    );
+    assert_eq!(caps_screen, "VIỆT");
+    router.handle_key(
+        EVDEV_CAPSLOCK,
+        1,
+        ModifierMask::NONE,
+        InputMode::Vietnamese,
+        AppProfile::StandardVi,
+        &mut caps_ops,
+    );
+    router.handle_key(
+        EVDEV_CAPSLOCK,
+        0,
+        ModifierMask::NONE,
+        InputMode::Vietnamese,
+        AppProfile::StandardVi,
+        &mut caps_ops,
+    );
+    router.flush();
+
+    let (_, mut screen) = type_ascii_with_router(
+        &mut router,
+        "tuongwr ",
+        InputMode::Vietnamese,
+        AppProfile::BrowserSafe,
+    );
+    assert_eq!(screen, "tưởng ");
+
+    let mut bs_ops = Vec::new();
+    router.handle_key(
+        EVDEV_BACKSPACE,
+        1,
+        ModifierMask::NONE,
+        InputMode::Vietnamese,
+        AppProfile::BrowserSafe,
+        &mut bs_ops,
+    );
+    router.handle_key(
+        EVDEV_BACKSPACE,
+        0,
+        ModifierMask::NONE,
+        InputMode::Vietnamese,
+        AppProfile::BrowserSafe,
+        &mut bs_ops,
+    );
+    assert_eq!(
+        bs_ops,
+        vec![OutputOp::VkKeyTap {
+            evdev_code: EVDEV_BACKSPACE,
+            shift: false,
+        }]
+    );
+    apply_vk_ops(&bs_ops, &mut screen);
+    assert_eq!(screen, "tưởng");
+    assert!(router.is_composing());
+
+    let (key_s, _) = char_to_key('s');
+    let mut edit_ops = Vec::new();
+    router.handle_key(
+        key_s,
+        1,
+        ModifierMask::NONE,
+        InputMode::Vietnamese,
+        AppProfile::BrowserSafe,
+        &mut edit_ops,
+    );
+    router.handle_key(
+        key_s,
+        0,
+        ModifierMask::NONE,
+        InputMode::Vietnamese,
+        AppProfile::BrowserSafe,
+        &mut edit_ops,
+    );
+    apply_vk_ops(&edit_ops, &mut screen);
+    assert_eq!(screen, "tướng");
+    assert!(matches!(
+        edit_ops.as_slice(),
+        [OutputOp::VkDiff {
+            browser_safe: true,
+            ..
+        }]
+    ));
+
+    let mut nav_ops = Vec::new();
+    router.handle_key(
+        EVDEV_LEFT,
+        1,
+        ModifierMask::NONE,
+        InputMode::Vietnamese,
+        AppProfile::StandardVi,
+        &mut nav_ops,
+    );
+    router.handle_key(
+        EVDEV_LEFT,
+        0,
+        ModifierMask::NONE,
+        InputMode::Vietnamese,
+        AppProfile::StandardVi,
+        &mut nav_ops,
+    );
+    assert!(!router.is_composing());
+    assert_eq!(
+        nav_ops,
+        vec![
+            OutputOp::UinputKey {
+                code: EVDEV_LEFT,
+                value: 1,
+            },
+            OutputOp::UinputKey {
+                code: EVDEV_LEFT,
+                value: 0,
+            },
+        ]
+    );
+
+    let (key_a, _) = char_to_key('a');
+    let mut hold_ops = Vec::new();
+    router.handle_key(
+        key_a,
+        1,
+        ModifierMask::NONE,
+        InputMode::Vietnamese,
+        AppProfile::StandardVi,
+        &mut hold_ops,
+    );
+    router.handle_key(
+        key_a,
+        2,
+        ModifierMask::NONE,
+        InputMode::English,
+        AppProfile::AutoEn,
+        &mut hold_ops,
+    );
+    router.handle_key(
+        key_a,
+        0,
+        ModifierMask::NONE,
+        InputMode::English,
+        AppProfile::AutoEn,
+        &mut hold_ops,
+    );
+    assert!(
+        hold_ops
+            .iter()
+            .all(|op| !matches!(op, OutputOp::UinputKey { .. }))
+    );
+
+    let mut en_hold_ops = Vec::new();
+    router.handle_key(
+        key_a,
+        1,
+        ModifierMask::NONE,
+        InputMode::English,
+        AppProfile::AutoEn,
+        &mut en_hold_ops,
+    );
+    router.handle_key(
+        key_a,
+        2,
+        ModifierMask::NONE,
+        InputMode::Vietnamese,
+        AppProfile::StandardVi,
+        &mut en_hold_ops,
+    );
+    router.handle_key(
+        key_a,
+        0,
+        ModifierMask::NONE,
+        InputMode::Vietnamese,
+        AppProfile::StandardVi,
+        &mut en_hold_ops,
+    );
+    assert_eq!(
+        en_hold_ops,
+        vec![
+            OutputOp::UinputKey {
+                code: key_a,
+                value: 1,
+            },
+            OutputOp::UinputKey {
+                code: key_a,
+                value: 2,
+            },
+            OutputOp::UinputKey {
+                code: key_a,
+                value: 0,
+            },
+        ]
+    );
+
+    router.flush();
+    let (_, mut bs_diff_screen) = type_ascii_with_router(
+        &mut router,
+        "hoaf",
+        InputMode::Vietnamese,
+        AppProfile::StandardVi,
+    );
+    assert_eq!(bs_diff_screen, "hoà");
+    let mut tone_bs_ops = Vec::new();
+    router.handle_key(
+        EVDEV_BACKSPACE,
+        1,
+        ModifierMask::NONE,
+        InputMode::Vietnamese,
+        AppProfile::StandardVi,
+        &mut tone_bs_ops,
+    );
+    router.handle_key(
+        EVDEV_BACKSPACE,
+        0,
+        ModifierMask::NONE,
+        InputMode::Vietnamese,
+        AppProfile::StandardVi,
+        &mut tone_bs_ops,
+    );
+    apply_vk_ops(&tone_bs_ops, &mut bs_diff_screen);
+    assert_eq!(bs_diff_screen, "hò");
+    assert_eq!(
+        tone_bs_ops,
+        vec![OutputOp::VkDiff {
+            backspaces: 2,
+            text: "ò".to_string(),
+            browser_safe: false,
+        }]
+    );
+
+    let mut esc_ops = Vec::new();
+    assert!(router.is_composing());
+    router.handle_key(
+        EVDEV_ESC,
+        1,
+        ModifierMask::NONE,
+        InputMode::Vietnamese,
+        AppProfile::StandardVi,
+        &mut esc_ops,
+    );
+    router.handle_key(
+        EVDEV_ESC,
+        0,
+        ModifierMask::NONE,
+        InputMode::Vietnamese,
+        AppProfile::StandardVi,
+        &mut esc_ops,
+    );
+    assert!(!router.is_composing());
+    assert_eq!(
+        esc_ops,
+        vec![
+            OutputOp::UinputKey {
+                code: EVDEV_ESC,
+                value: 1,
+            },
+            OutputOp::UinputKey {
+                code: EVDEV_ESC,
+                value: 0,
+            },
+        ]
+    );
+}
+
+#[test]
+fn router_repeated_space_after_word_stays_serialized_and_clears_undo() {
+    let mut router = InputRouter::new(MacroTable::new());
+    let (_, mut screen) = type_ascii_with_router(
+        &mut router,
+        "xin",
+        InputMode::Vietnamese,
+        AppProfile::StandardVi,
+    );
+    assert_eq!(screen, "xin");
+
+    let mut ops = Vec::new();
+    router.handle_key(
+        EVDEV_SPACE,
+        1,
+        ModifierMask::NONE,
+        InputMode::Vietnamese,
+        AppProfile::StandardVi,
+        &mut ops,
+    );
+    router.handle_key(
+        EVDEV_SPACE,
+        2,
+        ModifierMask::NONE,
+        InputMode::Vietnamese,
+        AppProfile::StandardVi,
+        &mut ops,
+    );
+    router.handle_key(
+        EVDEV_SPACE,
+        0,
+        ModifierMask::NONE,
+        InputMode::Vietnamese,
+        AppProfile::StandardVi,
+        &mut ops,
+    );
+    apply_vk_ops(&ops, &mut screen);
+    assert_eq!(screen, "xin  ");
+    assert_eq!(
+        ops,
+        vec![
+            OutputOp::VkDiff {
+                backspaces: 0,
+                text: " ".to_string(),
+                browser_safe: false,
+            },
+            OutputOp::VkKeyTap {
+                evdev_code: EVDEV_SPACE,
+                shift: false,
+            },
+        ]
+    );
+
+    let mut bs_ops = Vec::new();
+    router.handle_key(
+        EVDEV_BACKSPACE,
+        1,
+        ModifierMask::NONE,
+        InputMode::Vietnamese,
+        AppProfile::StandardVi,
+        &mut bs_ops,
+    );
+    router.handle_key(
+        EVDEV_BACKSPACE,
+        0,
+        ModifierMask::NONE,
+        InputMode::Vietnamese,
+        AppProfile::StandardVi,
+        &mut bs_ops,
+    );
+    assert!(!router.is_composing());
+}
+
+#[test]
+fn cli_daemon_and_no_args_parse_and_validate() {
+    assert_eq!(
+        parse_slice(&[]),
+        Ok(Command::Daemon {
+            config: None,
+            stats: false,
+            duration_secs: None,
+        })
+    );
+    assert_eq!(
+        parse_slice(&["daemon"]),
+        Ok(Command::Daemon {
+            config: None,
+            stats: false,
+            duration_secs: None,
+        })
+    );
+    assert_eq!(
+        parse_slice(&[
+            "daemon",
+            "--config",
+            "/tmp/custom.toml",
+            "--stats",
+            "--duration-secs",
+            "30",
+        ]),
+        Ok(Command::Daemon {
+            config: Some(PathBuf::from("/tmp/custom.toml")),
+            stats: true,
+            duration_secs: Some(30),
+        })
+    );
+    assert_eq!(
+        parse_slice(&["daemon", "--duration-secs", "5", "--config", "cfg.toml"]),
+        Ok(Command::Daemon {
+            config: Some(PathBuf::from("cfg.toml")),
+            stats: false,
+            duration_secs: Some(5),
+        })
+    );
+
+    assert!(parse_slice(&["daemon", "--config"]).is_err());
+    assert!(parse_slice(&["daemon", "--duration-secs"]).is_err());
+    assert!(parse_slice(&["daemon", "--duration-secs", "0"]).is_err());
+    assert!(parse_slice(&["daemon", "--duration-secs", "nope"]).is_err());
+    assert!(parse_slice(&["daemon", "--bogus"]).is_err());
+
+    let bin = env!("CARGO_BIN_EXE_wayland-im-vtech");
+    let help = ProcessCommand::new(bin)
+        .arg("--help")
+        .output()
+        .expect("run --help");
+    assert!(help.status.success());
+    let help_text = String::from_utf8(help.stdout).expect("UTF-8 help");
+    assert!(help_text.contains("daemon"));
+    assert!(help_text.contains("--config"));
+}
