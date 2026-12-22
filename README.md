@@ -1,16 +1,28 @@
 # wayland-vinput
 
-`wayland-vinput` is a standalone Vietnamese Telex input daemon for Wayland under Niri. It uses new-style tone placement, such as `hoà`, `uý`, and `tưởng`. It uploads a static `EIGHT_LEVEL` XKB keymap over the `zwp_virtual_keyboard_v1` protocol for Vietnamese text and forwards unmodified keys through a `uinput` passthrough device. It reads focus events from the `NIRI_SOCKET` IPC stream to track separate input modes and profiles per window.
+`wayland-vinput` is a standalone Vietnamese Telex input method for Wayland under Niri. It uses new-style tone placement (`hoà`, `uý`, `tưởng`), uploads a static `EIGHT_LEVEL` XKB keymap over `zwp_virtual_keyboard_v1` for Vietnamese text, and forwards unmodified keys through a `uinput` passthrough device. It tracks per-window modes and profiles over `NIRI_SOCKET` and pairs the single-threaded core daemon with a lightweight Rust system tray (`ksni`) and an on-demand GTK4/libadwaita settings window.
+
+## Components
+
+- **`wayland-vinput daemon`**: Core input daemon (`evdev` grab, `uinput` passthrough, `zwp_virtual_keyboard_v1` injector, 14,438-syllable Telex engine, Niri IPC focus tracker, Unix socket JSONL server).
+- **`wayland-vinput tray`**: Standalone `StatusNotifierItem` + `DBusMenu` tray companion (`ksni`). Displays live `VI` / `EN` / `OFF` badges, toggles mode on left-click, and provides right-click quick settings (mode toggle, per-app profile switcher, Strict Telex Undo toggle, Open Settings, Reload Config, Restart Daemon).
+- **`wayland-vinput gui`**: On-demand GTK4 + libadwaita settings application (`gui/wayland_vinput_gui.py`) with General controls, App Profiles with a live Niri window picker, Macros editor, and a Live Typing Sandbox & Diagnostics view.
 
 ## Build and install
 
-Build requires Rust with edition 2024 support, `cargo`, Linux `evdev` and `uinput`, and a Wayland compositor that implements `zwp_virtual_keyboard_v1`.
+Build requires Rust with edition 2024 support, `cargo`, Linux `evdev` and `uinput`, and a Wayland compositor implementing `zwp_virtual_keyboard_v1`. The optional settings GUI requires `python3`, `python3-gobject`, `gtk4`, and `libadwaita` 1.x.
 
-Build the release binary and install it into `~/.local/bin`:
+Build and install the release binary, GUI assets, icon, and desktop entry:
 
 ```sh
 cargo build --release
 install -Dm755 target/release/wayland-vinput ~/.local/bin/wayland-vinput
+install -Dm755 gui/wayland_vinput_gui.py ~/.local/share/wayland-vinput/gui/wayland_vinput_gui.py
+install -Dm644 gui/config_store.py ~/.local/share/wayland-vinput/gui/config_store.py
+install -Dm644 gui/ipc_client.py ~/.local/share/wayland-vinput/gui/ipc_client.py
+install -Dm644 gui/style.css ~/.local/share/wayland-vinput/gui/style.css
+install -Dm644 packaging/wayland-vinput.desktop ~/.local/share/applications/wayland-vinput.desktop
+install -Dm644 packaging/wayland-vinput.svg ~/.local/share/icons/hicolor/scalable/apps/wayland-vinput.svg
 ```
 
 ## Permissions and udev setup
@@ -26,45 +38,43 @@ sudo udevadm trigger --sysname-match=uinput
 sudo usermod -aG input "$USER"
 ```
 
-Reboot after `usermod`. A reboot gives your `systemd --user` session manager the `input` supplementary group.
+Reboot after `usermod` so your `systemd --user` session manager picks up the `input` supplementary group.
 
-## Systemd user service
+## Systemd user services
 
-If `fcitx5` is active, stop and disable it before you start `wayland-vinput`. Both input methods conflict if they run at the same time.
-
-Install the user unit, disable `fcitx5.service`, and start `wayland-vinput.service`:
+Stop and disable `fcitx5.service` before starting `wayland-vinput.service` so the two input methods do not conflict:
 
 ```sh
 install -Dm644 packaging/wayland-vinput.service ~/.config/systemd/user/wayland-vinput.service
+install -Dm644 packaging/wayland-vinput-tray.service ~/.config/systemd/user/wayland-vinput-tray.service
 systemctl --user daemon-reload
 systemctl --user disable --now fcitx5.service
-systemctl --user enable --now wayland-vinput.service
+systemctl --user enable --now wayland-vinput.service wayland-vinput-tray.service
 ```
 
-If `fcitx5` starts from your compositor config instead of `systemd`, stop the running `fcitx5` process and remove its autostart entry before you run the enable command.
-
-Follow daemon logs with `journalctl`:
+Follow daemon or tray logs with `journalctl`:
 
 ```sh
-journalctl --user -u wayland-vinput.service -f
+journalctl --user -u wayland-vinput.service -u wayland-vinput-tray.service -f
 ```
 
 ## Configuration
 
-By default, the daemon reads `$XDG_CONFIG_HOME/wayland-vinput/config.toml`. When `XDG_CONFIG_HOME` is unset or empty, it reads `~/.config/wayland-vinput/config.toml`. Pass `--config <path>` to `wayland-vinput daemon` to load a different file.
+By default, the daemon reads `$XDG_CONFIG_HOME/wayland-vinput/config.toml` (falling back to `~/.config/wayland-vinput/config.toml`). Pass `--config <path>` to `wayland-vinput daemon` to override it.
 
-Copy `packaging/config.example.toml` to create your config file:
+Copy `packaging/config.example.toml` or save from `wayland-vinput gui`:
 
 ```sh
 install -Dm644 packaging/config.example.toml ~/.config/wayland-vinput/config.toml
 ```
 
-The configuration file supports these fields:
+Supported fields:
 
-- `default_profile` sets the profile for unmatched windows. Valid values are `standard-vi`, `browser-safe`, and `auto-en`. The default is `standard-vi`.
-- `browser_safe_strategy` sets how `browser-safe` windows replace preedit characters in Chromium and Firefox inputs. Valid values are `space-backspace` and `shift-left`. The default is `space-backspace`.
-- `[profiles]` defines `auto_en`, `browser_safe`, and `standard_vi` lists of `app_id` patterns. Matching is case-insensitive and supports a trailing `*` wildcard. The daemon checks `standard_vi` first, then `browser_safe`, then `auto_en`, and uses `default_profile` if no pattern matches.
-- `[macros]` maps ASCII triggers to replacement strings expanded on a word boundary.
+- `default_profile`: Fallback profile for unmatched windows (`standard-vi`, `browser-safe`, or `auto-en`). Default is `standard-vi`.
+- `browser_safe_strategy`: Replacement strategy in `browser-safe` windows (`space-backspace` or `shift-left`). Default is `space-backspace`.
+- `restore_double_tone_undo`: When `false` (default, Strict Telex Undo), explicit double-key tone undo keeps the undone literal (`t-u-r-r-n` -> `turn`, `t-e-s-s-t` -> `test`, `l-o-o-o-k` -> `look`). Set to `true` to restore doubled tone keys on invalid prefixes for English words such as `coffee`, `buffer`, and `issue`.
+- `[profiles]`: `auto_en`, `browser_safe`, and `standard_vi` lists of `app_id` patterns (case-insensitive, optional trailing `*` wildcard). Precedence is `standard_vi`, then `browser_safe`, then `auto_en`, then `default_profile`.
+- `[macros]`: ASCII triggers mapped to replacement strings expanded on word boundaries with automatic case preservation.
 
 Reload the configuration while the daemon runs:
 
@@ -72,43 +82,44 @@ Reload the configuration while the daemon runs:
 wayland-vinput reload
 ```
 
-You can also run `systemctl --user reload wayland-vinput.service` or send `SIGHUP` to the daemon process.
+You can also run `systemctl --user reload wayland-vinput.service` or send `SIGHUP`.
 
-## Hotkeys
+## Hotkeys and typing behavior
 
-The daemon monitors two global hotkeys on grabbed keyboards:
+- `Ctrl+Shift`: Clean tap-and-release toggles the focused window between Vietnamese and English. Pressing another key or clicking a pointer button while holding `Ctrl` or `Shift` cancels the toggle.
+- `Ctrl+Alt+Shift+Escape`: Emergency ungrab. Releases all grabbed keyboards and exits immediately.
+- `Shift+Enter` and `Shift+Tab`: Preserved while composing words in Vietnamese mode so chat apps insert newlines instead of submitting.
 
-- `Ctrl+Shift` toggles the focused window between Vietnamese and English when you release both modifiers cleanly. If you press another key or click a pointer button while you hold `Ctrl` or `Shift`, the daemon cancels the toggle.
-- `Ctrl+Alt+Shift+Escape` triggers emergency ungrab. The daemon releases all grabbed keyboards and exits immediately.
+## IPC and CLI
 
-## Quickshell IPC and CLI
+The daemon binds a `0600` Unix domain socket resolved in this order:
 
-The daemon binds a Unix domain socket with permissions `0600`. It resolves the socket path in this order:
-
-1. `WAYLAND_VINPUT_SOCKET` environment variable when set and non-empty.
+1. `WAYLAND_VINPUT_SOCKET` when set and non-empty.
 2. `$XDG_RUNTIME_DIR/wayland-vinput.sock` when `XDG_RUNTIME_DIR` is set and non-empty.
 3. `/tmp/wayland-vinput-<uid>.sock`.
 
-Pass `--socket <path>` to `wayland-vinput daemon` or any client subcommand to override the resolved path.
+Pass `--socket <path>` to override the socket path.
 
 ### JSONL protocol
 
-Every message on the socket is a single UTF-8 JSON object terminated by `\n`. When a client connects, the daemon immediately writes the current state event. Whenever the active window, profile, or enabled state changes, the daemon broadcasts a state event to every connected client:
+Every message is one UTF-8 JSON object terminated by `\n`. On connect, the daemon writes the current state event and broadcasts updates whenever mode, focus, profile, or settings change:
 
 ```json
-{"enabled":true,"mode":"telex","profile":"browser-safe","app_id":"helium","window_id":12}
+{"enabled":true,"mode":"telex","profile":"browser-safe","app_id":"helium","window_id":12,"restore_double_tone_undo":false,"browser_safe_strategy":"space-backspace"}
 ```
 
-Clients can send four commands:
+Supported client commands:
 
 ```json
 {"cmd":"toggle"}
 {"cmd":"set_enabled","enabled":true}
 {"cmd":"get_state"}
 {"cmd":"reload_config"}
+{"cmd":"set_app_profile","app_id":"helium","profile":"browser-safe","persist":true}
+{"cmd":"set_restore_double_tone_undo","enabled":false,"persist":true}
 ```
 
-Each command returns one state event line to the caller. If a command fails to parse or a config reload fails, the daemon sends an error reply and keeps running:
+Invalid commands or failed config writes return an error reply without stopping the daemon:
 
 ```json
 {"ok":false,"error":"failed to parse config TOML: ..."}
@@ -116,11 +127,19 @@ Each command returns one state event line to the caller. If a command fails to p
 
 ### CLI subcommands
 
-Every client subcommand accepts an optional `--socket <path>` flag and prints JSONL responses to stdout:
+- `wayland-vinput daemon [--config <path>] [--socket <path>]` runs the core input daemon.
+- `wayland-vinput tray [--socket <path>]` runs the `StatusNotifierItem` + `DBusMenu` tray icon.
+- `wayland-vinput gui [--socket <path>]` opens the GTK4/libadwaita settings window.
+- `wayland-vinput status [--socket <path>]` prints the current state JSONL line and exits.
+- `wayland-vinput toggle | on | off [--socket <path>]` updates the focused window mode.
+- `wayland-vinput reload [--socket <path>]` reloads `config.toml`.
+- `wayland-vinput watch [--socket <path>]` streams state events continuously for Quickshell or bar integrations.
+- `wayland-vinput --simulate <keystrokes>` prints step-by-step Telex engine diffs without grabbing hardware.
 
-- `wayland-vinput status` connects, prints the current state event, and exits.
-- `wayland-vinput toggle` toggles the active window mode and prints the updated state.
-- `wayland-vinput on` sets the active window to Vietnamese and prints the current state.
-- `wayland-vinput off` sets the active window to English and prints the current state.
-- `wayland-vinput reload` reloads the configuration file and prints the updated state or an error reply.
-- `wayland-vinput watch` streams state events to stdout and flushes after every line so Quickshell `Process` consumers receive updates immediately.
+## Verification
+
+Run the Rust and Python test suites:
+
+```sh
+./scripts/check.sh
+```
