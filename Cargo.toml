@@ -1,0 +1,10 @@
+[package]
+name = "wayland-im-vtech"
+version = "0.1.0"
+edition = "2024"
+description = "Standalone Wayland Vietnamese Telex input daemon using static XKB virtual keyboard"
+
+[dependencies]
+rustix = { version = "1.1", features = ["fs"] }
+wayland-client = "0.31"
+wayland-protocols-misc = { version = "0.3", features = ["client"] }
