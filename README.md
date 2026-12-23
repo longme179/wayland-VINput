@@ -1,21 +1,71 @@
-# wayland-vinput
+# wayland-vinput (VINput)
 
-`wayland-vinput` is a standalone Vietnamese Telex input method for Wayland under Niri. It uses new-style tone placement (`hoà`, `uý`, `tưởng`), uploads a static `EIGHT_LEVEL` XKB keymap over `zwp_virtual_keyboard_v1` for Vietnamese text, and forwards unmodified keys through a `uinput` passthrough device. It tracks per-window modes and profiles over `NIRI_SOCKET` and pairs the single-threaded core daemon with a lightweight Rust system tray (`ksni`) and an on-demand GTK4/libadwaita settings window.
+Standalone, low-latency Vietnamese Telex input method for Wayland (built for Niri), pairing a single-threaded Rust daemon with a lightweight system tray and a clean GTK4/libadwaita settings app.
 
-## Components
+**[English](#english)** | **[Tiếng Việt](#tiếng-việt)**
 
-- **`wayland-vinput daemon`**: Core input daemon (`evdev` grab, `uinput` passthrough, `zwp_virtual_keyboard_v1` injector, 14,438-syllable Telex engine, Niri IPC focus tracker, Unix socket JSONL server).
-- **`wayland-vinput tray`**: Standalone `StatusNotifierItem` + `DBusMenu` tray companion (`ksni`). Displays live `VI` (Apple Blue `#0071E3`) / `EN` (Graphite `#48484A`) / `OFF` badges with the active toggle hotkey in tooltips and menu labels, toggles mode on left-click, and provides right-click quick settings (mode toggle, per-app profile switcher, Strict Telex Undo toggle, Open Settings, Reload Config, Restart Daemon).
-- **`wayland-vinput gui`**: On-demand GTK4 + libadwaita settings application (`gui/wayland_vinput_gui.py`) styled to the Apple macOS System Settings specification in [DESIGN.md](DESIGN.md) (calibrated Light & Dark surfaces, header `VI | EN` switcher, live Shortcut Recorder with presets and read-only Niri `config.kdl` conflict advisory, 3-tab App Profiles with a live Niri window picker, Macros editor, and Live Typing Sandbox & Diagnostics).
+---
 
-## Build and install
+## English
 
-Build requires Rust with edition 2024 support, `cargo`, Linux `evdev` and `uinput`, and a Wayland compositor implementing `zwp_virtual_keyboard_v1`. The optional settings GUI requires `python3`, `python3-gobject`, `gtk4`, and `libadwaita` 1.x.
+### Why wayland-vinput?
 
-Build and install the release binary, GUI assets, icon, and desktop entry:
+Typing Vietnamese on Wayland compositors (especially inside browsers like Chromium/Helium and Electron apps) often suffers from dropped diacritics, broken address-bar autocompletion, or heavy background frameworks. `wayland-vinput` avoids the traditional IME stack altogether:
+
+- **Direct and fast**: Reads keyboards via `evdev`, forwards English keys straight through `uinput`, and injects Vietnamese text over `zwp_virtual_keyboard_v1` using a static `EIGHT_LEVEL` XKB keymap (~5 MB RAM, 1 thread).
+- **Accurate Telex engine**: Modern tone placement (`hoà`, `uý`, `tưởng`), 14,438-syllable Vietnamese dictionary, automatic English word restoration, mid-word double-key undo (`l-o-o-o-k` -> `look`, `t-u-r-r-n` -> `turn`), `Shift+Enter` / `Shift+Tab` preservation, and case-matching macros (`ko` -> `không`, `Ko` -> `Không`, `KO` -> `KHÔNG`).
+- **Smart per-window profiles (Niri)**: Automatically remembers `VI` / `EN` per window. Defaults terminals, IDEs, and games to English (`Auto-English`), protects browser address bars (`Browser-Safe`), and keeps chat/document apps in Vietnamese (`Standard VI`).
+- **Customizable Vi-En hotkey**: Switch with modifier-only taps (`Ctrl+Shift`, `Alt+Shift`, `Ctrl+Alt`, `Super+Shift`) or swallowed shortcuts (`Alt+Z`, `Ctrl+Space`, ``Alt+` ``, `F12`). Record any shortcut directly in Settings, with automatic Niri `config.kdl` conflict warnings.
+- **Native desktop companions**: Lightweight Rust system tray (`ksni`, ~7 MB RAM) with left-click toggle and right-click quick settings, plus an on-demand GTK4/libadwaita Settings app following [DESIGN.md](DESIGN.md) (Light and Dark modes).
+
+---
+
+### Requirements
+
+- **Linux with Wayland**: Designed for **Niri** (`NIRI_SOCKET` enables per-window profiles and memory). Works on other Wayland compositors that support `zwp_virtual_keyboard_v1` in global mode.
+- **Rust 1.85+** (Rust 2024 edition) and `cargo` to compile the daemon and tray.
+- **Optional (Settings GUI only)**: `python3`, `PyGObject`, `GTK 4`, and `libadwaita 1.x`. The daemon and tray run purely in Rust without Python or GTK.
+- **Kernel access**: `/dev/uinput` and membership in the `input` group (configured in Step 4 below).
+
+---
+
+### Step-by-Step Installation
+
+#### 1. Install build tools and optional GUI packages
+
+Choose the command for your distribution:
+
+- **Fedora (42, 43, 44)**:
+  ```sh
+  sudo dnf install git rust cargo python3-gobject gtk4 libadwaita
+  ```
+- **Arch Linux / CachyOS**:
+  ```sh
+  sudo pacman -S git rust python-gobject gtk4 libadwaita
+  ```
+- **Ubuntu / Debian**:
+  ```sh
+  sudo apt install git build-essential python3-gi gir1.2-gtk-4.0 gir1.2-adw-1
+  ```
+  If your distro ships an older Rust compiler (< 1.85), install Rust 1.85+ via [rustup.rs](https://rustup.rs):
+  ```sh
+  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+  ```
+
+#### 2. Download the repository
+
+```sh
+git clone https://github.com/longme179/wayland-VINput.git
+cd wayland-VINput
+```
+
+#### 3. Build and install files
+
+Compile the release binary and install the daemon, tray, Settings GUI, app icon, and desktop entry into `~/.local`:
 
 ```sh
 cargo build --release
+
 install -Dm755 target/release/wayland-vinput ~/.local/bin/wayland-vinput
 install -Dm755 gui/wayland_vinput_gui.py ~/.local/share/wayland-vinput/gui/wayland_vinput_gui.py
 install -Dm644 gui/config_store.py ~/.local/share/wayland-vinput/gui/config_store.py
@@ -25,94 +75,119 @@ install -Dm644 packaging/wayland-vinput.desktop ~/.local/share/applications/wayl
 install -Dm644 packaging/wayland-vinput.svg ~/.local/share/icons/hicolor/scalable/apps/wayland-vinput.svg
 ```
 
-## Permissions and udev setup
+Make sure `~/.local/bin` is in your `$PATH` so you can run `wayland-vinput` from your terminal and app launcher.
 
-The daemon reads physical keyboards from `/dev/input/event*` and creates a virtual passthrough keyboard through `/dev/uinput`.
+#### 4. Set up keyboard and `uinput` permissions (one-time)
 
-Install the `udev` rule, reload `udev`, and add your user to the `input` group:
+The daemon needs permission to read `/dev/input/event*` and create a virtual passthrough keyboard on `/dev/uinput`:
 
 ```sh
 sudo install -Dm644 packaging/99-wayland-vinput.rules /etc/udev/rules.d/99-wayland-vinput.rules
+sudo modprobe uinput
 sudo udevadm control --reload-rules
 sudo udevadm trigger --sysname-match=uinput
 sudo usermod -aG input "$USER"
 ```
 
-Reboot after `usermod` so your `systemd --user` session manager picks up the `input` supplementary group.
+**Important: Reboot your computer once after running `usermod`.** Logging out and back in is often not enough because `systemd --user` keeps the old group list until a full reboot.
 
-## Systemd user services
+#### 5. Turn off other input methods and enable `wayland-vinput`
 
-Stop and disable `fcitx5.service` before starting `wayland-vinput.service` so the two input methods do not conflict:
+Install the systemd user services, disable conflicting IMEs (such as `fcitx5` or `ibus` if installed), and start both `wayland-vinput` services:
 
 ```sh
 install -Dm644 packaging/wayland-vinput.service ~/.config/systemd/user/wayland-vinput.service
 install -Dm644 packaging/wayland-vinput-tray.service ~/.config/systemd/user/wayland-vinput-tray.service
 systemctl --user daemon-reload
-systemctl --user disable --now fcitx5.service
+
+# Stop conflicting IME if you used fcitx5 before (skip if not installed)
+systemctl --user disable --now fcitx5.service 2>/dev/null || true
+
 systemctl --user enable --now wayland-vinput.service wayland-vinput-tray.service
 ```
 
-Follow daemon or tray logs with `journalctl`:
+Optional cleanup if you migrated from `fcitx5`: remove `XMODIFIERS="@im=fcitx"` from your Niri config or `~/.config/environment.d/` so newly launched apps do not try to talk to Fcitx5.
+
+#### 6. Verify it works
+
+Check that both services are running and the daemon responds over IPC:
 
 ```sh
-journalctl --user -u wayland-vinput.service -u wayland-vinput-tray.service -f
+systemctl --user is-active wayland-vinput.service wayland-vinput-tray.service
+wayland-vinput status
 ```
 
-## Configuration
+You should see `active` twice and a JSON status line like:
 
-By default, the daemon reads `$XDG_CONFIG_HOME/wayland-vinput/config.toml` (falling back to `~/.config/wayland-vinput/config.toml`). Pass `--config <path>` to `wayland-vinput daemon` to override it.
+```json
+{"enabled":true,"mode":"telex","profile":"standard-vi","app_id":"...","window_id":12,"restore_double_tone_undo":false,"browser_safe_strategy":"space-backspace","toggle_hotkey":"ctrl+shift"}
+```
 
-Copy `packaging/config.example.toml` or save from `wayland-vinput gui`:
+Open the Settings window anytime from your app launcher (**VINput Settings**), by right-clicking the tray icon (**Open Settings...**), or from a terminal:
+
+```sh
+wayland-vinput gui
+```
+
+---
+
+### Everyday Usage
+
+- **Toggle Vietnamese / English**: Tap and release **`Ctrl+Shift`** (default), or left-click the **`VI` / `EN`** badge in your system tray.
+- **Change the toggle hotkey**: Open **VINput Settings -> General -> Shortcuts**, click **Record...** to press any new shortcut (e.g. `Alt+Z`, `Ctrl+Space`, `Alt+Shift`, ``Alt+` ``, `F12`), or choose from **Presets**. Changes apply immediately and warn you if the shortcut conflicts with your Niri `config.kdl`.
+- **Emergency keyboard release**: Press **`Ctrl+Alt+Shift+Esc`** at any time to immediately ungrab all keyboards and stop the daemon. This safety shortcut cannot be overridden or suspended.
+- **Quick tray controls**: Right-click the tray icon to toggle VI/EN, switch the profile of the currently focused app, toggle Strict Telex Undo, open Settings, reload config, or restart the daemon.
+- **App profiles**:
+  - `Auto-English`: Starts in English for terminals, editors, and games (`kitty`, `foot`, `alacritty`, `code`, `steam_app_*`, etc.). You can still toggle to VI manually for that window.
+  - `Browser-Safe`: Prevents Chromium/Firefox omnibox autocomplete from eating diacritics.
+  - `Standard VI`: Always starts in Vietnamese Telex mode.
+  - Add any running app from **VINput Settings -> App Profiles -> Pick Window**.
+- **Macros (shorthand)**: Add pairs like `ko` -> `không` in **VINput Settings -> Macros**. Typing `ko `, `Ko `, or `KO ` automatically expands to `không `, `Không `, or `KHÔNG `.
+
+---
+
+### Configuration File
+
+Configuration lives at `~/.config/wayland-vinput/config.toml` (or `$XDG_CONFIG_HOME/wayland-vinput/config.toml`). You can edit it through `wayland-vinput gui` or copy the starter file:
 
 ```sh
 install -Dm644 packaging/config.example.toml ~/.config/wayland-vinput/config.toml
-```
-
-Supported fields:
-
-- `default_profile`: Fallback profile for unmatched windows (`standard-vi`, `browser-safe`, or `auto-en`). Default is `standard-vi`.
-- `browser_safe_strategy`: Replacement strategy in `browser-safe` windows (`space-backspace` or `shift-left`). Default is `space-backspace`.
-- `restore_double_tone_undo`: When `false` (default, Strict Telex Undo), explicit double-key tone undo keeps the undone literal (`t-u-r-r-n` -> `turn`, `t-e-s-s-t` -> `test`, `l-o-o-o-k` -> `look`). Set to `true` to restore doubled tone keys on invalid prefixes for English words such as `coffee`, `buffer`, and `issue`.
-- `toggle_hotkey`: Configurable Vietnamese/English toggle shortcut. Supports modifier-only tap-and-release chords of 2+ modifiers (`ctrl+shift`, `alt+shift`, `ctrl+alt`, `super+shift`), modifier+key swallowed chords (`alt+z`, `ctrl+space`, `ctrl+shift+space`, `alt+grave`, `super+space`), and standalone non-printing function/dedicated keys (`f1`..`f12`, `pause`, `scrolllock`, `insert`, `capslock`). Rejects bare printable keys and collisions with `ctrl+alt+shift+esc`. Default is `ctrl+shift`.
-- `[profiles]`: `auto_en`, `browser_safe`, and `standard_vi` lists of `app_id` patterns (case-insensitive, optional trailing `*` wildcard). Precedence is `standard_vi`, then `browser_safe`, then `auto_en`, then `default_profile`.
-- `[macros]`: ASCII triggers mapped to replacement strings expanded on word boundaries with automatic case preservation.
-
-Reload the configuration while the daemon runs:
-
-```sh
 wayland-vinput reload
 ```
 
-You can also run `systemctl --user reload wayland-vinput.service` or send `SIGHUP`.
+Key options in `config.toml`:
 
-## Hotkeys and typing behavior
+| Field | Default | What it does |
+| :--- | :--- | :--- |
+| `toggle_hotkey` | `"ctrl+shift"` | Vi-En toggle shortcut. Accepts 2+ modifier chords (`ctrl+shift`, `alt+shift`, `ctrl+alt`, `super+shift`), modifier+key chords (`alt+z`, `ctrl+space`, `ctrl+shift+space`, `alt+grave`), or standalone function/dedicated keys (`f1`..`f12`, `pause`, `scrolllock`, `insert`, `capslock`). |
+| `default_profile` | `"standard-vi"` | Fallback profile for apps not listed under `[profiles]` (`standard-vi`, `browser-safe`, or `auto-en`). |
+| `browser_safe_strategy` | `"space-backspace"` | Commit workaround for browser address bars (`space-backspace` or `shift-left`). |
+| `restore_double_tone_undo` | `false` | `false` (Strict Telex Undo) keeps explicit double-key undos (`t-u-r-r-n` -> `turn`, `l-o-o-o-k` -> `look`). Set to `true` to restore doubled letters on invalid prefixes (`coffee`, `buffer`, `issue`). |
+| `[profiles]` | Built-in lists | `standard_vi`, `browser_safe`, and `auto_en` lists of `app_id` patterns (case-insensitive, supports trailing `*` wildcard). Precedence: `standard_vi` -> `browser_safe` -> `auto_en` -> `default_profile`. |
+| `[macros]` | `{}` | Shorthand expansions triggered on word boundaries with automatic capitalization. |
 
-- **Configurable Vi-En toggle (`toggle_hotkey`, default `Ctrl+Shift`)**:
-  - **Modifier-only chords** (`Ctrl+Shift`, `Alt+Shift`, `Ctrl+Alt`, `Super+Shift`, etc.): Clean tap-and-release toggles the focused window between Vietnamese and English without swallowing modifier releases. Pressing another key or clicking a pointer button cancels the toggle.
-  - **Modifier+key & function-key chords** (`Alt+Z`, `Ctrl+Space`, ``Alt+` ``, `F12`, `Pause`, etc.): Exact modifier match triggers immediately on key press and swallows press, repeat, and release so no trigger character leaks into the active application.
-  - Hot-swappable live via `wayland-vinput gui` (**Record...** interactive capture or **Presets**) or IPC (`set_toggle_hotkey`).
-- `Ctrl+Alt+Shift+Escape`: Emergency ungrab. Releases all grabbed keyboards and exits immediately (cannot be overridden or suspended during shortcut recording).
-- `Shift+Enter` and `Shift+Tab`: Preserved while composing words in Vietnamese mode so chat apps insert newlines instead of submitting.
+---
 
-## IPC and CLI
+### CLI Commands & Bar / Quickshell IPC
 
-The daemon binds a `0600` Unix domain socket resolved in this order:
+#### CLI
 
-1. `WAYLAND_VINPUT_SOCKET` when set and non-empty.
-2. `$XDG_RUNTIME_DIR/wayland-vinput.sock` when `XDG_RUNTIME_DIR` is set and non-empty.
-3. `/tmp/wayland-vinput-<uid>.sock`.
-
-Pass `--socket <path>` to override the socket path.
-
-### JSONL protocol
-
-Every message is one UTF-8 JSON object terminated by `\n`. On connect, the daemon writes the current state event and broadcasts updates whenever mode, focus, profile, or settings change:
-
-```json
-{"enabled":true,"mode":"telex","profile":"browser-safe","app_id":"helium","window_id":12,"restore_double_tone_undo":false,"browser_safe_strategy":"space-backspace","toggle_hotkey":"ctrl+shift"}
+```sh
+wayland-vinput status              # Print current daemon state as JSON
+wayland-vinput toggle              # Toggle VI / EN on the focused window
+wayland-vinput on                  # Switch focused window to Vietnamese
+wayland-vinput off                 # Switch focused window to English
+wayland-vinput reload              # Reload config.toml without restarting
+wayland-vinput watch               # Stream live state JSONL events (for Quickshell / Waybar)
+wayland-vinput gui                 # Open GTK4/libadwaita Settings window
+wayland-vinput --simulate "nhungw" # Test Telex engine output offline
 ```
 
-Supported client commands:
+Pass `--socket <path>` to target a custom Unix socket (default: `$XDG_RUNTIME_DIR/wayland-vinput.sock`, override with `WAYLAND_VINPUT_SOCKET`).
+
+#### JSONL IPC commands
+
+Connect to `$XDG_RUNTIME_DIR/wayland-vinput.sock` (mode `0600`). The daemon immediately sends the current state line and broadcasts updates on every change. Supported client commands (one JSON object per line):
 
 ```json
 {"cmd":"toggle"}
@@ -125,27 +200,260 @@ Supported client commands:
 {"cmd":"set_hotkey_capture","active":true}
 ```
 
-Invalid commands or failed config writes return an error reply without stopping the daemon:
+---
 
-```json
-{"ok":false,"error":"failed to parse config TOML: ..."}
+### Troubleshooting
+
+- **Daemon fails to start or cannot grab keyboard**: Run `groups` and confirm `input` is listed. If you just ran `usermod -aG input "$USER"`, reboot once so `systemd --user` picks up the new group. Check logs with:
+  ```sh
+  journalctl --user -u wayland-vinput.service -u wayland-vinput-tray.service -n 50 --no-pager
+  ```
+- **Nothing happens when typing in a terminal or editor**: Terminals and IDEs (`kitty`, `alacritty`, `code`, etc.) belong to `Auto-English` by default. Tap `Ctrl+Shift` (or your configured hotkey) to switch that window to `VI`, or move its `app_id` in **VINput Settings -> App Profiles**.
+- **Shortcut does not trigger**: Check **VINput Settings -> General -> Shortcuts** for a Niri `config.kdl` conflict advisory, or pick another preset like `Alt+Z` or `Ctrl+Space`.
+- **Keyboard feels stuck**: Press `Ctrl+Alt+Shift+Esc` to immediately release all keyboards, then inspect `journalctl --user -u wayland-vinput.service`.
+
+---
+
+### Uninstall
+
+```sh
+systemctl --user disable --now wayland-vinput-tray.service wayland-vinput.service
+rm -f ~/.config/systemd/user/wayland-vinput.service ~/.config/systemd/user/wayland-vinput-tray.service
+systemctl --user daemon-reload
+rm -f ~/.local/bin/wayland-vinput ~/.local/share/applications/wayland-vinput.desktop ~/.local/share/icons/hicolor/scalable/apps/wayland-vinput.svg
+rm -rf ~/.local/share/wayland-vinput
+sudo rm -f /etc/udev/rules.d/99-wayland-vinput.rules
+sudo udevadm control --reload-rules
 ```
 
-### CLI subcommands
+Optional: remove your personal settings with `rm -rf ~/.config/wayland-vinput`.
 
-- `wayland-vinput daemon [--config <path>] [--socket <path>]` runs the core input daemon.
-- `wayland-vinput tray [--socket <path>]` runs the `StatusNotifierItem` + `DBusMenu` tray icon.
-- `wayland-vinput gui [--socket <path>]` opens the GTK4/libadwaita settings window.
-- `wayland-vinput status [--socket <path>]` prints the current state JSONL line and exits.
-- `wayland-vinput toggle | on | off [--socket <path>]` updates the focused window mode.
-- `wayland-vinput reload [--socket <path>]` reloads `config.toml`.
-- `wayland-vinput watch [--socket <path>]` streams state events continuously for Quickshell or bar integrations.
-- `wayland-vinput --simulate <keystrokes>` prints step-by-step Telex engine diffs without grabbing hardware.
-
-## Verification
-
-Run the Rust and Python test suites:
+### Development & Testing
 
 ```sh
 ./scripts/check.sh
 ```
+
+Visual design guidelines for the GTK4/libadwaita GUI and tray icon are documented in [DESIGN.md](DESIGN.md).
+
+---
+
+## Tiếng Việt
+
+### `wayland-vinput` là gì?
+
+Gõ tiếng Việt trên Wayland (đặc biệt trên các trình duyệt nhân Chromium/Helium và app Electron) rất hay gặp tình trạng mất dấu, nhảy chữ trên thanh địa chỉ, hoặc phải kéo theo cả hệ thống IME cồng kềnh. `wayland-vinput` (tên hiển thị **VINput**) giải quyết vấn đề này bằng kiến trúc gọn nhẹ viết bằng Rust:
+
+- **Gõ mượt và siêu nhẹ**: Đọc bàn phím trực tiếp qua `evdev`, chuyển thẳng phím tiếng Anh qua `uinput` và gõ chữ tiếng Việt qua `zwp_virtual_keyboard_v1` bằng bảng phím XKB tĩnh (~5 MB RAM, chạy 1 luồng duy nhất).
+- **Bộ gõ Telex chuẩn xác**: Bỏ dấu kiểu mới (`hoà`, `uý`, `tưởng`), từ điển 14.438 âm tiết tiếng Việt, tự khôi phục từ tiếng Anh chuẩn xác, hỗ trợ hoàn tác dấu ngay khi đang gõ (`l-o-o-o-k` -> `look`, `t-u-r-r-n` -> `turn`), giữ nguyên `Shift+Enter` / `Shift+Tab` để xuống dòng trong app chat, và hỗ trợ gõ tắt tự giữ chữ hoa (`ko` -> `không`, `Ko` -> `Không`, `KO` -> `KHÔNG`).
+- **Tự nhận diện ứng dụng theo cửa sổ (Niri)**: Nhớ riêng trạng thái `VI` / `EN` cho từng cửa sổ. Tự động chuyển sang tiếng Anh khi vào terminal, trình code hay game (`Auto-English`), chống nhảy chữ trên thanh địa chỉ trình duyệt (`Browser-Safe`), và bật sẵn tiếng Việt cho các ứng dụng nhắn tin/soạn thảo (`Standard VI`).
+- **Tự do đổi phím tắt chuyển VI-EN**: Hỗ trợ cả kiểu bấm thả phím bổ trợ (`Ctrl+Shift`, `Alt+Shift`, `Ctrl+Alt`, `Super+Shift`) lẫn tổ hợp phím nhấn không làm rò ký tự (`Alt+Z`, `Ctrl+Space`, ``Alt+` ``, `F12`). Có thể ghi phím trực tiếp trong cài đặt kèm cảnh báo nếu bị trùng phím tắt với `config.kdl` của Niri.
+- **Khay hệ thống và giao diện cài đặt gọn gàng**: Icon khay hệ thống viết bằng Rust (`ksni`, ~7 MB RAM) hỗ trợ click chuột trái để đổi nhanh VI/EN và chuột phải mở menu cài đặt nhanh, đi kèm cửa sổ cài đặt GTK4/libadwaita thiết kế sạch theo chuẩn [DESIGN.md](DESIGN.md) (tự đổi Dark / Light mode theo máy).
+
+---
+
+### Yêu cầu hệ thống
+
+- **Linux chạy Wayland**: Tối ưu cho **Niri** (dùng `NIRI_SOCKET` để tự nhận diện từng cửa sổ). Vẫn chạy được ở chế độ toàn cục trên các compositor Wayland khác có hỗ trợ `zwp_virtual_keyboard_v1`.
+- **Rust 1.85+** (edition 2024) và `cargo` để biên dịch từ mã nguồn.
+- **Tùy chọn (chỉ cần nếu dùng giao diện cài đặt GUI)**: `python3`, `PyGObject`, `GTK 4`, và `libadwaita 1.x`. Phần daemon gõ phím và icon tray chạy thuần Rust, không cần Python hay GTK.
+- **Quyền truy cập bàn phím**: Module kernel `uinput` và tài khoản thuộc nhóm `input` (có hướng dẫn cụ thể ở Bước 4).
+
+---
+
+### Hướng dẫn tải xuống và cài đặt từng bước
+
+#### Bước 1: Cài các gói cần thiết
+
+Chọn lệnh tương ứng với bản phân phối Linux bạn đang dùng:
+
+- **Fedora (42, 43, 44)**:
+  ```sh
+  sudo dnf install git rust cargo python3-gobject gtk4 libadwaita
+  ```
+- **Arch Linux / CachyOS**:
+  ```sh
+  sudo pacman -S git rust python-gobject gtk4 libadwaita
+  ```
+- **Ubuntu / Debian**:
+  ```sh
+  sudo apt install git build-essential python3-gi gir1.2-gtk-4.0 gir1.2-adw-1
+  ```
+  Nếu bản Ubuntu/Debian của bạn có `rustc` cũ hơn 1.85, hãy cài Rust mới nhất qua [rustup.rs](https://rustup.rs):
+  ```sh
+  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+  ```
+
+#### Bước 2: Tải mã nguồn về máy
+
+```sh
+git clone https://github.com/longme179/wayland-VINput.git
+cd wayland-VINput
+```
+
+#### Bước 3: Biên dịch và cài vào thư mục người dùng (`~/.local`)
+
+```sh
+cargo build --release
+
+install -Dm755 target/release/wayland-vinput ~/.local/bin/wayland-vinput
+install -Dm755 gui/wayland_vinput_gui.py ~/.local/share/wayland-vinput/gui/wayland_vinput_gui.py
+install -Dm644 gui/config_store.py ~/.local/share/wayland-vinput/gui/config_store.py
+install -Dm644 gui/ipc_client.py ~/.local/share/wayland-vinput/gui/ipc_client.py
+install -Dm644 gui/style.css ~/.local/share/wayland-vinput/gui/style.css
+install -Dm644 packaging/wayland-vinput.desktop ~/.local/share/applications/wayland-vinput.desktop
+install -Dm644 packaging/wayland-vinput.svg ~/.local/share/icons/hicolor/scalable/apps/wayland-vinput.svg
+```
+
+Đảm bảo thư mục `~/.local/bin` nằm trong biến `$PATH` để bạn có thể chạy lệnh `wayland-vinput` và mở **VINput Settings** từ app launcher.
+
+#### Bước 4: Cấp quyền đọc bàn phím và tạo phím ảo (chỉ làm một lần)
+
+```sh
+sudo install -Dm644 packaging/99-wayland-vinput.rules /etc/udev/rules.d/99-wayland-vinput.rules
+sudo modprobe uinput
+sudo udevadm control --reload-rules
+sudo udevadm trigger --sysname-match=uinput
+sudo usermod -aG input "$USER"
+```
+
+**Lưu ý quan trọng: Hãy khởi động lại máy (reboot) một lần sau lệnh `usermod`.** Chỉ đăng xuất rồi đăng nhập lại thường không đủ vì `systemd --user` vẫn giữ danh sách nhóm quyền cũ cho đến khi khởi động lại.
+
+#### Bước 5: Tắt bộ gõ cũ và bật `wayland-vinput` tự chạy cùng hệ thống
+
+```sh
+install -Dm644 packaging/wayland-vinput.service ~/.config/systemd/user/wayland-vinput.service
+install -Dm644 packaging/wayland-vinput-tray.service ~/.config/systemd/user/wayland-vinput-tray.service
+systemctl --user daemon-reload
+
+# Tắt fcitx5 nếu trước đó bạn đang dùng để tránh xung đột bộ gõ
+systemctl --user disable --now fcitx5.service 2>/dev/null || true
+
+systemctl --user enable --now wayland-vinput.service wayland-vinput-tray.service
+```
+
+Nếu trước đây bạn có khai báo `XMODIFIERS="@im=fcitx"` trong cấu hình Niri hoặc `~/.config/environment.d/`, bạn có thể xóa dòng đó đi cho sạch hệ thống.
+
+#### Bước 6: Kiểm tra và bắt đầu gõ
+
+Chạy hai lệnh sau để xác nhận cả bộ gõ và icon khay hệ thống đều đã sẵn sàng:
+
+```sh
+systemctl --user is-active wayland-vinput.service wayland-vinput-tray.service
+wayland-vinput status
+```
+
+Nếu thấy hai dòng `active` kèm một dòng JSON trạng thái (`"toggle_hotkey":"ctrl+shift"`) là bạn đã cài thành công.
+
+Để mở giao diện cài đặt bất cứ lúc nào, tìm **VINput Settings** trong app launcher, chuột phải vào icon trên khay hệ thống rồi chọn **Open Settings...**, hoặc chạy:
+
+```sh
+wayland-vinput gui
+```
+
+---
+
+### Hướng dẫn sử dụng hằng ngày
+
+- **Chuyển nhanh tiếng Việt / tiếng Anh**: Bấm rồi thả tổ hợp **`Ctrl+Shift`** (mặc định), hoặc bấm chuột trái vào biểu tượng **`VI` / `EN`** trên khay hệ thống.
+- **Đổi phím tắt theo thói quen của bạn**: Mở **VINput Settings -> General -> Shortcuts**, bấm **Record...** rồi nhấn tổ hợp muốn dùng (ví dụ `Alt+Z` kiểu EVKey/UniKey, `Ctrl+Space`, `Alt+Shift`, ``Alt+` ``, `F12`), hoặc chọn nhanh trong **Presets**. Phím tắt có hiệu lực ngay lập tức và sẽ báo nhẹ nếu trùng với phím tắt sẵn có trong `config.kdl` của Niri.
+- **Phím thoát khẩn cấp nhả bàn phím**: Luôn có tổ hợp an toàn **`Ctrl+Alt+Shift+Esc`** để nhả toàn bộ bàn phím và dừng daemon ngay lập tức nếu gặp sự cố. Tổ hợp này không thể bị ghi đè.
+- **Cài đặt nhanh bằng chuột phải trên Tray**: Chuột phải vào icon `VI` / `EN` để bật/tắt tiếng Việt, đổi profile cho đúng cửa sổ đang mở, bật/tắt Strict Telex Undo, mở Settings, tải lại cấu hình hoặc khởi động lại daemon.
+- **Phân loại ứng dụng thông minh (App Profiles)**:
+  - `Auto-English`: Tự chuyển sang tiếng Anh khi vào terminal, IDE hoặc game (`kitty`, `foot`, `alacritty`, `code`, `steam_app_*`...). Khi cần gõ tiếng Việt ngay trong cửa sổ đó, bạn chỉ cần bấm phím tắt chuyển sang `VI`.
+  - `Browser-Safe`: Dùng cơ chế gõ an toàn cho trình duyệt (Helium, Chrome, Chromium, Firefox, Zen...) để thanh địa chỉ và gợi ý tìm kiếm không làm hỏng dấu.
+  - `Standard VI`: Luôn mở sẵn tiếng Việt (phù hợp cho Telegram, ứng dụng ghi chú, soạn thảo).
+  - Bạn có thể thêm nhanh bất kỳ ứng dụng nào đang mở bằng nút **Pick Window** trong mục **App Profiles**.
+- **Từ gõ tắt (Macros)**: Thêm các cặp viết tắt như `ko` -> `không` trong mục **Macros**. Bộ gõ tự động giữ đúng kiểu chữ hoa khi bạn gõ `ko `, `Ko `, hay `KO `.
+
+---
+
+### Tệp cấu hình (`config.toml`)
+
+Cấu hình cá nhân được lưu tại `~/.config/wayland-vinput/config.toml` (hoặc `$XDG_CONFIG_HOME/wayland-vinput/config.toml`). Mọi thao tác trong `wayland-vinput gui` đều tự lưu và áp dụng ngay. Nếu thích chỉnh tay, bạn có thể chép file mẫu:
+
+```sh
+install -Dm644 packaging/config.example.toml ~/.config/wayland-vinput/config.toml
+wayland-vinput reload
+```
+
+Các tùy chọn chính:
+
+| Khóa cấu hình | Mặc định | Ý nghĩa |
+| :--- | :--- | :--- |
+| `toggle_hotkey` | `"ctrl+shift"` | Phím tắt chuyển VI-EN. Hỗ trợ tổ hợp từ 2 phím bổ trợ (`ctrl+shift`, `alt+shift`, `ctrl+alt`, `super+shift`), tổ hợp bổ trợ + phím (`alt+z`, `ctrl+space`, `ctrl+shift+space`, `alt+grave`), hoặc phím chức năng đơn (`f1`..`f12`, `pause`, `scrolllock`, `insert`, `capslock`). |
+| `default_profile` | `"standard-vi"` | Profile áp dụng cho ứng dụng chưa có trong `[profiles]` (`standard-vi`, `browser-safe`, hoặc `auto-en`). |
+| `browser_safe_strategy` | `"space-backspace"` | Cơ chế xử lý thanh địa chỉ trình duyệt (`space-backspace` hoặc `shift-left`). |
+| `restore_double_tone_undo` | `false` | `false` (Strict Telex Undo) giữ đúng kết quả khi bạn chủ động gõ đúp để bỏ dấu (`t-u-r-r-n` -> `turn`, `l-o-o-o-k` -> `look`). Đổi thành `true` nếu muốn ưu tiên khôi phục chữ đúp cho các từ tiếng Anh như `coffee`, `buffer`, `issue`. |
+| `[profiles]` | Danh sách mặc định | 3 danh sách `standard_vi`, `browser_safe`, `auto_en` khớp theo `app_id` (không phân biệt hoa/thường, hỗ trợ dấu `*` ở cuối). Thứ tự ưu tiên: `standard_vi` -> `browser_safe` -> `auto_en` -> `default_profile`. |
+| `[macros]` | `{}` | Bảng từ gõ tắt, mở rộng khi gõ khoảng trắng hoặc dấu câu và tự đồng bộ chữ hoa/thường. |
+
+---
+
+### Lệnh dòng lệnh (CLI) và tích hợp thanh trạng thái (Quickshell / Waybar)
+
+#### Các lệnh CLI thường dùng
+
+```sh
+wayland-vinput status              # Xem trạng thái hiện tại dưới dạng JSON
+wayland-vinput toggle              # Đảo VI / EN cho cửa sổ đang mở
+wayland-vinput on                  # Bật tiếng Việt cho cửa sổ đang mở
+wayland-vinput off                 # Chuyển sang tiếng Anh cho cửa sổ đang mở
+wayland-vinput reload              # Tải lại config.toml không cần khởi động lại daemon
+wayland-vinput watch               # Theo dõi luồng sự kiện JSONL liên tục (dùng cho Quickshell / Waybar)
+wayland-vinput gui                 # Mở cửa sổ cài đặt
+wayland-vinput --simulate "nhungw" # Chạy thử bộ gõ Telex ngay trong terminal
+```
+
+Thêm `--socket <đường_dẫn>` nếu muốn trỏ tới Unix socket khác (mặc định: `$XDG_RUNTIME_DIR/wayland-vinput.sock`, hoặc biến môi trường `WAYLAND_VINPUT_SOCKET`).
+
+#### Giao thức IPC JSONL
+
+Daemon mở Unix socket quyền `0600` tại `$XDG_RUNTIME_DIR/wayland-vinput.sock`. Ngay khi kết nối, daemon gửi 1 dòng JSON trạng thái hiện tại và tự phát sóng mỗi khi đổi chế độ, đổi cửa sổ hoặc đổi cấu hình. Các lệnh client hỗ trợ (mỗi dòng 1 object JSON):
+
+```json
+{"cmd":"toggle"}
+{"cmd":"set_enabled","enabled":true}
+{"cmd":"get_state"}
+{"cmd":"reload_config"}
+{"cmd":"set_app_profile","app_id":"helium","profile":"browser-safe","persist":true}
+{"cmd":"set_restore_double_tone_undo","enabled":false,"persist":true}
+{"cmd":"set_toggle_hotkey","hotkey":"alt+z","persist":true}
+{"cmd":"set_hotkey_capture","active":true}
+```
+
+---
+
+### Khắc phục nhanh sự cố thường gặp
+
+- **Service báo lỗi hoặc không bắt được bàn phím**: Chạy lệnh `groups` xem đã có chữ `input` chưa. Nếu bạn vừa chạy `usermod -aG input "$USER"` ở Bước 4 thì cần **khởi động lại máy một lần**. Xem nhật ký chi tiết bằng:
+  ```sh
+  journalctl --user -u wayland-vinput.service -u wayland-vinput-tray.service -n 50 --no-pager
+  ```
+- **Gõ trong terminal hoặc VS Code không ra tiếng Việt**: Các ứng dụng terminal và trình soạn thảo mặc định nằm trong nhóm `Auto-English` để tránh gõ nhầm dấu khi viết lệnh/code. Bạn chỉ cần bấm `Ctrl+Shift` (hoặc phím tắt đã chọn) để bật `VI` tạm thời, hoặc chuyển ứng dụng đó sang nhóm khác trong **App Profiles**.
+- **Bấm phím tắt mới không ăn**: Mở **VINput Settings -> General -> Shortcuts** để xem cảnh báo nếu tổ hợp đang bị Niri chiếm trước trong `config.kdl`, hoặc thử các preset phổ biến như `Alt+Z` và `Ctrl+Space`.
+- **Bàn phím có cảm giác bị kẹt**: Bấm ngay `Ctrl+Alt+Shift+Esc` để nhả toàn bộ bàn phím và thoát daemon an toàn, sau đó kiểm tra log bằng `journalctl`.
+
+---
+
+### Gỡ cài đặt hoàn toàn
+
+```sh
+systemctl --user disable --now wayland-vinput-tray.service wayland-vinput.service
+rm -f ~/.config/systemd/user/wayland-vinput.service ~/.config/systemd/user/wayland-vinput-tray.service
+systemctl --user daemon-reload
+rm -f ~/.local/bin/wayland-vinput ~/.local/share/applications/wayland-vinput.desktop ~/.local/share/icons/hicolor/scalable/apps/wayland-vinput.svg
+rm -rf ~/.local/share/wayland-vinput
+sudo rm -f /etc/udev/rules.d/99-wayland-vinput.rules
+sudo udevadm control --reload-rules
+```
+
+Nếu muốn xóa luôn cấu hình cá nhân, chạy thêm `rm -rf ~/.config/wayland-vinput`.
+
+### Phát triển và chạy bộ kiểm thử
+
+```sh
+./scripts/check.sh
+```
+
+Quy chuẩn thiết kế giao diện GTK4/libadwaita và tray được ghi rõ tại [DESIGN.md](DESIGN.md).
