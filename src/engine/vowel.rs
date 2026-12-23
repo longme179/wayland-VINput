@@ -144,6 +144,10 @@ impl Tone {
             _ => Self::None,
         }
     }
+
+    pub const fn is_allowed_on_stop_coda(self) -> bool {
+        !matches!(self, Self::Huyen | Self::Hoi | Self::Nga)
+    }
 }
 
 struct VowelRow {

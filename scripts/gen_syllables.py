@@ -165,7 +165,7 @@ SPARSE_RIME_GROUPS: list[tuple[list[str], list[str], tuple[int, ...]]] = [
     (["kh"], ["uya", "uyu"], SIX_TONES),
     (["b"], ["uyt"], STOP_TONES),
     (["t"], ["uyp"], STOP_TONES),
-    (["h", "th"], ["uơ"], SIX_TONES),
+    (["h", "kh", "th"], ["uơ"], SIX_TONES),
 ]
 
 LOANWORDS = [
@@ -185,7 +185,7 @@ EXCLUDED_SYLLABLES = {
     "bim", "him", "mim", "nim", "vim",
     "dến", "tến", "thoé", "hoé", "vể", "mể", "mảo", "hảm", "tón",
     "nỏm", "rếu", "soả", "soà", "soẻ", "tãi", "tẻm", "thỏn", "toẻ", "tỏn",
-    "ửa", "ữa", "ưởm", "ưởn", "ưởng",
+    "ửa", "ữa", "ưởm", "ưởn", "ưởng", "ây",
 }
 
 
@@ -310,7 +310,7 @@ REQUIRED_VIETNAMESE = [
     "xin", "chào", "không", "phải", "trường", "đường", "nước", "bước", "cười", "mười",
     "nghỉ", "lý", "mỹ", "tỷ", "vỹ", "hy",
     "ghế", "ghi", "ghét", "ghềnh", "kẻng", "xẻng", "béc", "khẹc",
-    "doanh", "doạ", "doãn", "đoá", "đoàn", "noãn", "goá", "thuở", "huơ",
+    "doanh", "doạ", "doãn", "đoá", "đoàn", "noãn", "goá", "thuở", "huơ", "khuơ",
     "khoẻ", "khoét", "nhoè", "nhoẻn", "choè", "toẹt", "xoẹt", "oằn", "xoắn", "thoắt",
     "vàng", "bắt", "sắp", "sắt", "răng", "rắn", "phở", "chợ", "trời", "mới",
     "tối", "nổi", "đội", "câu", "đầu", "thầy", "giấy", "nếu", "đều", "kêu",
@@ -330,7 +330,7 @@ FORBIDDEN_COLLISIONS = [
     "dóe", "doé", "nư", "să", "ră", "cáe", "báe", "úe", "ué", "uẻ", "ưin",
     "gô", "sê", "sêm", "sý", "pát", "pót", "pải", "pể", "pổ",
     "kêp", "lôp", "rôt", "bôt", "mêt", "dêp", "cảt", "sỏt", "tẽt",
-    "tươ", "sươ", "đươ", "sưởn", "tuo", "tie", "vie", "hoàa",
+    "tươ", "sươ", "đươ", "sưởn", "tuo", "tie", "vie", "hoàa", "ây",
 ]
 
 

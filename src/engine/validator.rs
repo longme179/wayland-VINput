@@ -560,9 +560,7 @@ impl Coda {
 
     const fn allows_tone(self, tone: Tone) -> bool {
         match self {
-            Self::C | Self::Ch | Self::P | Self::T => {
-                !matches!(tone, Tone::Huyen | Tone::Hoi | Tone::Nga)
-            }
+            Self::C | Self::Ch | Self::P | Self::T => tone.is_allowed_on_stop_coda(),
             Self::M | Self::N | Self::Ng | Self::Nh => true,
         }
     }

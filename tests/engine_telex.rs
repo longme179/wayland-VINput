@@ -3,7 +3,7 @@ use std::time::Instant;
 
 use wayland_vinput::engine::validator::{is_valid_syllable, is_valid_vi_prefix, syllable_count};
 use wayland_vinput::engine::vowel::{
-    Letter, Tone, compose_vowel, decompose_vowel, find_tone_target,
+    BaseVowel, Letter, Tone, VowelShape, compose_vowel, decompose_vowel, find_tone_target,
 };
 use wayland_vinput::engine::{
     BackspaceOutcome, MacroTable, TelexEngine, TextDiff, compute_minimal_diff,
@@ -1274,6 +1274,357 @@ fn backspace_repositions_tone_and_stays_in_sync() {
         })
     );
     assert_eq!(screen, "tử");
+}
+
+#[test]
+fn uo_horn_shape_replacement_and_stop_coda_tone_correction() {
+    let uo_and_boundary_cases = [
+        ("thuowr", "thuở"),
+        ("thuorw", "thuở"),
+        ("huow", "huơ"),
+        ("khuow", "khuơ"),
+        ("quow", "quơ"),
+        ("thuowng", "thương"),
+        ("tuowngr", "tưởng"),
+        ("nguowif", "người"),
+        ("huowu", "hươu"),
+        ("dduowcj", "được"),
+        ("muownj", "mượn"),
+        ("uowwk", "uowk"),
+    ];
+    for (keys, expected) in uo_and_boundary_cases {
+        assert_eq!(type_word(keys), expected, "mid-word keys={keys:?}");
+        assert_eq!(
+            type_word(&format!("{keys} ")),
+            format!("{expected} "),
+            "boundary keys={keys:?}"
+        );
+    }
+    assert_eq!(type_word("two "), "two ");
+
+    let mut step_engine = TelexEngine::new(MacroTable::new());
+    let mut step_screen = String::new();
+    let tuwongr_steps = [
+        ('t', 0usize, "t", "t"),
+        ('u', 0, "u", "tu"),
+        ('w', 1, "ư", "tư"),
+        ('o', 0, "ơ", "tươ"),
+        ('n', 0, "n", "tươn"),
+        ('g', 0, "g", "tương"),
+        ('r', 3, "ởng", "tưởng"),
+    ];
+    for (ch, expected_bs, expected_text, expected_screen) in tuwongr_steps {
+        let diff = step_engine.feed_char(ch);
+        assert_eq!(
+            diff,
+            TextDiff {
+                backspaces: expected_bs,
+                text: expected_text.to_string(),
+            },
+            "tuwongr step diff mismatch at {ch:?}"
+        );
+        apply_diff(&mut step_screen, &diff);
+        assert_eq!(step_screen, expected_screen);
+    }
+
+    let mut bs_engine = TelexEngine::new(MacroTable::new());
+    let (mut bs_screen, _) = simulate_type(&mut bs_engine, "thuowng");
+    assert_eq!(bs_screen, "thương");
+    for expected in ["thươn", "thươ", "thư"] {
+        assert_eq!(
+            simulate_backspace(&mut bs_engine, &mut bs_screen),
+            BackspaceOutcome::PassThrough
+        );
+        assert_eq!(bs_screen, expected);
+    }
+
+    let shape_replacement_mid = [
+        ("towo", "tô"),
+        ("toow", "tơ"),
+        ("caaw", "că"),
+        ("cawa", "câ"),
+        ("muownos", "muốn"),
+        ("muoonw", "mươn"),
+        ("muoown", "mươn"),
+        ("tooiw", "tơi"),
+    ];
+    for (keys, expected) in shape_replacement_mid {
+        assert_eq!(type_word(keys), expected, "shape replacement keys={keys:?}");
+    }
+    let shape_replacement_boundary = [
+        ("towo ", "tô "),
+        ("toow ", "tơ "),
+        ("caawn ", "căn "),
+        ("cawan ", "cân "),
+        ("muownos ", "muốn "),
+        ("muoonw ", "mươn "),
+        ("muoown ", "mươn "),
+        ("tooiw ", "tơi "),
+    ];
+    for (keys, expected) in shape_replacement_boundary {
+        assert_eq!(type_word(keys), expected, "shape boundary keys={keys:?}");
+    }
+
+    let shape_english_safe = ["away", "awake", "award", "aware", "await", "wood", "wow"];
+    for word in shape_english_safe {
+        let input = format!("{word} ");
+        assert_eq!(type_word(&input), input, "English safety failed for {word:?}");
+        assert_eq!(
+            type_word_with_restore(&input, true),
+            input,
+            "English safety (restore=true) failed for {word:?}"
+        );
+    }
+
+    let stop_coda_correction_cases = [
+        ("vieetfs", "viết"),
+        ("vieetfj", "việt"),
+        ("batfs", "bát"),
+        ("bacfs", "bác"),
+        ("bapfs", "báp"),
+        ("bachfs", "bách"),
+    ];
+    for (keys, expected) in stop_coda_correction_cases {
+        assert_eq!(type_word(keys), expected, "stop-coda mid keys={keys:?}");
+        assert_eq!(
+            type_word(&format!("{keys} ")),
+            format!("{expected} "),
+            "stop-coda boundary keys={keys:?}"
+        );
+    }
+    assert_eq!(type_word("batfz"), "bat");
+    assert_eq!(type_word("batfzs "), "bát ");
+    assert_eq!(type_word("batf "), "batf ");
+    assert_eq!(type_word("batff "), "batf ");
+
+    let stop_coda_english_safe = [
+        "carts", "darts", "sorts", "parts", "hurts", "marts", "tarts", "catfish", "hotfix",
+        "matrix", "petrol", "metres",
+    ];
+    for word in stop_coda_english_safe {
+        let input = format!("{word} ");
+        assert_eq!(
+            type_word(&input),
+            input,
+            "stop-coda English safety failed for {word:?}"
+        );
+        assert_eq!(
+            type_word_with_restore(&input, true),
+            input,
+            "stop-coda English safety (restore=true) failed for {word:?}"
+        );
+    }
+}
+
+struct TelexParts {
+    has_d_stroke: bool,
+    base: Vec<char>,
+    shapes: Vec<(usize, char)>,
+    literal_oo_second: Option<usize>,
+    tone: Option<char>,
+    first_vowel_idx: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TelexOrder {
+    Immediate,
+    MarksAtEnd,
+    DLast,
+    DAfterFirstVowel,
+    ToneBeforeShape,
+    ToneAfterFirstVowel,
+}
+
+fn tone_to_telex(tone: Tone) -> Option<char> {
+    match tone {
+        Tone::None => None,
+        Tone::Sac => Some('s'),
+        Tone::Huyen => Some('f'),
+        Tone::Hoi => Some('r'),
+        Tone::Nga => Some('x'),
+        Tone::Nang => Some('j'),
+    }
+}
+
+fn parse_telex_parts(word: &str) -> TelexParts {
+    let mut has_d_stroke = false;
+    let mut base = Vec::new();
+    let mut shapes: Vec<(usize, char)> = Vec::new();
+    let mut literal_oo_second = None;
+    let mut tone_key = None;
+    let mut first_vowel_idx = None;
+    let mut prev_vowel: Option<(BaseVowel, VowelShape)> = None;
+
+    for (idx, ch) in word.chars().enumerate() {
+        if ch == 'đ' {
+            has_d_stroke = true;
+            base.push('d');
+            prev_vowel = None;
+        } else if let Some((bv, shape, tone, _)) = decompose_vowel(ch) {
+            base.push(bv.as_ascii());
+            if first_vowel_idx.is_none() {
+                first_vowel_idx = Some(idx);
+            }
+            if let Some(t) = tone_to_telex(tone) {
+                tone_key = Some(t);
+            }
+            if prev_vowel == Some((BaseVowel::O, VowelShape::Plain))
+                && bv == BaseVowel::O
+                && shape == VowelShape::Plain
+            {
+                literal_oo_second = Some(idx);
+            }
+            if prev_vowel == Some((BaseVowel::U, VowelShape::Horn))
+                && bv == BaseVowel::O
+                && shape == VowelShape::Horn
+            {
+                if let Some(last) = shapes.last_mut() {
+                    *last = (idx, 'w');
+                }
+            } else {
+                match shape {
+                    VowelShape::Plain => {}
+                    VowelShape::Circumflex => shapes.push((idx, bv.as_ascii())),
+                    VowelShape::Breve | VowelShape::Horn => shapes.push((idx, 'w')),
+                }
+            }
+            prev_vowel = Some((bv, shape));
+        } else {
+            base.push(ch);
+            prev_vowel = None;
+        }
+    }
+
+    TelexParts {
+        has_d_stroke,
+        base,
+        shapes,
+        literal_oo_second,
+        tone: tone_key,
+        first_vowel_idx: first_vowel_idx.expect("dictionary syllable must contain a vowel"),
+    }
+}
+
+fn shape_mark_at(parts: &TelexParts, idx: usize) -> Option<char> {
+    parts
+        .shapes
+        .iter()
+        .find_map(|&(pos, mark)| (pos == idx).then_some(mark))
+}
+
+fn encode_telex_order(parts: &TelexParts, order: TelexOrder) -> String {
+    let mut out = String::with_capacity(parts.base.len() + 4);
+    let inline_d_pos = match order {
+        TelexOrder::DLast => None,
+        TelexOrder::DAfterFirstVowel => Some(parts.first_vowel_idx),
+        _ => Some(0),
+    };
+    let inline_shapes = matches!(
+        order,
+        TelexOrder::Immediate | TelexOrder::DAfterFirstVowel | TelexOrder::ToneAfterFirstVowel
+    );
+    let inline_tone = order == TelexOrder::ToneAfterFirstVowel;
+
+    for (i, &ch) in parts.base.iter().enumerate() {
+        out.push(ch);
+        if parts.literal_oo_second == Some(i) {
+            out.push('o');
+        }
+        if inline_d_pos == Some(i) && parts.has_d_stroke {
+            out.push('d');
+        }
+        if inline_tone
+            && i == parts.first_vowel_idx
+            && let Some(t) = parts.tone
+        {
+            out.push(t);
+        }
+        if inline_shapes && let Some(mark) = shape_mark_at(parts, i) {
+            out.push(mark);
+        }
+    }
+
+    if order == TelexOrder::ToneBeforeShape
+        && let Some(t) = parts.tone
+    {
+        out.push(t);
+    }
+    if !inline_shapes {
+        for &(_, mark) in &parts.shapes {
+            out.push(mark);
+        }
+    }
+    if !inline_tone
+        && order != TelexOrder::ToneBeforeShape
+        && let Some(t) = parts.tone
+    {
+        out.push(t);
+    }
+    if order == TelexOrder::DLast && parts.has_d_stroke {
+        out.push('d');
+    }
+    out
+}
+
+#[test]
+fn all_dictionary_syllables_pass_six_telex_orders() {
+    let raw_dict = include_str!("../data/vi_syllables.txt");
+    let all_words: Vec<&str> = raw_dict.lines().filter(|l| !l.is_empty()).collect();
+    assert_eq!(all_words.len(), syllable_count());
+
+    let uo_undo_midword_cases = [
+        ("huowrr", "huơr", "huowrr "),
+        ("thuowrr", "thuơr", "thuowrr "),
+        ("duowdd", "duơd", "duowdd "),
+        ("huowszz", "huơz", "huowsz "),
+    ];
+    for (keys, expected_midword, expected_committed) in uo_undo_midword_cases {
+        assert_eq!(
+            type_word(keys),
+            expected_midword,
+            "uơ undo mid-word must not promote u->ư for {keys:?}"
+        );
+        assert_eq!(
+            type_word(&format!("{keys} ")),
+            expected_committed,
+            "uơ undo committed mismatch for {keys:?}"
+        );
+    }
+
+    let orders = [
+        TelexOrder::Immediate,
+        TelexOrder::MarksAtEnd,
+        TelexOrder::DLast,
+        TelexOrder::DAfterFirstVowel,
+        TelexOrder::ToneBeforeShape,
+        TelexOrder::ToneAfterFirstVowel,
+    ];
+
+    let mut engine = TelexEngine::new(MacroTable::new());
+    let mut tested = 0usize;
+    let mut failures = Vec::new();
+
+    for word in &all_words {
+        let parts = parse_telex_parts(word);
+        let expected = format!("{word} ");
+        for order in orders {
+            engine.flush();
+            let keys = encode_telex_order(&parts, order);
+            let input = format!("{keys} ");
+            let (got, _) = simulate_type(&mut engine, &input);
+            tested += 1;
+            if got != expected && failures.len() < 40 {
+                failures.push((word.to_string(), order, keys, got));
+            }
+        }
+    }
+
+    assert_eq!(tested, all_words.len() * orders.len());
+    assert!(
+        failures.is_empty(),
+        "Telex 6-order dictionary failures ({} shown): {failures:?}",
+        failures.len()
+    );
 }
 
 #[test]

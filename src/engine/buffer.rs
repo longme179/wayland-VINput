@@ -34,6 +34,8 @@ pub struct WordBuffer {
     standalone_w_idx: Option<usize>,
     explicit_undo: bool,
     tone_replaced: bool,
+    shape_replaced: bool,
+    pending_stop_tone: bool,
     last_action: LastAction,
 }
 
@@ -62,6 +64,8 @@ impl WordBuffer {
             standalone_w_idx: None,
             explicit_undo: false,
             tone_replaced: false,
+            shape_replaced: false,
+            pending_stop_tone: false,
             last_action: LastAction::None,
         }
     }
@@ -76,6 +80,8 @@ impl WordBuffer {
         self.standalone_w_idx = None;
         self.explicit_undo = false;
         self.tone_replaced = false;
+        self.shape_replaced = false;
+        self.pending_stop_tone = false;
         self.last_action = LastAction::None;
     }
 
@@ -99,8 +105,13 @@ impl WordBuffer {
         self.explicit_undo
     }
 
+    pub fn has_pending_stop_tone(&self) -> bool {
+        self.pending_stop_tone
+    }
+
     pub fn push_char(&mut self, ch: char, restore_double_tone_undo: bool) -> bool {
         self.raw.push(ch);
+        self.pending_stop_tone = false;
         let upper = ch.is_ascii_uppercase();
         let lower = ch.to_ascii_lowercase();
 
@@ -129,6 +140,9 @@ impl WordBuffer {
             }
         };
 
+        if !self.explicit_undo {
+            self.normalize_uo_shape();
+        }
         self.apply_tone_placement();
         self.rebuild_rendered();
         transformed
@@ -138,6 +152,8 @@ impl WordBuffer {
         self.raw_locked = true;
         self.explicit_undo = false;
         self.tone_replaced = false;
+        self.shape_replaced = false;
+        self.pending_stop_tone = false;
         self.tone = Tone::None;
         self.standalone_w_idx = None;
         self.last_action = LastAction::None;
@@ -189,6 +205,7 @@ impl WordBuffer {
         }
         self.last_action = LastAction::None;
         self.explicit_undo = false;
+        self.pending_stop_tone = false;
         self.apply_tone_placement();
         self.rebuild_rendered();
     }
@@ -267,13 +284,11 @@ impl WordBuffer {
             return false;
         }
 
-        if let Some(idx) = self.find_vowel_index(target, VowelShape::Circumflex) {
-            if let LetterKind::Vowel { shape, .. } = &mut self.letters[idx].kind {
-                *shape = VowelShape::Plain;
-            }
+        if let Some(idx) = self.find_vowel_index(target, |s| s == VowelShape::Circumflex) {
+            self.set_vowel_shape(idx, VowelShape::Plain);
             self.append_literal(target.as_ascii(), upper);
             self.undone_keys |= undo_bit;
-            self.explicit_undo = prev == LastAction::Circumflex(target);
+            self.explicit_undo = prev == LastAction::Circumflex(target) && !self.shape_replaced;
             if self.explicit_undo {
                 self.raw.pop();
             }
@@ -281,12 +296,34 @@ impl WordBuffer {
             return true;
         }
 
-        if let Some(idx) = self.find_vowel_index(target, VowelShape::Plain)
-            && self.can_circumflex_at(idx, target)
+        if let Some(idx) = self.find_vowel_index(target, |shape| match target {
+            BaseVowel::A => matches!(shape, VowelShape::Plain | VowelShape::Breve),
+            BaseVowel::O => matches!(shape, VowelShape::Plain | VowelShape::Horn),
+            BaseVowel::E => shape == VowelShape::Plain,
+            _ => false,
+        }) && self.can_circumflex_at(idx, target)
         {
-            if let LetterKind::Vowel { shape, .. } = &mut self.letters[idx].kind {
-                *shape = VowelShape::Circumflex;
+            if matches!(
+                self.vowel_shape_at(idx),
+                VowelShape::Breve | VowelShape::Horn
+            ) {
+                self.shape_replaced = true;
             }
+            if target == BaseVowel::O
+                && idx > 0
+                && self.standalone_w_idx != Some(idx - 1)
+                && matches!(
+                    self.letters[idx - 1].kind,
+                    LetterKind::Vowel {
+                        base: BaseVowel::U,
+                        shape: VowelShape::Horn,
+                        ..
+                    }
+                )
+            {
+                self.set_vowel_shape(idx - 1, VowelShape::Plain);
+            }
+            self.set_vowel_shape(idx, VowelShape::Circumflex);
             self.last_action = LastAction::Circumflex(target);
             return true;
         }
@@ -361,20 +398,8 @@ impl WordBuffer {
         let Some(u_idx) = self.find_uo_pair() else {
             return false;
         };
-        let both_horn = matches!(
-            (self.letters[u_idx].kind, self.letters[u_idx + 1].kind),
-            (
-                LetterKind::Vowel {
-                    shape: VowelShape::Horn,
-                    ..
-                },
-                LetterKind::Vowel {
-                    shape: VowelShape::Horn,
-                    ..
-                }
-            )
-        );
-        if both_horn {
+        let o_shape = self.vowel_shape_at(u_idx + 1);
+        if o_shape == VowelShape::Horn {
             let was_standalone_w = self.standalone_w_idx == Some(u_idx);
             if was_standalone_w {
                 let orig_upper = self.letters[u_idx].upper;
@@ -386,13 +411,16 @@ impl WordBuffer {
             self.set_vowel_shape(u_idx + 1, VowelShape::Plain);
             self.append_literal('w', upper);
             self.undone_keys |= UNDO_W;
-            self.explicit_undo = prev == LastAction::WShape;
+            self.explicit_undo = prev == LastAction::WShape && !self.shape_replaced;
             if self.explicit_undo && !was_standalone_w {
                 self.raw.pop();
             }
             self.last_action = LastAction::None;
         } else {
-            self.set_vowel_shape(u_idx, VowelShape::Horn);
+            if o_shape == VowelShape::Circumflex {
+                self.shape_replaced = true;
+            }
+            self.set_vowel_shape(u_idx, VowelShape::Plain);
             self.set_vowel_shape(u_idx + 1, VowelShape::Horn);
             self.last_action = LastAction::WShape;
         }
@@ -433,7 +461,7 @@ impl WordBuffer {
         self.set_vowel_shape(idx, VowelShape::Plain);
         self.append_literal('w', upper);
         self.undone_keys |= UNDO_W;
-        self.explicit_undo = prev == LastAction::WShape;
+        self.explicit_undo = prev == LastAction::WShape && !self.shape_replaced;
         if self.explicit_undo {
             self.raw.pop();
         }
@@ -445,6 +473,9 @@ impl WordBuffer {
         let Some((idx, new_shape)) = self.find_w_shape_target() else {
             return false;
         };
+        if self.vowel_shape_at(idx) == VowelShape::Circumflex {
+            self.shape_replaced = true;
+        }
         self.set_vowel_shape(idx, new_shape);
         self.last_action = LastAction::WShape;
         true
@@ -489,7 +520,7 @@ impl WordBuffer {
                 self.letters[i + 1].kind,
                 LetterKind::Vowel {
                     base: BaseVowel::O,
-                    shape: VowelShape::Plain | VowelShape::Horn,
+                    shape: VowelShape::Plain | VowelShape::Horn | VowelShape::Circumflex,
                     ..
                 }
             );
@@ -525,12 +556,12 @@ impl WordBuffer {
                 match self.letters[idx].kind {
                     LetterKind::Vowel {
                         base: BaseVowel::A,
-                        shape: VowelShape::Plain,
+                        shape: VowelShape::Plain | VowelShape::Circumflex,
                         ..
                     } => Some((idx, VowelShape::Breve)),
                     LetterKind::Vowel {
                         base: BaseVowel::O,
-                        shape: VowelShape::Plain,
+                        shape: VowelShape::Plain | VowelShape::Circumflex,
                         ..
                     } => Some((idx, VowelShape::Horn)),
                     LetterKind::Vowel {
@@ -553,9 +584,12 @@ impl WordBuffer {
                     ('u', VowelShape::Plain, 'a' | 'i' | 'u', VowelShape::Plain) => {
                         Some((slice[0], VowelShape::Horn))
                     }
-                    ('o', VowelShape::Plain, 'i', VowelShape::Plain) => {
-                        Some((slice[0], VowelShape::Horn))
-                    }
+                    (
+                        'o',
+                        VowelShape::Plain | VowelShape::Circumflex,
+                        'i',
+                        VowelShape::Plain,
+                    ) => Some((slice[0], VowelShape::Horn)),
                     _ => None,
                 }
             }
@@ -623,11 +657,46 @@ impl WordBuffer {
             self.tone_replaced = true;
         }
         self.tone = new_tone;
+        if !new_tone.is_allowed_on_stop_coda() && self.has_stop_coda() {
+            self.pending_stop_tone = true;
+        }
         self.last_action = LastAction::Tone(new_tone);
         true
     }
 
-    fn find_vowel_index(&self, target: BaseVowel, wanted_shape: VowelShape) -> Option<usize> {
+    fn normalize_uo_shape(&mut self) {
+        if let Some(u_idx) = self.find_uo_pair()
+            && u_idx + 2 < self.letters.len()
+            && self.vowel_shape_at(u_idx) == VowelShape::Plain
+            && self.vowel_shape_at(u_idx + 1) == VowelShape::Horn
+        {
+            self.set_vowel_shape(u_idx, VowelShape::Horn);
+        }
+    }
+
+    fn has_stop_coda(&self) -> bool {
+        let Some(last_vowel_idx) = self
+            .letters
+            .iter()
+            .rposition(|l| matches!(l.kind, LetterKind::Vowel { .. }))
+        else {
+            return false;
+        };
+        match &self.letters[last_vowel_idx + 1..] {
+            [l] => matches!(l.kind, LetterKind::Consonant('c' | 'p' | 't')),
+            [l0, l1] => matches!(
+                (l0.kind, l1.kind),
+                (LetterKind::Consonant('c'), LetterKind::Consonant('h'))
+            ),
+            _ => false,
+        }
+    }
+
+    fn find_vowel_index(
+        &self,
+        target: BaseVowel,
+        matches_shape: impl Fn(VowelShape) -> bool,
+    ) -> Option<usize> {
         let qu = is_qu_onset(&self.letters);
         let gi = is_gi_onset(&self.letters);
         self.letters.iter().enumerate().rev().find_map(|(i, l)| {
@@ -636,7 +705,7 @@ impl WordBuffer {
             }
             match l.kind {
                 LetterKind::Vowel { base, shape, .. }
-                    if base == target && shape == wanted_shape =>
+                    if base == target && matches_shape(shape) =>
                 {
                     Some(i)
                 }

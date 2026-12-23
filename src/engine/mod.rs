@@ -180,6 +180,7 @@ impl TelexEngine {
 
         if !self.active.is_raw_locked()
             && !self.active.has_explicit_undo()
+            && !self.active.has_pending_stop_tone()
             && !validator::is_valid_vi_prefix(self.active.rendered())
         {
             self.active.force_restore_raw();
