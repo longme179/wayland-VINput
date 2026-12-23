@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import sys
 import tempfile
@@ -27,6 +28,7 @@ class TestConfigStore(unittest.TestCase):
         self.assertEqual(cfg.default_profile, "standard-vi")
         self.assertEqual(cfg.browser_safe_strategy, "space-backspace")
         self.assertFalse(cfg.restore_double_tone_undo)
+        self.assertEqual(cfg.toggle_hotkey, "ctrl+shift")
         self.assertEqual(tuple(cfg.auto_en_apps), config_store.DEFAULT_AUTO_EN_APPS)
         self.assertEqual(
             tuple(cfg.browser_safe_apps), config_store.DEFAULT_BROWSER_SAFE_APPS
@@ -39,7 +41,9 @@ class TestConfigStore(unittest.TestCase):
         self.assertIn("firefox", cfg.browser_safe_apps)
 
     def test_default_config_path_uses_xdg_then_home(self) -> None:
-        with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": "/tmp/custom-xdg"}, clear=False):
+        with mock.patch.dict(
+            os.environ, {"XDG_CONFIG_HOME": "/tmp/custom-xdg"}, clear=False
+        ):
             self.assertEqual(
                 config_store.default_config_path(),
                 Path("/tmp/custom-xdg/wayland-vinput/config.toml"),
@@ -62,6 +66,7 @@ class TestConfigStore(unittest.TestCase):
         self.assertEqual(cfg.default_profile, "standard-vi")
         self.assertEqual(cfg.browser_safe_strategy, "space-backspace")
         self.assertFalse(cfg.restore_double_tone_undo)
+        self.assertEqual(cfg.toggle_hotkey, "ctrl+shift")
         self.assertEqual(cfg.standard_vi_apps, ["org.telegram.desktop"])
         self.assertEqual(cfg.macros["ko"], "không")
         self.assertEqual(cfg.macros["vn"], "Việt Nam")
@@ -71,6 +76,7 @@ class TestConfigStore(unittest.TestCase):
             default_profile="browser-safe",
             browser_safe_strategy="shift-left",
             restore_double_tone_undo=True,
+            toggle_hotkey="alt+z",
             auto_en_apps=["kitty", 'weird"app\\path*'],
             browser_safe_apps=["helium", "firefox"],
             standard_vi_apps=["org.telegram.desktop"],
@@ -87,6 +93,7 @@ class TestConfigStore(unittest.TestCase):
         self.assertEqual(raw_parsed["default_profile"], "browser-safe")
         self.assertEqual(raw_parsed["browser_safe_strategy"], "shift-left")
         self.assertTrue(raw_parsed["restore_double_tone_undo"])
+        self.assertEqual(raw_parsed["toggle_hotkey"], "alt+z")
 
         macro_section = serialized.split("[macros]\n", 1)[1].strip().splitlines()
         macro_keys = [line.split(" = ", 1)[0] for line in macro_section]
@@ -95,22 +102,210 @@ class TestConfigStore(unittest.TestCase):
         reparsed = config_store.parse_config_str(serialized)
         self.assertEqual(reparsed, cfg)
 
+    def test_parse_and_serialize_reject_invalid_toggle_hotkey(self) -> None:
+        with self.assertRaises(ValueError):
+            config_store.parse_config_str('toggle_hotkey = "z"\n')
+        with self.assertRaises(ValueError):
+            config_store.parse_config_str('toggle_hotkey = "ctrl+alt+shift+esc"\n')
+        with self.assertRaises(ValueError):
+            config_store.parse_config_str("toggle_hotkey = 123\n")
+        bad_cfg = config_store.DaemonConfig(toggle_hotkey="ctrl")
+        with self.assertRaises(ValueError):
+            config_store.serialize_config(bad_cfg)
+
+    def test_normalize_toggle_hotkey_keycaps_and_validation(self) -> None:
+        self.assertEqual(
+            config_store.normalize_toggle_hotkey("Shift + Control"), "ctrl+shift"
+        )
+        self.assertEqual(
+            config_store.normalize_toggle_hotkey("Win+Alt+Z"), "alt+super+z"
+        )
+        self.assertEqual(config_store.normalize_toggle_hotkey("Mod+Space"), "super+space")
+        self.assertEqual(config_store.normalize_toggle_hotkey("Meta+`"), "super+grave")
+        self.assertEqual(config_store.normalize_toggle_hotkey("Ctrl+-"), "ctrl+minus")
+        self.assertEqual(config_store.normalize_toggle_hotkey("Ctrl+="), "ctrl+equal")
+        self.assertEqual(config_store.normalize_toggle_hotkey("Ctrl+["), "ctrl+leftbrace")
+        self.assertEqual(config_store.normalize_toggle_hotkey("Ctrl+]"), "ctrl+rightbrace")
+        self.assertEqual(config_store.normalize_toggle_hotkey("Ctrl+\\"), "ctrl+backslash")
+        self.assertEqual(config_store.normalize_toggle_hotkey("Ctrl+;"), "ctrl+semicolon")
+        self.assertEqual(config_store.normalize_toggle_hotkey("Ctrl+'"), "ctrl+apostrophe")
+        self.assertEqual(config_store.normalize_toggle_hotkey("Ctrl+,"), "ctrl+comma")
+        self.assertEqual(config_store.normalize_toggle_hotkey("Ctrl+."), "ctrl+dot")
+        self.assertEqual(config_store.normalize_toggle_hotkey("Ctrl+/"), "ctrl+slash")
+        self.assertEqual(config_store.normalize_toggle_hotkey("Alt+Return"), "alt+enter")
+        self.assertEqual(config_store.normalize_toggle_hotkey("Alt+Escape"), "alt+esc")
+        self.assertEqual(config_store.normalize_toggle_hotkey("CapsLock"), "capslock")
+        self.assertEqual(config_store.normalize_toggle_hotkey("caps"), "capslock")
+        self.assertEqual(config_store.normalize_toggle_hotkey("ScrollLock"), "scrolllock")
+        self.assertEqual(config_store.normalize_toggle_hotkey("F12"), "f12")
+        self.assertEqual(config_store.normalize_toggle_hotkey("Pause"), "pause")
+        self.assertEqual(config_store.normalize_toggle_hotkey("Insert"), "insert")
+
+        self.assertEqual(config_store.hotkey_keycaps("ctrl+shift"), ["Ctrl", "Shift"])
+        self.assertEqual(config_store.hotkey_keycaps("alt+grave"), ["Alt", "`"])
+        self.assertEqual(
+            config_store.format_hotkey_label("ctrl+shift+space"),
+            "Ctrl + Shift + Space",
+        )
+        self.assertTrue(config_store.is_modifier_only_hotkey("ctrl+shift"))
+        self.assertTrue(config_store.is_modifier_only_hotkey("alt+shift"))
+        self.assertFalse(config_store.is_modifier_only_hotkey("alt+z"))
+        self.assertFalse(config_store.is_modifier_only_hotkey("f12"))
+
+        for invalid in (
+            "",
+            "   ",
+            "ctrl+",
+            "+shift",
+            "ctrl++z",
+            "ctrl+control+z",
+            "alt+alt",
+            "alt+a+b",
+            "ctrl",
+            "shift",
+            "z",
+            "space",
+            "enter",
+            "esc",
+            "home",
+            "caps_lock",
+            "scroll_lock",
+            "ctrl+unknownkey",
+            "ctrl+alt+shift+esc",
+            "Shift+Control+Alt+Escape",
+        ):
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(ValueError):
+                    config_store.normalize_toggle_hotkey(invalid)
+
+    def test_find_niri_hotkey_conflict_handles_includes_comments_and_cycles(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config_kdl = root / "config.kdl"
+            extra_kdl = root / "sub" / "extra.kdl"
+            cycle_kdl = root / "sub" / "cycle.kdl"
+            ignored_kdl = root / "ignored.kdl"
+            extra_kdl.parent.mkdir(parents=True, exist_ok=True)
+
+            ignored_kdl.write_text(
+                'binds {\n    Alt+Z { spawn "nope"; }\n}\n',
+                encoding="utf-8",
+            )
+            cycle_kdl.write_text(
+                f'include "{config_kdl}"\nbinds {{\n    Mod+Page_Up {{ focus-workspace-up; }}\n}}\n',
+                encoding="utf-8",
+            )
+            extra_kdl.write_text(
+                'include "cycle.kdl"\n'
+                "binds {\n"
+                '    Mod+Space { spawn "fuzzel"; }\n'
+                "    Mod+BracketLeft { consume-or-expel-window-left; }\n"
+                "    Mod+Period { expel-window-from-column; }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            config_kdl.write_text(
+                "// Mod+Q { close-window; }\n"
+                '/- include "ignored.kdl"\n'
+                'include "sub/extra.kdl"\n'
+                "window-rule {\n"
+                '    match app-id=r#"^foo//bar{not_a_brace}$"#\n'
+                '    match title=##"raw } // comment { test"##\n'
+                "}\n"
+                "binds {\n"
+                "    // Alt+Z { spawn \"commented\"; }\n"
+                "    /- Alt+Z { spawn \"slashdashed\"; }\n"
+                "    /- Mod+K {\n"
+                '        spawn "multiline-slashdash"\n'
+                "    }\n"
+                "    /* Mod+J { focus-window-down; } */\n"
+                '    Mod+T hotkey-overlay-title=r#"Term // {ok}"# { spawn "kitty"; }\n'
+                '    Mod+R hotkey-overlay-title=##"Run } { // ok"## { spawn "fuzzel"; }\n'
+                "    Ctrl+Alt+Delete { quit; }\n"
+                "    Caps_Lock { toggle-overview; }\n"
+                "    Scroll_Lock { toggle-overview; }\n"
+                "    Mod+Escape allow-inhibiting=false { toggle-keyboard-shortcuts-inhibit; }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+
+            self.assertEqual(
+                config_store.find_niri_hotkey_conflict("super+t", config_kdl),
+                "Conflicts with Niri bind (Mod+T) in config.kdl",
+            )
+            self.assertEqual(
+                config_store.find_niri_hotkey_conflict("super+r", config_kdl),
+                "Conflicts with Niri bind (Mod+R) in config.kdl",
+            )
+            self.assertEqual(
+                config_store.find_niri_hotkey_conflict("capslock", config_kdl),
+                "Conflicts with Niri bind (Caps_Lock) in config.kdl",
+            )
+            self.assertEqual(
+                config_store.find_niri_hotkey_conflict("scrolllock", config_kdl),
+                "Conflicts with Niri bind (Scroll_Lock) in config.kdl",
+            )
+            self.assertEqual(
+                config_store.find_niri_hotkey_conflict("super+space", config_kdl),
+                "Conflicts with Niri bind (Mod+Space) in extra.kdl",
+            )
+            self.assertEqual(
+                config_store.find_niri_hotkey_conflict("super+leftbrace", config_kdl),
+                "Conflicts with Niri bind (Mod+BracketLeft) in extra.kdl",
+            )
+            self.assertEqual(
+                config_store.find_niri_hotkey_conflict("super+dot", config_kdl),
+                "Conflicts with Niri bind (Mod+Period) in extra.kdl",
+            )
+            self.assertEqual(
+                config_store.find_niri_hotkey_conflict("super+pageup", config_kdl),
+                "Conflicts with Niri bind (Mod+Page_Up) in cycle.kdl",
+            )
+            self.assertEqual(
+                config_store.find_niri_hotkey_conflict("ctrl+alt+delete", config_kdl),
+                "Conflicts with Niri bind (Ctrl+Alt+Delete) in config.kdl",
+            )
+            self.assertEqual(
+                config_store.find_niri_hotkey_conflict("super+esc", config_kdl),
+                "Conflicts with Niri bind (Mod+Escape) in config.kdl",
+            )
+            self.assertIsNone(config_store.find_niri_hotkey_conflict("alt+z", config_kdl))
+            self.assertIsNone(config_store.find_niri_hotkey_conflict("super+q", config_kdl))
+            self.assertIsNone(config_store.find_niri_hotkey_conflict("super+k", config_kdl))
+            self.assertIsNone(config_store.find_niri_hotkey_conflict("super+j", config_kdl))
+            self.assertIsNone(
+                config_store.find_niri_hotkey_conflict("ctrl+shift", config_kdl)
+            )
+            self.assertIsNone(
+                config_store.find_niri_hotkey_conflict("invalid", config_kdl)
+            )
+            self.assertIsNone(
+                config_store.find_niri_hotkey_conflict(
+                    "super+space", root / "missing.kdl"
+                )
+            )
+
     def test_save_config_atomic_creates_dirs_and_leaves_no_temp_files(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp) / "nested" / "dir" / "config.toml"
             cfg = config_store.DaemonConfig(
                 default_profile="auto-en",
                 restore_double_tone_undo=True,
+                toggle_hotkey="ctrl+space",
                 macros={"ko": "không", "tks": "cảm ơn"},
             )
             saved_path = config_store.save_config_atomic(cfg, target)
             self.assertEqual(saved_path, target)
-            self.assertEqual(sorted(p.name for p in target.parent.iterdir()), ["config.toml"])
+            self.assertEqual(
+                sorted(p.name for p in target.parent.iterdir()), ["config.toml"]
+            )
             self.assertEqual(config_store.load_config(target), cfg)
 
             cfg.macros["vn"] = "Việt Nam"
             config_store.save_config_atomic(cfg, target)
-            self.assertEqual(sorted(p.name for p in target.parent.iterdir()), ["config.toml"])
+            self.assertEqual(
+                sorted(p.name for p in target.parent.iterdir()), ["config.toml"]
+            )
             self.assertEqual(config_store.load_config(target), cfg)
 
     def test_set_app_profile_moves_case_insensitively_across_all_lists(self) -> None:
@@ -217,6 +412,7 @@ class TestIpcClient(unittest.TestCase):
                 "window_id": 7,
                 "restore_double_tone_undo": False,
                 "browser_safe_strategy": "space-backspace",
+                "toggle_hotkey": "ctrl+shift",
             }
             server_ready = threading.Event()
             stop_server = threading.Event()
@@ -268,6 +464,58 @@ class TestIpcClient(unittest.TestCase):
                 stop_server.set()
                 thread.join(timeout=2.0)
 
+    def test_hotkey_capture_lease_acquire_and_release(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            sock_path = Path(tmp) / "lease.sock"
+            received_cmds: list[dict] = []
+            release_seen = threading.Event()
+            server_ready = threading.Event()
+            snapshot = {"enabled": True, "toggle_hotkey": "ctrl+shift"}
+
+            def serve() -> None:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv:
+                    srv.bind(str(sock_path))
+                    srv.listen(2)
+                    server_ready.set()
+                    conn, _ = srv.accept()
+                    with conn:
+                        conn.settimeout(2.0)
+                        conn.sendall((json.dumps(snapshot) + "\n").encode("utf-8"))
+                        buf = bytearray()
+                        first = ipc_client._read_json_line(conn, buf)
+                        received_cmds.append(first)
+                        conn.sendall((json.dumps(snapshot) + "\n").encode("utf-8"))
+                        second = ipc_client._read_json_line(conn, buf)
+                        received_cmds.append(second)
+                        release_seen.set()
+
+            thread = threading.Thread(target=serve, daemon=True)
+            thread.start()
+            self.assertTrue(server_ready.wait(2.0))
+
+            lease = ipc_client.HotkeyCaptureLease(sock_path)
+            try:
+                self.assertFalse(lease.is_active)
+                self.assertTrue(lease.acquire())
+                self.assertTrue(lease.is_active)
+                lease.release()
+                self.assertFalse(lease.is_active)
+                self.assertTrue(release_seen.wait(2.0))
+                self.assertEqual(
+                    received_cmds,
+                    [
+                        {"cmd": "set_hotkey_capture", "active": True},
+                        {"cmd": "set_hotkey_capture", "active": False},
+                    ],
+                )
+            finally:
+                lease.release()
+                thread.join(timeout=2.0)
+
+            offline_lease = ipc_client.HotkeyCaptureLease(Path(tmp) / "missing.sock")
+            self.assertFalse(offline_lease.acquire(timeout=0.2))
+            self.assertFalse(offline_lease.is_active)
+
     def test_async_socket_watcher_partial_chunks_broadcast_and_eof(self) -> None:
         with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
             sock_path = Path(tmp) / "watch.sock"
@@ -283,6 +531,7 @@ class TestIpcClient(unittest.TestCase):
                 "window_id": 1,
                 "restore_double_tone_undo": False,
                 "browser_safe_strategy": "space-backspace",
+                "toggle_hotkey": "ctrl+shift",
             }
             ev2 = dict(ev1, enabled=False, restore_double_tone_undo=True)
             line1 = (json.dumps(ev1) + "\n").encode("utf-8")
@@ -343,11 +592,14 @@ class TestIpcClient(unittest.TestCase):
 
 
 class TestGuiCssAndWindow(unittest.TestCase):
-    def test_style_css_parses_without_errors_or_warnings(self) -> None:
+    def test_style_css_and_svg_meet_apple_design_rules(self) -> None:
         import gi
 
         gi.require_version("Gtk", "4.0")
         from gi.repository import Gtk
+
+        css_path = GUI_DIR / "style.css"
+        css_text = css_path.read_text(encoding="utf-8")
 
         errors: list[str] = []
         provider = Gtk.CssProvider()
@@ -357,10 +609,118 @@ class TestGuiCssAndWindow(unittest.TestCase):
                 f"{section.to_string()}: {err.message}"
             ),
         )
-        provider.load_from_path(str(GUI_DIR / "style.css"))
+        provider.load_from_path(str(css_path))
         self.assertEqual(errors, [])
 
-    def test_gui_builds_all_pages_and_syncs_state(self) -> None:
+        self.assertNotIn("linear-gradient", css_text)
+        self.assertNotIn("radial-gradient", css_text)
+        self.assertIsNone(re.search(r"font-weight\s*:\s*500\b", css_text))
+        for match in re.finditer(r"box-shadow\s*:\s*([^;]+);", css_text):
+            self.assertEqual(match.group(1).strip(), "none")
+
+        svg_text = (REPO_ROOT / "packaging" / "wayland-vinput.svg").read_text(
+            encoding="utf-8"
+        )
+        self.assertNotIn("linearGradient", svg_text)
+        self.assertNotIn("radialGradient", svg_text)
+        self.assertIn("#0071E3", svg_text)
+
+    def test_shortcut_recorder_state_machine(self) -> None:
+        import wayland_vinput_gui
+
+        rec = wayland_vinput_gui.ShortcutRecorder()
+
+        rec.start()
+        self.assertEqual(
+            rec.on_key_press("Control_L"),
+            wayland_vinput_gui.RecorderResult(kind="preview", keycaps=("Ctrl",)),
+        )
+        self.assertEqual(
+            rec.on_key_press("Shift_L"),
+            wayland_vinput_gui.RecorderResult(
+                kind="preview", keycaps=("Ctrl", "Shift")
+            ),
+        )
+        self.assertEqual(
+            rec.on_key_release("Shift_L"),
+            wayland_vinput_gui.RecorderResult(
+                kind="preview", keycaps=("Ctrl", "Shift")
+            ),
+        )
+        self.assertEqual(
+            rec.on_key_release("Control_L"),
+            wayland_vinput_gui.RecorderResult(
+                kind="commit", hotkey="ctrl+shift", keycaps=("Ctrl", "Shift")
+            ),
+        )
+        self.assertFalse(rec.active)
+
+        rec.start()
+        rec.on_key_press("Shift_L")
+        rec.on_key_press("Meta_L")
+        rec.on_key_release("Shift_L")
+        self.assertEqual(
+            rec.on_key_release("Alt_L"),
+            wayland_vinput_gui.RecorderResult(
+                kind="commit", hotkey="alt+shift", keycaps=("Alt", "Shift")
+            ),
+        )
+
+        rec.start()
+        rec.on_key_press("Alt_L")
+        self.assertEqual(
+            rec.on_key_press("z"),
+            wayland_vinput_gui.RecorderResult(
+                kind="commit", hotkey="alt+z", keycaps=("Alt", "Z")
+            ),
+        )
+        self.assertFalse(rec.active)
+
+        rec.start()
+        self.assertEqual(
+            rec.on_key_press("F12"),
+            wayland_vinput_gui.RecorderResult(
+                kind="commit", hotkey="f12", keycaps=("F12",)
+            ),
+        )
+
+        rec.start()
+        self.assertEqual(
+            rec.on_key_press("Escape"),
+            wayland_vinput_gui.RecorderResult(kind="cancel"),
+        )
+        self.assertFalse(rec.active)
+
+        rec.start()
+        bare_res = rec.on_key_press("a")
+        self.assertEqual(bare_res.kind, "error")
+        self.assertTrue(rec.active)
+        rec.on_key_press("Control_L")
+        rec.on_key_press("Shift_L")
+        rec.on_key_release("Shift_L")
+        self.assertEqual(
+            rec.on_key_release("Control_L").hotkey,
+            "ctrl+shift",
+        )
+
+        rec.start()
+        rec.on_key_press("Control_L")
+        rec.on_key_press("Alt_L")
+        rec.on_key_press("Shift_L")
+        emerg_res = rec.on_key_press("Escape")
+        self.assertEqual(emerg_res.kind, "error")
+        self.assertTrue(rec.active)
+        self.assertEqual(rec.on_key_release("Shift_L").kind, "none")
+        self.assertEqual(rec.on_key_release("Alt_L").kind, "none")
+        self.assertEqual(rec.on_key_release("Control_L").kind, "none")
+        self.assertTrue(rec.active)
+
+        rec.on_key_press("Shift_L")
+        single_mod_res = rec.on_key_release("Shift_L")
+        self.assertEqual(single_mod_res.kind, "error")
+        self.assertTrue(rec.active)
+
+    def test_gui_builds_all_pages_theme_sync_tabs_and_state(self) -> None:
         import gi
 
         gi.require_version("Gtk", "4.0")
@@ -378,69 +738,311 @@ class TestGuiCssAndWindow(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             cfg_path = Path(tmp) / "config.toml"
             sock_path = Path(tmp) / "offline.sock"
-            win = wayland_vinput_gui.VinputWindow(
-                application=None,
-                config_path=cfg_path,
-                socket_path=sock_path,
-                connect_ipc=False,
-            )
-            try:
-                for page_id in ("general", "profiles", "macros", "sandbox"):
-                    self.assertTrue(win.select_page(page_id))
-                    self.assertEqual(win.stack.get_visible_child_name(), page_id)
+            with mock.patch.object(
+                config_store, "find_niri_hotkey_conflict", return_value=None
+            ):
+                win = wayland_vinput_gui.VinputWindow(
+                    application=None,
+                    config_path=cfg_path,
+                    socket_path=sock_path,
+                    connect_ipc=False,
+                )
+                try:
+                    self.assertFalse(hasattr(win, "hero_card"))
 
-                with mock.patch.object(ipc_client, "send_command") as mock_send:
-                    win._apply_ipc_event(
-                        {
-                            "enabled": True,
-                            "mode": "telex",
-                            "profile": "browser-safe",
-                            "app_id": "helium",
-                            "window_id": 42,
-                            "restore_double_tone_undo": True,
-                            "browser_safe_strategy": "shift-left",
-                        }
-                    )
-                    self.assertEqual(win.sidebar_mode_btn.get_label(), "VI")
-                    self.assertEqual(win.hero_title.get_label(), "Vietnamese · Telex")
-                    self.assertIn("helium", win.hero_subtitle.get_label())
-                    self.assertFalse(win.strict_undo_row.get_active())
-                    self.assertEqual(win.strategy_row.get_selected(), 1)
-                    mock_send.assert_not_called()
+                    win._sync_theme_class(False)
+                    self.assertTrue(win.has_css_class("vinput-light"))
+                    self.assertFalse(win.has_css_class("vinput-dark"))
+                    win._sync_theme_class(True)
+                    self.assertTrue(win.has_css_class("vinput-dark"))
+                    self.assertFalse(win.has_css_class("vinput-light"))
 
-                    win._apply_ipc_event(
-                        {
-                            "enabled": False,
-                            "mode": "telex",
-                            "profile": "auto-en",
-                            "app_id": "kitty",
-                            "window_id": 43,
-                            "restore_double_tone_undo": False,
-                            "browser_safe_strategy": "space-backspace",
-                        }
+                    for page_id in ("general", "profiles", "macros", "sandbox"):
+                        self.assertTrue(win.select_page(page_id))
+                        self.assertEqual(win.stack.get_visible_child_name(), page_id)
+
+                    with mock.patch.object(ipc_client, "send_command") as mock_send:
+                        win._apply_ipc_event(
+                            {
+                                "enabled": True,
+                                "mode": "telex",
+                                "profile": "browser-safe",
+                                "app_id": "helium",
+                                "window_id": 42,
+                                "restore_double_tone_undo": True,
+                                "browser_safe_strategy": "shift-left",
+                                "toggle_hotkey": "alt+z",
+                            }
+                        )
+                        self.assertTrue(win.seg_vi_btn.has_css_class("active-vi"))
+                        self.assertFalse(win.seg_en_btn.has_css_class("active-en"))
+                        self.assertEqual(win.conn_label.get_label(), "Running")
+                        self.assertEqual(win.focus_app_label.get_label(), "helium")
+                        self.assertEqual(
+                            win.focus_profile_label.get_label(), "Browser-Safe"
+                        )
+                        self.assertEqual(
+                            win.focus_mode_label.get_label(), "Vietnamese (Telex)"
+                        )
+                        self.assertEqual(win.config.toggle_hotkey, "alt+z")
+                        self.assertEqual(
+                            win.toggle_hotkey_row.get_subtitle(),
+                            "Key shortcut (swallowed)",
+                        )
+                        self.assertFalse(win.strict_undo_row.get_active())
+                        self.assertEqual(win.strategy_row.get_selected(), 1)
+                        mock_send.assert_not_called()
+
+                        win._apply_ipc_event(
+                            {
+                                "enabled": False,
+                                "mode": "telex",
+                                "profile": "auto-en",
+                                "app_id": "kitty",
+                                "window_id": 43,
+                                "restore_double_tone_undo": False,
+                                "browser_safe_strategy": "space-backspace",
+                                "toggle_hotkey": "ctrl+shift",
+                            }
+                        )
+                        self.assertFalse(win.seg_vi_btn.has_css_class("active-vi"))
+                        self.assertTrue(win.seg_en_btn.has_css_class("active-en"))
+                        self.assertEqual(win.focus_app_label.get_label(), "kitty")
+                        self.assertEqual(win.focus_mode_label.get_label(), "English")
+                        self.assertEqual(win.config.toggle_hotkey, "ctrl+shift")
+                        self.assertEqual(
+                            win.toggle_hotkey_row.get_subtitle(),
+                            "Modifier tap-and-release",
+                        )
+                        self.assertTrue(win.strict_undo_row.get_active())
+                        mock_send.assert_not_called()
+
+                    win._apply_toggle_hotkey("ctrl+space")
+                    saved_hotkey_cfg = config_store.load_config(cfg_path)
+                    self.assertEqual(saved_hotkey_cfg.toggle_hotkey, "ctrl+space")
+                    self.assertEqual(win.diag_hotkey_tag.get_label(), "Ctrl + Space")
+
+                    win.macro_trigger_entry.set_text("ko")
+                    win.macro_replacement_entry.set_text("không")
+                    win._on_add_macro_clicked(None)
+                    win.macro_trigger_entry.set_text("rd")
+                    win.macro_replacement_entry.set_text("R&D <vi>")
+                    win._on_add_macro_clicked(None)
+                    saved = config_store.load_config(cfg_path)
+                    self.assertEqual(saved.macros, {"ko": "không", "rd": "R&D <vi>"})
+
+                    self.assertTrue(win.select_profile_tab("browser-safe"))
+                    self.assertTrue(
+                        win.profile_tab_buttons["browser-safe"].has_css_class("active")
                     )
-                    self.assertEqual(win.sidebar_mode_btn.get_label(), "EN")
+                    self.assertTrue(win.select_profile_tab("standard-vi"))
+                    self.assertTrue(
+                        win.profile_tab_buttons["standard-vi"].has_css_class("active")
+                    )
+                    win.profile_add_entry.set_text("app&name")
+                    win._on_add_active_profile_pattern()
+                    saved_after_profile = config_store.load_config(cfg_path)
+                    self.assertIn("app&name", saved_after_profile.standard_vi_apps)
+                    self.assertIn(
+                        "(1)", win.profile_tab_buttons["standard-vi"].get_label()
+                    )
+                    self.assertTrue(win.sim_scroller.get_propagate_natural_height())
                     self.assertEqual(
-                        win.hero_title.get_label(), "English · Passthrough"
+                        len(win._macro_trigger_size_group.get_widgets()), 2
                     )
-                    self.assertTrue(win.strict_undo_row.get_active())
-                    mock_send.assert_not_called()
 
-                win.macro_trigger_entry.set_text("ko")
-                win.macro_replacement_entry.set_text("không")
-                win._on_add_macro_clicked(None)
-                win.macro_trigger_entry.set_text("rd")
-                win.macro_replacement_entry.set_text("R&D <vi>")
-                win._on_add_macro_clicked(None)
-                saved = config_store.load_config(cfg_path)
-                self.assertEqual(saved.macros, {"ko": "không", "rd": "R&D <vi>"})
+                    win.select_page("general")
+                    with mock.patch.object(
+                        config_store,
+                        "collect_diagnostics",
+                        wraps=config_store.collect_diagnostics,
+                    ) as mock_diag:
+                        win.select_page("sandbox")
+                        self.assertEqual(mock_diag.call_count, 1)
 
-                win._profile_entries["standard-vi"].set_text("app&name")
-                win._on_add_profile_pattern("standard-vi")
-                saved_after_profile = config_store.load_config(cfg_path)
-                self.assertIn("app&name", saved_after_profile.standard_vi_apps)
+                    with mock.patch.object(
+                        config_store,
+                        "save_config_atomic",
+                        side_effect=OSError("disk full"),
+                    ):
+                        win.default_profile_row.set_selected(2)
+                        self.assertEqual(win.config.default_profile, "standard-vi")
+                        self.assertEqual(win.default_profile_row.get_selected(), 0)
+
+                        win.strict_undo_row.set_active(False)
+                        self.assertFalse(win.config.restore_double_tone_undo)
+                        self.assertTrue(win.strict_undo_row.get_active())
+                finally:
+                    win.destroy()
+
+    def test_gui_recording_lease_lifecycle_and_conflict_advisory(self) -> None:
+        import gi
+
+        gi.require_version("Gtk", "4.0")
+        gi.require_version("Adw", "1")
+        from gi.repository import Adw
+
+        import wayland_vinput_gui
+
+        Adw.init()
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            cfg_path = Path(tmp) / "config.toml"
+            sock_path = Path(tmp) / "gui_rec.sock"
+            received_cmds: list[dict] = []
+            server_ready = threading.Event()
+            stop_server = threading.Event()
+            state = {
+                "enabled": True,
+                "mode": "telex",
+                "profile": "standard-vi",
+                "app_id": "helium",
+                "window_id": 1,
+                "restore_double_tone_undo": False,
+                "browser_safe_strategy": "space-backspace",
+                "toggle_hotkey": "ctrl+shift",
+            }
+
+            def handle_client(conn: socket.socket) -> None:
+                with conn:
+                    conn.settimeout(0.5)
+                    try:
+                        conn.sendall((json.dumps(state) + "\n").encode("utf-8"))
+                    except OSError:
+                        return
+                    buf = bytearray()
+                    while not stop_server.is_set():
+                        try:
+                            cmd = ipc_client._read_json_line(conn, buf)
+                        except OSError:
+                            break
+                        received_cmds.append(cmd)
+                        if cmd.get("cmd") == "set_toggle_hotkey":
+                            state["toggle_hotkey"] = cmd["hotkey"]
+                        try:
+                            conn.sendall((json.dumps(state) + "\n").encode("utf-8"))
+                        except OSError:
+                            break
+
+            def serve() -> None:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv:
+                    srv.bind(str(sock_path))
+                    srv.listen(8)
+                    srv.settimeout(0.1)
+                    server_ready.set()
+                    threads: list[threading.Thread] = []
+                    while not stop_server.is_set():
+                        try:
+                            conn, _ = srv.accept()
+                        except TimeoutError:
+                            continue
+                        t = threading.Thread(
+                            target=handle_client, args=(conn,), daemon=True
+                        )
+                        t.start()
+                        threads.append(t)
+                    for t in threads:
+                        t.join(timeout=1.0)
+
+            server_thread = threading.Thread(target=serve, daemon=True)
+            server_thread.start()
+            self.assertTrue(server_ready.wait(2.0))
+
+            try:
+                with mock.patch.object(
+                    config_store,
+                    "find_niri_hotkey_conflict",
+                    side_effect=lambda hk: (
+                        "Conflicts with Niri bind (Mod+Space) in config.kdl"
+                        if hk == "super+space"
+                        else None
+                    ),
+                ) as mock_conflict:
+                    win = wayland_vinput_gui.VinputWindow(
+                        application=None,
+                        config_path=cfg_path,
+                        socket_path=sock_path,
+                        connect_ipc=False,
+                    )
+                    try:
+                        self.assertFalse(win.hotkey_advisory_row.get_visible())
+                        initial_lookups = mock_conflict.call_count
+
+                        win._on_record_hotkey_clicked(win.record_hotkey_btn)
+                        self.assertTrue(win._recorder.active)
+                        self.assertTrue(win._capture_lease.is_active)
+                        self.assertIsNotNone(win._capture_timeout_source_id)
+                        self.assertEqual(win.record_hotkey_btn.get_label(), "Cancel")
+
+                        win._handle_recorder_result(
+                            win._recorder.on_key_press("Control_L")
+                        )
+                        win._handle_recorder_result(
+                            win._recorder.on_key_press("Shift_L")
+                        )
+                        self.assertEqual(mock_conflict.call_count, initial_lookups)
+
+                        win._on_window_is_active_changed(win, None)
+                        self.assertFalse(win._recorder.active)
+                        self.assertFalse(win._capture_lease.is_active)
+                        self.assertIsNone(win._capture_timeout_source_id)
+
+                        win._on_record_hotkey_clicked(win.record_hotkey_btn)
+                        self.assertTrue(win._capture_lease.is_active)
+                        win._on_hotkey_capture_timeout()
+                        self.assertFalse(win._recorder.active)
+                        self.assertFalse(win._capture_lease.is_active)
+                        self.assertIsNone(win._capture_timeout_source_id)
+
+                        win._on_record_hotkey_clicked(win.record_hotkey_btn)
+                        self.assertTrue(win._capture_lease.is_active)
+                        win.select_page("macros")
+                        self.assertFalse(win._recorder.active)
+                        self.assertFalse(win._capture_lease.is_active)
+                        self.assertEqual(win.record_hotkey_btn.get_label(), "Record...")
+
+                        win.select_page("general")
+                        win._on_record_hotkey_clicked(win.record_hotkey_btn)
+                        self.assertTrue(win._capture_lease.is_active)
+                        win._handle_recorder_result(
+                            win._recorder.on_key_press("Super_L")
+                        )
+                        win._handle_recorder_result(
+                            win._recorder.on_key_press("space")
+                        )
+                        self.assertFalse(win._recorder.active)
+                        self.assertFalse(win._capture_lease.is_active)
+                        self.assertIsNone(win._capture_timeout_source_id)
+                        self.assertEqual(win.config.toggle_hotkey, "super+space")
+                        self.assertTrue(win.hotkey_advisory_row.get_visible())
+                        self.assertIn(
+                            "Mod+Space", win.hotkey_advisory_label.get_label()
+                        )
+                    finally:
+                        win.destroy()
+
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline and not any(
+                    c.get("cmd") == "set_toggle_hotkey" for c in received_cmds
+                ):
+                    time.sleep(0.02)
+
+                self.assertIn(
+                    {"cmd": "set_hotkey_capture", "active": True}, received_cmds
+                )
+                self.assertIn(
+                    {"cmd": "set_hotkey_capture", "active": False}, received_cmds
+                )
+                self.assertIn(
+                    {
+                        "cmd": "set_toggle_hotkey",
+                        "hotkey": "super+space",
+                        "persist": True,
+                    },
+                    received_cmds,
+                )
             finally:
-                win.destroy()
+                stop_server.set()
+                server_thread.join(timeout=2.0)
 
     def test_run_simulate_executes_vinput_binary(self) -> None:
         debug_bin = REPO_ROOT / "target" / "debug" / "wayland-vinput"

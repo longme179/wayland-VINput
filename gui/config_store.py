@@ -49,9 +49,182 @@ DEFAULT_BROWSER_SAFE_APPS: tuple[str, ...] = (
 VALID_PROFILES: tuple[str, ...] = ("standard-vi", "browser-safe", "auto-en")
 VALID_BROWSER_SAFE_STRATEGIES: tuple[str, ...] = ("space-backspace", "shift-left")
 
+DEFAULT_TOGGLE_HOTKEY: str = "ctrl+shift"
+TOGGLE_HOTKEY_PRESETS: tuple[tuple[str, str], ...] = (
+    ("ctrl+shift", "Ctrl + Shift (Modifier tap)"),
+    ("alt+shift", "Alt + Shift (Modifier tap)"),
+    ("alt+z", "Alt + Z (EVKey / UniKey style)"),
+    ("ctrl+space", "Ctrl + Space"),
+    ("alt+grave", "Alt + `"),
+    ("ctrl+shift+space", "Ctrl + Shift + Space"),
+)
+
+_MODIFIER_DEFS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    ("ctrl", "Ctrl", ("ctrl", "control")),
+    ("alt", "Alt", ("alt",)),
+    ("shift", "Shift", ("shift",)),
+    ("super", "Super", ("super", "meta", "win", "mod")),
+)
+MODIFIER_ORDER: tuple[str, ...] = tuple(canonical for canonical, _, _ in _MODIFIER_DEFS)
+MODIFIER_KEYCAPS: dict[str, str] = {
+    canonical: keycap for canonical, keycap, _ in _MODIFIER_DEFS
+}
+_MODIFIER_BY_ALIAS: dict[str, str] = {
+    alias: canonical
+    for canonical, _, aliases in _MODIFIER_DEFS
+    for alias in aliases
+}
+_EMERGENCY_MODS: frozenset[str] = frozenset({"ctrl", "alt", "shift"})
+
+
+@dataclass(frozen=True)
+class _HotkeyKeyDef:
+    canonical: str
+    keycap: str
+    aliases: tuple[str, ...] = ()
+    allow_standalone: bool = False
+
+
+_HOTKEY_KEY_DEFS: tuple[_HotkeyKeyDef, ...] = (
+    *(_HotkeyKeyDef(ch, ch.upper()) for ch in "abcdefghijklmnopqrstuvwxyz"),
+    *(_HotkeyKeyDef(d, d) for d in "0123456789"),
+    _HotkeyKeyDef("space", "Space"),
+    _HotkeyKeyDef("tab", "Tab"),
+    _HotkeyKeyDef("enter", "Enter", ("return",)),
+    _HotkeyKeyDef("backspace", "Backspace", ("bksp",)),
+    _HotkeyKeyDef("esc", "Esc", ("escape",)),
+    _HotkeyKeyDef("grave", "`", ("`", "backtick")),
+    _HotkeyKeyDef("minus", "-", ("-",)),
+    _HotkeyKeyDef("equal", "=", ("=",)),
+    _HotkeyKeyDef("leftbrace", "[", ("[",)),
+    _HotkeyKeyDef("rightbrace", "]", ("]",)),
+    _HotkeyKeyDef("backslash", "\\", ("\\",)),
+    _HotkeyKeyDef("semicolon", ";", (";",)),
+    _HotkeyKeyDef("apostrophe", "'", ("'",)),
+    _HotkeyKeyDef("comma", ",", (",",)),
+    _HotkeyKeyDef("dot", ".", (".", "period")),
+    _HotkeyKeyDef("slash", "/", ("/",)),
+    *(
+        _HotkeyKeyDef(f"f{n}", f"F{n}", allow_standalone=True)
+        for n in range(1, 13)
+    ),
+    _HotkeyKeyDef("pause", "Pause", allow_standalone=True),
+    _HotkeyKeyDef("scrolllock", "ScrollLock", allow_standalone=True),
+    _HotkeyKeyDef("insert", "Insert", ("ins",), allow_standalone=True),
+    _HotkeyKeyDef("capslock", "CapsLock", ("caps",), allow_standalone=True),
+    _HotkeyKeyDef("home", "Home"),
+    _HotkeyKeyDef("end", "End"),
+    _HotkeyKeyDef("pageup", "PageUp", ("pgup",)),
+    _HotkeyKeyDef("pagedown", "PageDown", ("pgdn",)),
+    _HotkeyKeyDef("delete", "Delete", ("del",)),
+    _HotkeyKeyDef("up", "Up"),
+    _HotkeyKeyDef("down", "Down"),
+    _HotkeyKeyDef("left", "Left"),
+    _HotkeyKeyDef("right", "Right"),
+)
+_KEY_DEF_BY_ALIAS: dict[str, _HotkeyKeyDef] = {}
+for _key_def in _HOTKEY_KEY_DEFS:
+    _KEY_DEF_BY_ALIAS[_key_def.canonical] = _key_def
+    for _alias in _key_def.aliases:
+        _KEY_DEF_BY_ALIAS[_alias] = _key_def
+
+_NIRI_TOKEN_ALIASES: dict[str, str] = {
+    "bracketleft": "leftbrace",
+    "bracketright": "rightbrace",
+    "period": "dot",
+    "page_up": "pageup",
+    "prior": "pageup",
+    "page_down": "pagedown",
+    "next": "pagedown",
+    "escape": "esc",
+    "return": "enter",
+    "backspace": "backspace",
+    "caps_lock": "capslock",
+    "scroll_lock": "scrolllock",
+    "iso_left_tab": "tab",
+}
+
 _BARE_TOML_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
-_DAEMON_UNIT = "wayland-vinput.service"
-_TRAY_UNIT = "wayland-vinput-tray.service"
+_KDL_INCLUDE_RE = re.compile(r'^include(?:\s+[^\s"{}]+)*\s+"([^"]+)"')
+_KDL_BINDS_RE = re.compile(r"^binds(?:\s|\{|$)")
+DAEMON_UNIT = "wayland-vinput.service"
+TRAY_UNIT = "wayland-vinput-tray.service"
+
+
+def _parse_toggle_hotkey(raw: str) -> tuple[tuple[str, ...], _HotkeyKeyDef | None]:
+    if not isinstance(raw, str):
+        raise ValueError("toggle_hotkey must be a string")
+    trimmed = raw.strip()
+    if not trimmed:
+        raise ValueError("toggle hotkey must not be empty")
+
+    mods: set[str] = set()
+    key_def: _HotkeyKeyDef | None = None
+
+    for part in trimmed.split("+"):
+        token = part.strip()
+        if not token:
+            raise ValueError(f"invalid empty token in toggle hotkey: {raw!r}")
+        lower = token.lower()
+        mod = _MODIFIER_BY_ALIAS.get(lower)
+        if mod is not None:
+            if mod in mods:
+                raise ValueError(f"duplicate modifier {token!r} in toggle hotkey: {raw!r}")
+            mods.add(mod)
+            continue
+        found_key = _KEY_DEF_BY_ALIAS.get(lower)
+        if found_key is not None:
+            if key_def is not None:
+                raise ValueError(
+                    f"toggle hotkey must contain at most one non-modifier key: {raw!r}"
+                )
+            key_def = found_key
+            continue
+        raise ValueError(f"unknown key {token!r} in toggle hotkey: {raw!r}")
+
+    ordered_mods = tuple(canonical for canonical in MODIFIER_ORDER if canonical in mods)
+    if key_def is None:
+        if len(ordered_mods) < 2:
+            raise ValueError(
+                "modifier-only toggle hotkey requires at least two modifiers"
+            )
+        return (ordered_mods, None)
+
+    if not ordered_mods and not key_def.allow_standalone:
+        raise ValueError(
+            f"key '{key_def.canonical}' requires a modifier "
+            f"(e.g. ctrl+{key_def.canonical}, alt+{key_def.canonical})"
+        )
+    if key_def.canonical == "esc" and mods == _EMERGENCY_MODS:
+        raise ValueError(
+            "toggle hotkey cannot collide with emergency ungrab chord (ctrl+alt+shift+esc)"
+        )
+    return (ordered_mods, key_def)
+
+
+def normalize_toggle_hotkey(raw: str) -> str:
+    ordered_mods, key_def = _parse_toggle_hotkey(raw)
+    parts = list(ordered_mods)
+    if key_def is not None:
+        parts.append(key_def.canonical)
+    return "+".join(parts)
+
+
+def hotkey_keycaps(hotkey: str) -> list[str]:
+    ordered_mods, key_def = _parse_toggle_hotkey(hotkey)
+    caps = [MODIFIER_KEYCAPS[mod] for mod in ordered_mods]
+    if key_def is not None:
+        caps.append(key_def.keycap)
+    return caps
+
+
+def format_hotkey_label(hotkey: str) -> str:
+    return " + ".join(hotkey_keycaps(hotkey))
+
+
+def is_modifier_only_hotkey(hotkey: str) -> bool:
+    _, key_def = _parse_toggle_hotkey(hotkey)
+    return key_def is None
 
 
 @dataclass
@@ -59,12 +232,22 @@ class DaemonConfig:
     default_profile: str = "standard-vi"
     browser_safe_strategy: str = "space-backspace"
     restore_double_tone_undo: bool = False
+    toggle_hotkey: str = DEFAULT_TOGGLE_HOTKEY
     auto_en_apps: list[str] = field(default_factory=lambda: list(DEFAULT_AUTO_EN_APPS))
     browser_safe_apps: list[str] = field(
         default_factory=lambda: list(DEFAULT_BROWSER_SAFE_APPS)
     )
     standard_vi_apps: list[str] = field(default_factory=list)
     macros: dict[str, str] = field(default_factory=dict)
+
+    def apps_for_profile(self, profile: str) -> list[str]:
+        if profile == "auto-en":
+            return self.auto_en_apps
+        if profile == "browser-safe":
+            return self.browser_safe_apps
+        if profile == "standard-vi":
+            return self.standard_vi_apps
+        raise ValueError(f"invalid profile: {profile!r}")
 
 
 def default_config_path() -> Path:
@@ -104,6 +287,12 @@ def parse_config_str(raw: str) -> DaemonConfig:
         if not isinstance(restore, bool):
             raise ValueError("restore_double_tone_undo must be a boolean")
         cfg.restore_double_tone_undo = restore
+
+    if "toggle_hotkey" in parsed:
+        raw_hotkey = parsed["toggle_hotkey"]
+        if not isinstance(raw_hotkey, str):
+            raise ValueError("toggle_hotkey must be a string")
+        cfg.toggle_hotkey = normalize_toggle_hotkey(raw_hotkey)
 
     if "profiles" in parsed:
         profiles = parsed["profiles"]
@@ -165,11 +354,13 @@ def serialize_config(cfg: DaemonConfig) -> str:
         raise ValueError(
             f"invalid browser_safe_strategy: {cfg.browser_safe_strategy!r}"
         )
+    canonical_hotkey = normalize_toggle_hotkey(cfg.toggle_hotkey)
 
     lines: list[str] = [
         f"default_profile = {_toml_string(cfg.default_profile)}",
         f"browser_safe_strategy = {_toml_string(cfg.browser_safe_strategy)}",
         f"restore_double_tone_undo = {'true' if cfg.restore_double_tone_undo else 'false'}",
+        f"toggle_hotkey = {_toml_string(canonical_hotkey)}",
         "",
         "[profiles]",
     ]
@@ -219,47 +410,24 @@ def set_app_profile(cfg: DaemonConfig, app_id: str, profile: str) -> bool:
     trimmed = app_id.strip()
     if not trimmed:
         return False
-    if profile not in VALID_PROFILES:
-        raise ValueError(f"invalid profile: {profile!r}")
-
+    target_list = cfg.apps_for_profile(profile)
     needle = trimmed.casefold()
-    cfg.auto_en_apps = [p for p in cfg.auto_en_apps if p.casefold() != needle]
-    cfg.browser_safe_apps = [p for p in cfg.browser_safe_apps if p.casefold() != needle]
-    cfg.standard_vi_apps = [p for p in cfg.standard_vi_apps if p.casefold() != needle]
-
-    if profile == "auto-en":
-        cfg.auto_en_apps.append(trimmed)
-    elif profile == "browser-safe":
-        cfg.browser_safe_apps.append(trimmed)
-    else:
-        cfg.standard_vi_apps.append(trimmed)
+    for prof in VALID_PROFILES:
+        apps = cfg.apps_for_profile(prof)
+        apps[:] = [p for p in apps if p.casefold() != needle]
+    target_list.append(trimmed)
     return True
 
 
 def remove_app_pattern(cfg: DaemonConfig, pattern: str, profile: str) -> bool:
-    if profile not in VALID_PROFILES:
-        raise ValueError(f"invalid profile: {profile!r}")
+    target_list = cfg.apps_for_profile(profile)
     needle = pattern.strip().casefold()
     if not needle:
         return False
-
-    if profile == "auto-en":
-        target_list = cfg.auto_en_apps
-    elif profile == "browser-safe":
-        target_list = cfg.browser_safe_apps
-    else:
-        target_list = cfg.standard_vi_apps
-
     filtered = [entry for entry in target_list if entry.casefold() != needle]
     if len(filtered) == len(target_list):
         return False
-
-    if profile == "auto-en":
-        cfg.auto_en_apps = filtered
-    elif profile == "browser-safe":
-        cfg.browser_safe_apps = filtered
-    else:
-        cfg.standard_vi_apps = filtered
+    target_list[:] = filtered
     return True
 
 
@@ -438,10 +606,272 @@ def collect_diagnostics(
     sock = socket_path if socket_path is not None else default_socket_path()
     cfg = config_path if config_path is not None else default_config_path()
     return {
-        "daemon": _query_systemd_unit(_DAEMON_UNIT),
-        "tray": _query_systemd_unit(_TRAY_UNIT),
+        "daemon": _query_systemd_unit(DAEMON_UNIT),
+        "tray": _query_systemd_unit(TRAY_UNIT),
         "socket_path": str(sock),
         "socket_exists": sock.exists(),
         "config_path": str(cfg),
         "config_exists": cfg.exists(),
     }
+
+
+def _match_kdl_raw_string_start(text: str, pos: int) -> tuple[int, int] | None:
+    n = len(text)
+    if text[pos] == "r":
+        if pos > 0 and (text[pos - 1].isalnum() or text[pos - 1] in ("_", "-")):
+            return None
+        j = pos + 1
+        while j < n and text[j] == "#":
+            j += 1
+        if j < n and text[j] == '"':
+            return (j - (pos + 1), j + 1)
+        return None
+    if text[pos] == "#":
+        j = pos
+        while j < n and text[j] == "#":
+            j += 1
+        if j < n and text[j] == '"':
+            return (j - pos, j + 1)
+    return None
+
+
+def _scan_kdl_lines(text: str) -> list[tuple[str, int, int]]:
+    lines: list[tuple[str, int, int]] = []
+    buf: list[str] = []
+    opens = 0
+    closes = 0
+    i = 0
+    n = len(text)
+    in_string = False
+    raw_hashes: int | None = None
+    block_comment_depth = 0
+
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+
+        if block_comment_depth > 0:
+            if ch == "/" and nxt == "*":
+                block_comment_depth += 1
+                i += 2
+                continue
+            if ch == "*" and nxt == "/":
+                block_comment_depth -= 1
+                i += 2
+                continue
+            if ch == "\n":
+                lines.append(("".join(buf), opens, closes))
+                buf.clear()
+                opens = 0
+                closes = 0
+            i += 1
+            continue
+
+        if raw_hashes is not None:
+            if ch == "\n":
+                lines.append(("".join(buf), opens, closes))
+                buf.clear()
+                opens = 0
+                closes = 0
+                i += 1
+                continue
+            if ch == '"':
+                end_pos = i + 1 + raw_hashes
+                if end_pos <= n and text[i + 1 : end_pos] == "#" * raw_hashes:
+                    buf.append(text[i:end_pos])
+                    raw_hashes = None
+                    i = end_pos
+                    continue
+            buf.append(ch)
+            i += 1
+            continue
+
+        if in_string:
+            if ch == "\n":
+                lines.append(("".join(buf), opens, closes))
+                buf.clear()
+                opens = 0
+                closes = 0
+                i += 1
+                continue
+            buf.append(ch)
+            if ch == "\\" and i + 1 < n:
+                buf.append(nxt)
+                i += 2
+                continue
+            if ch == '"':
+                in_string = False
+            i += 1
+            continue
+
+        if ch == "\n":
+            lines.append(("".join(buf), opens, closes))
+            buf.clear()
+            opens = 0
+            closes = 0
+            i += 1
+            continue
+
+        if ch == "/" and nxt == "/":
+            i += 2
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+
+        if ch == "/" and nxt == "*":
+            block_comment_depth = 1
+            i += 2
+            continue
+
+        if ch in ("r", "#"):
+            raw_match = _match_kdl_raw_string_start(text, i)
+            if raw_match is not None:
+                raw_hashes, next_pos = raw_match
+                buf.append(text[i:next_pos])
+                i = next_pos
+                continue
+
+        if ch == '"':
+            in_string = True
+            buf.append(ch)
+            i += 1
+            continue
+
+        if ch == "{":
+            opens += 1
+        elif ch == "}":
+            closes += 1
+        buf.append(ch)
+        i += 1
+
+    if buf or opens or closes:
+        lines.append(("".join(buf), opens, closes))
+    return lines
+
+
+def _extract_kdl_bind_token(stripped: str) -> str | None:
+    if not stripped or stripped.startswith("}"):
+        return None
+    if stripped.startswith('"'):
+        end = stripped.find('"', 1)
+        if end <= 1:
+            return None
+        return stripped[1:end]
+    token = stripped.split(None, 1)[0]
+    for stop in ("{", ";"):
+        idx = token.find(stop)
+        if idx != -1:
+            token = token[:idx]
+    return token or None
+
+
+def _normalize_niri_bind(raw_bind: str) -> str | None:
+    parts: list[str] = []
+    for part in raw_bind.split("+"):
+        token = part.strip()
+        if not token:
+            return None
+        lower = token.lower()
+        parts.append(_NIRI_TOKEN_ALIASES.get(lower, lower))
+    try:
+        return normalize_toggle_hotkey("+".join(parts))
+    except ValueError:
+        return None
+
+
+def _scan_niri_kdl(path: Path, target: str, visited: set[Path]) -> str | None:
+    try:
+        resolved = path.resolve(strict=False)
+    except OSError:
+        return None
+    if resolved in visited:
+        return None
+    visited.add(resolved)
+
+    try:
+        raw_text = path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+
+    depth = 0
+    binds_open_depth: int | None = None
+    pending_binds = False
+    skip_block_depth: int | None = None
+
+    for line, opens, closes in _scan_kdl_lines(raw_text):
+        stripped = line.strip()
+
+        if skip_block_depth is not None:
+            depth = max(0, depth + opens - closes)
+            if depth <= skip_block_depth:
+                skip_block_depth = None
+            continue
+
+        if not stripped:
+            continue
+
+        if stripped.startswith("/-"):
+            if opens > closes:
+                skip_block_depth = depth
+                depth += opens - closes
+            continue
+
+        if pending_binds:
+            if opens > closes and stripped.startswith("{"):
+                binds_open_depth = depth + 1
+                pending_binds = False
+                depth = max(0, depth + opens - closes)
+                continue
+            pending_binds = False
+
+        if binds_open_depth is None:
+            if depth == 0:
+                inc_match = _KDL_INCLUDE_RE.match(stripped)
+                if inc_match is not None:
+                    inc_raw = inc_match.group(1).strip()
+                    if inc_raw:
+                        inc_path = Path(inc_raw).expanduser()
+                        if not inc_path.is_absolute():
+                            inc_path = path.parent / inc_path
+                        conflict = _scan_niri_kdl(inc_path, target, visited)
+                        if conflict is not None:
+                            return conflict
+                elif _KDL_BINDS_RE.match(stripped):
+                    if opens > closes:
+                        binds_open_depth = depth + 1
+                    elif opens == 0 and closes == 0:
+                        pending_binds = True
+        elif depth == binds_open_depth:
+            raw_bind = _extract_kdl_bind_token(stripped)
+            if raw_bind is not None:
+                normalized = _normalize_niri_bind(raw_bind)
+                if normalized == target:
+                    return f"Conflicts with Niri bind ({raw_bind}) in {path.name}"
+
+        depth = max(0, depth + opens - closes)
+        if binds_open_depth is not None and depth < binds_open_depth:
+            binds_open_depth = None
+
+    return None
+
+
+def find_niri_hotkey_conflict(
+    hotkey: str,
+    niri_config_path: Path | None = None,
+) -> str | None:
+    try:
+        target = normalize_toggle_hotkey(hotkey)
+    except ValueError:
+        return None
+
+    if niri_config_path is not None:
+        root = niri_config_path
+    else:
+        xdg = os.environ.get("XDG_CONFIG_HOME")
+        root = (
+            Path(xdg) / "niri" / "config.kdl"
+            if xdg
+            else Path.home() / ".config" / "niri" / "config.kdl"
+        )
+
+    return _scan_niri_kdl(root, target, set())

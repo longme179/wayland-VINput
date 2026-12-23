@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+import copy
+from dataclasses import dataclass
 from pathlib import Path
 import sys
 
@@ -19,16 +23,17 @@ import ipc_client
 
 APP_ID = "io.github.longme179.WaylandVinput"
 RECONNECT_INTERVAL_MS = 1500
+HOTKEY_CAPTURE_TIMEOUT_SEC = 30
 DEFAULT_SIMULATE_INPUT = "nhungw loook turrn "
 
-PAGES: tuple[tuple[str, str, str, str], ...] = (
-    ("general", "General", "General", "preferences-system-symbolic"),
-    ("profiles", "App Profiles", "App Profiles", "application-x-executable-symbolic"),
-    ("macros", "Macros", "Macros", "document-edit-symbolic"),
-    ("sandbox", "Sandbox", "Sandbox & Diagnostics", "utilities-terminal-symbolic"),
+PAGES: tuple[tuple[str, str, str], ...] = (
+    ("general", "General", "preferences-system-symbolic"),
+    ("profiles", "App Profiles", "application-x-executable-symbolic"),
+    ("macros", "Macros", "document-edit-symbolic"),
+    ("sandbox", "Sandbox", "utilities-terminal-symbolic"),
 )
 
-VALID_PAGE_IDS: frozenset[str] = frozenset(page_id for page_id, _, _, _ in PAGES)
+VALID_PAGE_IDS: frozenset[str] = frozenset(page_id for page_id, _, _ in PAGES)
 
 PROFILE_OPTIONS: tuple[tuple[str, str], ...] = (
     ("standard-vi", "Standard Vietnamese"),
@@ -41,23 +46,262 @@ STRATEGY_OPTIONS: tuple[tuple[str, str], ...] = (
     ("shift-left", "Shift + Left"),
 )
 
-PROFILE_SECTIONS: tuple[tuple[str, str, str], ...] = (
+PROFILE_TABS: tuple[tuple[str, str, str], ...] = (
     (
         "auto-en",
         "Auto-English",
-        "Switch automatically to English passthrough for terminals, IDEs, and games",
+        "Automatically switch to English passthrough in terminals, IDEs, and games.",
     ),
     (
         "browser-safe",
         "Browser-Safe",
-        "Use omnibox-safe diacritic commits for web browsers",
+        "Use omnibox-safe commit sequences for web browsers and address bars.",
     ),
     (
         "standard-vi",
-        "Standard Vietnamese",
-        "Always start in Vietnamese Telex mode (overrides Browser-Safe and Auto-English)",
+        "Standard VI",
+        "Always start in Vietnamese Telex mode, overriding Browser-Safe and Auto-English.",
     ),
 )
+
+_GDK_MODIFIER_BY_NAME: dict[str, str] = {
+    "Control_L": "ctrl",
+    "Control_R": "ctrl",
+    "Alt_L": "alt",
+    "Alt_R": "alt",
+    "Meta_L": "alt",
+    "Meta_R": "alt",
+    "Shift_L": "shift",
+    "Shift_R": "shift",
+    "Super_L": "super",
+    "Super_R": "super",
+    "Hyper_L": "super",
+    "Hyper_R": "super",
+}
+
+_GDK_KEY_NAME_TO_CANONICAL: dict[str, str] = {
+    "space": "space",
+    "Tab": "tab",
+    "ISO_Left_Tab": "tab",
+    "Return": "enter",
+    "KP_Enter": "enter",
+    "BackSpace": "backspace",
+    "Escape": "esc",
+    "grave": "grave",
+    "asciitilde": "grave",
+    "minus": "minus",
+    "underscore": "minus",
+    "equal": "equal",
+    "plus": "equal",
+    "bracketleft": "leftbrace",
+    "braceleft": "leftbrace",
+    "bracketright": "rightbrace",
+    "braceright": "rightbrace",
+    "backslash": "backslash",
+    "bar": "backslash",
+    "semicolon": "semicolon",
+    "colon": "semicolon",
+    "apostrophe": "apostrophe",
+    "quotedbl": "apostrophe",
+    "comma": "comma",
+    "less": "comma",
+    "period": "dot",
+    "greater": "dot",
+    "slash": "slash",
+    "question": "slash",
+    "exclam": "1",
+    "at": "2",
+    "numbersign": "3",
+    "dollar": "4",
+    "percent": "5",
+    "asciicircum": "6",
+    "ampersand": "7",
+    "asterisk": "8",
+    "parenleft": "9",
+    "parenright": "0",
+    "Pause": "pause",
+    "Break": "pause",
+    "Scroll_Lock": "scrolllock",
+    "Insert": "insert",
+    "Caps_Lock": "capslock",
+    "Home": "home",
+    "End": "end",
+    "Page_Up": "pageup",
+    "Prior": "pageup",
+    "Page_Down": "pagedown",
+    "Next": "pagedown",
+    "Delete": "delete",
+    "Up": "up",
+    "Down": "down",
+    "Left": "left",
+    "Right": "right",
+    **{f"F{n}": f"f{n}" for n in range(1, 13)},
+}
+
+
+@dataclass(frozen=True)
+class RecorderResult:
+    kind: str
+    hotkey: str = ""
+    keycaps: tuple[str, ...] = ()
+    message: str = ""
+
+
+def gdk_key_name_to_canonical(key_name: str) -> str | None:
+    if len(key_name) == 1 and key_name.isascii() and key_name.isalnum():
+        return key_name.lower()
+    return _GDK_KEY_NAME_TO_CANONICAL.get(key_name)
+
+
+def gdk_modifiers_from_state(state: Gdk.ModifierType) -> set[str]:
+    mods: set[str] = set()
+    if bool(state & Gdk.ModifierType.CONTROL_MASK):
+        mods.add("ctrl")
+    if bool(state & Gdk.ModifierType.ALT_MASK):
+        mods.add("alt")
+    if bool(state & Gdk.ModifierType.SHIFT_MASK):
+        mods.add("shift")
+    if bool(state & Gdk.ModifierType.SUPER_MASK):
+        mods.add("super")
+    return mods
+
+
+class ShortcutRecorder:
+    def __init__(self) -> None:
+        self.active: bool = False
+        self._pressed_mods: set[str] = set()
+        self._chord_mods: set[str] = set()
+        self._poisoned: bool = False
+
+    def start(self) -> None:
+        self.active = True
+        self._pressed_mods.clear()
+        self._chord_mods.clear()
+        self._poisoned = False
+
+    def cancel(self) -> RecorderResult:
+        self.active = False
+        self._pressed_mods.clear()
+        self._chord_mods.clear()
+        self._poisoned = False
+        return RecorderResult(kind="cancel")
+
+    @staticmethod
+    def _ordered_mod_keycaps(mods: set[str]) -> tuple[str, ...]:
+        return tuple(
+            config_store.MODIFIER_KEYCAPS[m]
+            for m in config_store.MODIFIER_ORDER
+            if m in mods
+        )
+
+    def on_key_press(
+        self,
+        key_name: str,
+        extra_mods: set[str] | None = None,
+    ) -> RecorderResult:
+        if not self.active:
+            return RecorderResult(kind="none")
+
+        mod = _GDK_MODIFIER_BY_NAME.get(key_name)
+        if mod is not None:
+            if not self._pressed_mods:
+                self._chord_mods.clear()
+                self._poisoned = False
+            self._pressed_mods.add(mod)
+            self._chord_mods.add(mod)
+            return RecorderResult(
+                kind="preview",
+                keycaps=self._ordered_mod_keycaps(self._chord_mods),
+            )
+
+        effective_mods = set(self._pressed_mods)
+        if extra_mods:
+            effective_mods.update(extra_mods)
+
+        canonical_key = gdk_key_name_to_canonical(key_name)
+        if canonical_key == "esc" and not effective_mods:
+            return self.cancel()
+
+        if canonical_key is None:
+            if self._pressed_mods:
+                self._poisoned = True
+            return RecorderResult(kind="error", message=f"Unsupported key: {key_name}")
+
+        ordered_parts = [m for m in config_store.MODIFIER_ORDER if m in effective_mods]
+        ordered_parts.append(canonical_key)
+        candidate = "+".join(ordered_parts)
+        try:
+            canonical = config_store.normalize_toggle_hotkey(candidate)
+        except ValueError as err:
+            if self._pressed_mods:
+                self._poisoned = True
+            return RecorderResult(kind="error", message=str(err))
+
+        self.active = False
+        self._pressed_mods.clear()
+        self._chord_mods.clear()
+        self._poisoned = False
+        return RecorderResult(
+            kind="commit",
+            hotkey=canonical,
+            keycaps=tuple(config_store.hotkey_keycaps(canonical)),
+        )
+
+    def on_key_release(self, key_name: str) -> RecorderResult:
+        if not self.active:
+            return RecorderResult(kind="none")
+
+        mod = _GDK_MODIFIER_BY_NAME.get(key_name)
+        if mod is None:
+            return RecorderResult(kind="none")
+
+        self._pressed_mods.discard(mod)
+        if self._pressed_mods:
+            if self._poisoned:
+                return RecorderResult(kind="none")
+            return RecorderResult(
+                kind="preview",
+                keycaps=self._ordered_mod_keycaps(self._chord_mods),
+            )
+
+        candidate_mods = set(self._chord_mods)
+        was_poisoned = self._poisoned
+        self._chord_mods.clear()
+        self._poisoned = False
+
+        if was_poisoned or not candidate_mods:
+            return RecorderResult(kind="none")
+
+        if len(candidate_mods) >= 2:
+            ordered = "+".join(
+                m for m in config_store.MODIFIER_ORDER if m in candidate_mods
+            )
+            canonical = config_store.normalize_toggle_hotkey(ordered)
+            self.active = False
+            return RecorderResult(
+                kind="commit",
+                hotkey=canonical,
+                keycaps=tuple(config_store.hotkey_keycaps(canonical)),
+            )
+
+        return RecorderResult(
+            kind="error",
+            message="Press at least two modifiers (e.g. Ctrl+Shift) or a modifier with a key (e.g. Alt+Z)",
+        )
+
+
+def _profile_index(profile: str) -> int | None:
+    return next(
+        (i for i, (key, _) in enumerate(PROFILE_OPTIONS) if key == profile),
+        None,
+    )
+
+
+def _strategy_index(strategy: str) -> int | None:
+    return next(
+        (i for i, (key, _) in enumerate(STRATEGY_OPTIONS) if key == strategy),
+        None,
+    )
 
 
 def profile_display_name(profile: str) -> str:
@@ -67,11 +311,27 @@ def profile_display_name(profile: str) -> str:
     return profile
 
 
+def safe_format_hotkey_label(hotkey: str) -> str:
+    try:
+        return config_store.format_hotkey_label(hotkey)
+    except ValueError:
+        return hotkey
+
+
+def hotkey_mode_subtitle(hotkey: str) -> str:
+    try:
+        if config_store.is_modifier_only_hotkey(hotkey):
+            return "Modifier tap-and-release"
+        return "Key shortcut (swallowed)"
+    except ValueError:
+        return "Modifier tap-and-release"
+
+
 def format_macro_preview(trigger: str, replacement: str) -> str:
     clean_trigger = trigger.strip()
     clean_replacement = replacement.strip()
     if not clean_trigger or not clean_replacement:
-        return "Example: ko → không · Ko → Không · KO → KHÔNG"
+        return "ko → không · Ko → Không · KO → KHÔNG"
     low_t = clean_trigger.lower()
     low_r = clean_replacement
     cap_t = low_t[:1].upper() + low_t[1:]
@@ -89,15 +349,23 @@ def format_service_summary(service: dict) -> str:
     parts = [f"{active} ({sub})"]
     if isinstance(pid, int):
         parts.append(f"PID {pid}")
-        parts.append(config_store.format_rss_kb(rss_kb if isinstance(rss_kb, int) else None))
+        parts.append(
+            config_store.format_rss_kb(rss_kb if isinstance(rss_kb, int) else None)
+        )
     return " · ".join(parts)
 
 
-def format_diagnostics_text(diag: dict, live_state: dict | None) -> str:
+def format_diagnostics_text(
+    diag: dict,
+    live_state: dict | None,
+    toggle_hotkey: str = config_store.DEFAULT_TOGGLE_HOTKEY,
+) -> str:
     daemon = diag.get("daemon", {})
     tray = diag.get("tray", {})
+    hotkey_text = safe_format_hotkey_label(toggle_hotkey)
     lines = [
         "VINput Diagnostics",
+        f"Active hotkey: {hotkey_text} ({toggle_hotkey})",
         f"Daemon service: {format_service_summary(daemon)}",
         f"Tray service: {format_service_summary(tray)}",
         f"Socket: {diag.get('socket_path', '')} ({'present' if diag.get('socket_exists') else 'missing'})",
@@ -115,9 +383,30 @@ def format_diagnostics_text(diag: dict, live_state: dict | None) -> str:
     return "\n".join(lines)
 
 
-def build_keycap_box(keys: tuple[str, ...]) -> Gtk.Box:
-    box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+def _clear_box(box: Gtk.Box) -> None:
+    child = box.get_first_child()
+    while child is not None:
+        nxt = child.get_next_sibling()
+        box.remove(child)
+        child = nxt
+
+
+def build_keycap_box(
+    keys: tuple[str, ...] | list[str],
+    recording: bool = False,
+) -> Gtk.Box:
+    box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
     box.set_valign(Gtk.Align.CENTER)
+    populate_keycap_box(box, keys, recording=recording)
+    return box
+
+
+def populate_keycap_box(
+    box: Gtk.Box,
+    keys: tuple[str, ...] | list[str],
+    recording: bool = False,
+) -> None:
+    _clear_box(box)
     for idx, key in enumerate(keys):
         if idx > 0:
             plus = Gtk.Label(label="+")
@@ -125,8 +414,9 @@ def build_keycap_box(keys: tuple[str, ...]) -> Gtk.Box:
             box.append(plus)
         cap = Gtk.Label(label=key)
         cap.add_css_class("vinput-keycap")
+        if recording:
+            cap.add_css_class("recording")
         box.append(cap)
-    return box
 
 
 def load_app_css(display: Gdk.Display | None = None) -> Gtk.CssProvider:
@@ -153,8 +443,8 @@ class VinputWindow(Adw.ApplicationWindow):
         connect_ipc: bool = True,
     ) -> None:
         super().__init__(application=application, title="VINput Settings")
-        self.set_default_size(900, 640)
-        self.set_size_request(680, 480)
+        self.set_default_size(820, 560)
+        self.set_size_request(660, 460)
         self.set_icon_name("wayland-vinput")
         self.add_css_class("vinput-window")
 
@@ -166,34 +456,61 @@ class VinputWindow(Adw.ApplicationWindow):
         )
         self.config: config_store.DaemonConfig = self._load_initial_config()
 
+        self._style_manager = Adw.StyleManager.get_default()
+        self._dark_handler_id: int | None = self._style_manager.connect(
+            "notify::dark", self._on_style_dark_changed
+        )
+        self._sync_theme_class()
+
+        self._destroyed: bool = False
         self._live_state: dict | None = None
         self._syncing_controls: bool = False
         self._watcher = ipc_client.AsyncSocketWatcher(self.socket_path)
+        self._capture_lease = ipc_client.HotkeyCaptureLease(self.socket_path)
+        self._recorder = ShortcutRecorder()
+        self._recorder_error_msg: str | None = None
+        self._conflict_cache_gen: int = 0
+        self._conflict_cache_key: tuple[str, int] | None = None
+        self._conflict_cache_value: str | None = None
         self._watch_source_id: int | None = None
         self._reconnect_source_id: int | None = None
+        self._capture_timeout_source_id: int | None = None
+        self._restart_refresh_source_id: int | None = None
+        self._restart_cancellable: Gio.Cancellable | None = None
 
+        self._current_page_id: str | None = None
+        self._active_profile_tab: str = "auto-en"
         self._nav_rows: dict[str, Gtk.ListBoxRow] = {}
-        self._profile_groups: dict[str, Adw.PreferencesGroup] = {}
-        self._profile_count_badges: dict[str, Gtk.Label] = {}
-        self._profile_entries: dict[str, Gtk.Entry] = {}
-        self._profile_dynamic_rows: dict[str, list[Gtk.Widget]] = {
-            key: [] for key, _, _ in PROFILE_SECTIONS
-        }
+        self._row_meta: dict[Gtk.ListBoxRow, tuple[str, str]] = {}
+        self.profile_tab_buttons: dict[str, Gtk.Button] = {}
+        self._profile_dynamic_rows: list[Gtk.Widget] = []
         self._macro_dynamic_rows: list[Gtk.Widget] = []
+        self._macro_trigger_size_group = Gtk.SizeGroup(
+            mode=Gtk.SizeGroupMode.HORIZONTAL
+        )
         self._last_diagnostics: dict = {}
 
         self._build_layout()
-        self._sync_config_controls()
-        self._rebuild_profile_groups()
-        self._rebuild_macro_rows()
+        self._install_key_capture_controller()
+        self._sync_all_config_views()
         self._update_live_mode_ui()
         self._refresh_diagnostics()
         self.select_page("general")
 
+        self.connect("notify::is-active", self._on_window_is_active_changed)
         self.connect("close-request", self._on_close_request)
         self.connect("destroy", self._on_destroy)
         if connect_ipc:
             self._connect_ipc()
+
+    @contextmanager
+    def _suppressing_control_signals(self) -> Iterator[None]:
+        prev = self._syncing_controls
+        self._syncing_controls = True
+        try:
+            yield
+        finally:
+            self._syncing_controls = prev
 
     def _load_initial_config(self) -> config_store.DaemonConfig:
         try:
@@ -201,11 +518,41 @@ class VinputWindow(Adw.ApplicationWindow):
         except (OSError, ValueError):
             return config_store.DaemonConfig()
 
+    def _sync_theme_class(self, is_dark: bool | None = None) -> None:
+        dark = self._style_manager.get_dark() if is_dark is None else bool(is_dark)
+        if dark:
+            self.remove_css_class("vinput-light")
+            self.add_css_class("vinput-dark")
+        else:
+            self.remove_css_class("vinput-dark")
+            self.add_css_class("vinput-light")
+
+    def _on_style_dark_changed(self, _manager: Adw.StyleManager, _pspec: object) -> None:
+        self._sync_theme_class()
+
+    def _on_window_is_active_changed(
+        self,
+        _window: Gtk.Window,
+        _pspec: object,
+    ) -> None:
+        if not self.is_active() and (
+            self._recorder.active or self._capture_lease.is_active
+        ):
+            self._stop_hotkey_recording()
+
+    def _install_key_capture_controller(self) -> None:
+        self._key_controller = Gtk.EventControllerKey()
+        self._key_controller.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        self._key_controller.connect("key-pressed", self._on_capture_key_pressed)
+        self._key_controller.connect("key-released", self._on_capture_key_released)
+        self.add_controller(self._key_controller)
+
     def _build_layout(self) -> None:
         self.toast_overlay = Adw.ToastOverlay()
         self.split_view = Adw.NavigationSplitView(
-            min_sidebar_width=238,
-            max_sidebar_width=268,
+            min_sidebar_width=204,
+            max_sidebar_width=228,
+            sidebar_width_fraction=0.25,
         )
         self.split_view.set_sidebar(self._build_sidebar())
         self.split_view.set_content(self._build_content())
@@ -214,36 +561,25 @@ class VinputWindow(Adw.ApplicationWindow):
 
     def _build_sidebar(self) -> Adw.NavigationPage:
         toolbar_view = Adw.ToolbarView()
+        toolbar_view.add_css_class("vinput-sidebar-pane")
+
         header = Adw.HeaderBar()
         header.set_show_end_title_buttons(False)
         header.set_show_title(False)
         toolbar_view.add_top_bar(header)
 
-        sidebar_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        sidebar_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         sidebar_box.add_css_class("vinput-sidebar-box")
 
-        brand_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        brand_row.add_css_class("vinput-brand-row")
-        brand_row.set_valign(Gtk.Align.CENTER)
-
-        brand_text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
-        brand_text.set_hexpand(True)
+        brand_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+        brand_box.add_css_class("vinput-brand-box")
         brand_title = Gtk.Label(label="VINput", xalign=0.0)
         brand_title.add_css_class("vinput-brand-title")
-        brand_subtitle = Gtk.Label(label="Telex IME", xalign=0.0)
+        brand_subtitle = Gtk.Label(label="Wayland Telex", xalign=0.0)
         brand_subtitle.add_css_class("vinput-brand-subtitle")
-        brand_text.append(brand_title)
-        brand_text.append(brand_subtitle)
-
-        self.sidebar_mode_btn = Gtk.Button(label="OFF")
-        self.sidebar_mode_btn.add_css_class("vinput-mode-pill")
-        self.sidebar_mode_btn.set_valign(Gtk.Align.CENTER)
-        self.sidebar_mode_btn.set_tooltip_text("Click to toggle Vietnamese / English")
-        self.sidebar_mode_btn.connect("clicked", self._on_toggle_mode_clicked)
-
-        brand_row.append(brand_text)
-        brand_row.append(self.sidebar_mode_btn)
-        sidebar_box.append(brand_row)
+        brand_box.append(brand_title)
+        brand_box.append(brand_subtitle)
+        sidebar_box.append(brand_box)
 
         self.nav_list = Gtk.ListBox()
         self.nav_list.set_selection_mode(Gtk.SelectionMode.SINGLE)
@@ -251,47 +587,78 @@ class VinputWindow(Adw.ApplicationWindow):
         self.nav_list.add_css_class("vinput-nav-list")
         self.nav_list.set_vexpand(True)
 
-        for page_id, nav_label, page_title, icon_name in PAGES:
+        for page_id, page_title, icon_name in PAGES:
             row = Gtk.ListBoxRow()
-            row.page_id = page_id
-            row.page_title = page_title
-            inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=9)
             icon = Gtk.Image.new_from_icon_name(icon_name)
             icon.set_pixel_size(16)
-            label = Gtk.Label(label=nav_label, xalign=0.0)
-            label.set_ellipsize(Pango.EllipsizeMode.END)
+            label = Gtk.Label(label=page_title, xalign=0.0)
             inner.append(icon)
             inner.append(label)
             row.set_child(inner)
             self.nav_list.append(row)
             self._nav_rows[page_id] = row
+            self._row_meta[row] = (page_id, page_title)
 
         self.nav_list.connect("row-selected", self._on_nav_row_selected)
         sidebar_box.append(self.nav_list)
 
-        conn_pill = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        conn_pill.add_css_class("vinput-conn-pill")
-        conn_pill.set_halign(Gtk.Align.FILL)
+        conn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=7)
+        conn_row.add_css_class("vinput-conn-row")
+        conn_row.set_halign(Gtk.Align.START)
         self.conn_dot = Gtk.Box()
         self.conn_dot.add_css_class("vinput-conn-dot")
         self.conn_dot.set_valign(Gtk.Align.CENTER)
-        self.conn_label = Gtk.Label(label="Daemon offline", xalign=0.0)
-        self.conn_label.set_ellipsize(Pango.EllipsizeMode.END)
-        conn_pill.append(self.conn_dot)
-        conn_pill.append(self.conn_label)
-        sidebar_box.append(conn_pill)
+        self.conn_label = Gtk.Label(label="Offline", xalign=0.0)
+        self.conn_label.add_css_class("vinput-conn-label")
+        conn_row.append(self.conn_dot)
+        conn_row.append(self.conn_label)
+        sidebar_box.append(conn_row)
 
         toolbar_view.set_content(sidebar_box)
         return Adw.NavigationPage.new(toolbar_view, "VINput")
 
     def _build_content(self) -> Adw.NavigationPage:
         toolbar_view = Adw.ToolbarView()
+        toolbar_view.add_css_class("vinput-content-pane")
+
         header = Adw.HeaderBar()
+        header.add_css_class("vinput-content-header")
+
+        self.header_title_label = Gtk.Label(label="General")
+        self.header_title_label.add_css_class("vinput-header-title")
+        header.set_title_widget(self.header_title_label)
+
+        self.reload_btn = Gtk.Button.new_from_icon_name("view-refresh-symbolic")
+        self.reload_btn.add_css_class("vinput-icon-btn")
+        self.reload_btn.set_valign(Gtk.Align.CENTER)
+        self.reload_btn.set_tooltip_text("Reload configuration")
+        self.reload_btn.connect("clicked", self._on_reload_clicked)
+        header.pack_end(self.reload_btn)
+
+        mode_segmented = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
+        mode_segmented.add_css_class("vinput-mode-segmented")
+        mode_segmented.set_valign(Gtk.Align.CENTER)
+
+        self.seg_vi_btn = Gtk.Button(label="VI")
+        self.seg_vi_btn.add_css_class("vinput-mode-seg")
+        self.seg_vi_btn.set_tooltip_text("Switch to Vietnamese (Telex)")
+        self.seg_vi_btn.connect("clicked", lambda _b: self._set_live_enabled(True))
+
+        self.seg_en_btn = Gtk.Button(label="EN")
+        self.seg_en_btn.add_css_class("vinput-mode-seg")
+        self.seg_en_btn.set_tooltip_text("Switch to English passthrough")
+        self.seg_en_btn.connect("clicked", lambda _b: self._set_live_enabled(False))
+
+        mode_segmented.append(self.seg_vi_btn)
+        mode_segmented.append(self.seg_en_btn)
+        header.pack_end(mode_segmented)
+
         toolbar_view.add_top_bar(header)
 
         self.stack = Gtk.Stack()
         self.stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
-        self.stack.set_transition_duration(150)
+        self.stack.set_transition_duration(120)
 
         self.stack.add_named(self._wrap_page(self._build_general_page()), "general")
         self.stack.add_named(self._wrap_page(self._build_profiles_page()), "profiles")
@@ -303,7 +670,7 @@ class VinputWindow(Adw.ApplicationWindow):
         return self.content_page
 
     def _wrap_page(self, child: Gtk.Widget) -> Gtk.ScrolledWindow:
-        clamp = Adw.Clamp(maximum_size=720, tightening_threshold=560)
+        clamp = Adw.Clamp(maximum_size=680, tightening_threshold=520)
         clamp.set_child(child)
         scroller = Gtk.ScrolledWindow()
         scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
@@ -311,58 +678,105 @@ class VinputWindow(Adw.ApplicationWindow):
         return scroller
 
     def _build_general_page(self) -> Gtk.Box:
-        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=22)
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
         page.add_css_class("vinput-page-box")
 
-        self.hero_card = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
-        self.hero_card.add_css_class("vinput-card")
-        self.hero_card.add_css_class("vinput-hero-card")
-        self.hero_card.set_valign(Gtk.Align.START)
+        focus_group = Adw.PreferencesGroup(title="Current Focus")
+        focus_row = Gtk.ListBoxRow(activatable=False, selectable=False)
+        focus_row.add_css_class("vinput-focus-row")
+        focus_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        focus_box.set_valign(Gtk.Align.CENTER)
 
-        self.hero_emblem = Gtk.Label(label="--")
-        self.hero_emblem.add_css_class("vinput-hero-emblem")
-        self.hero_emblem.set_valign(Gtk.Align.CENTER)
-        self.hero_card.append(self.hero_emblem)
-
-        hero_text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        hero_text.set_hexpand(True)
-        hero_text.set_valign(Gtk.Align.CENTER)
-        self.hero_title = Gtk.Label(label="Daemon Offline", xalign=0.0)
-        self.hero_title.add_css_class("vinput-hero-title")
-        self.hero_subtitle = Gtk.Label(
-            label="Start wayland-vinput daemon for live mode switching",
+        focus_left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        focus_left.set_hexpand(True)
+        self.focus_app_label = Gtk.Label(label="No active window", xalign=0.0)
+        self.focus_app_label.set_use_markup(False)
+        self.focus_app_label.add_css_class("vinput-focus-app")
+        self.focus_app_label.set_ellipsize(Pango.EllipsizeMode.END)
+        self.focus_profile_label = Gtk.Label(
+            label="Changes save directly to config.toml",
             xalign=0.0,
         )
-        self.hero_subtitle.add_css_class("vinput-hero-subtitle")
-        self.hero_subtitle.set_ellipsize(Pango.EllipsizeMode.END)
-        hero_text.append(self.hero_title)
-        hero_text.append(self.hero_subtitle)
-        self.hero_card.append(hero_text)
+        self.focus_profile_label.set_use_markup(False)
+        self.focus_profile_label.add_css_class("vinput-focus-profile")
+        self.focus_profile_label.set_ellipsize(Pango.EllipsizeMode.END)
+        focus_left.append(self.focus_app_label)
+        focus_left.append(self.focus_profile_label)
 
-        hero_actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        hero_actions.set_valign(Gtk.Align.CENTER)
+        self.focus_mode_label = Gtk.Label(label="Daemon Offline")
+        self.focus_mode_label.add_css_class("vinput-focus-mode")
+        self.focus_mode_label.set_valign(Gtk.Align.CENTER)
 
-        segmented = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
-        segmented.add_css_class("vinput-segmented")
-        self.seg_vi_btn = Gtk.Button(label="VI")
-        self.seg_vi_btn.add_css_class("vinput-seg-btn")
-        self.seg_vi_btn.connect("clicked", lambda _b: self._set_live_enabled(True))
-        self.seg_en_btn = Gtk.Button(label="EN")
-        self.seg_en_btn.add_css_class("vinput-seg-btn")
-        self.seg_en_btn.connect("clicked", lambda _b: self._set_live_enabled(False))
-        segmented.append(self.seg_vi_btn)
-        segmented.append(self.seg_en_btn)
-        hero_actions.append(segmented)
+        focus_box.append(focus_left)
+        focus_box.append(self.focus_mode_label)
+        focus_row.set_child(focus_box)
+        focus_group.add(focus_row)
+        page.append(focus_group)
 
-        reload_btn = Gtk.Button.new_from_icon_name("view-refresh-symbolic")
-        reload_btn.add_css_class("flat")
-        reload_btn.add_css_class("circular")
-        reload_btn.set_tooltip_text("Reload configuration")
-        reload_btn.connect("clicked", self._on_reload_clicked)
-        hero_actions.append(reload_btn)
+        shortcuts_group = Adw.PreferencesGroup(title="Shortcuts")
 
-        self.hero_card.append(hero_actions)
-        page.append(self.hero_card)
+        self.toggle_hotkey_row = Adw.ActionRow(use_markup=False)
+        self.toggle_hotkey_row.set_title("Toggle Vietnamese / English")
+        self.toggle_hotkey_row.set_subtitle("Modifier tap-and-release")
+
+        hotkey_controls = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        hotkey_controls.set_valign(Gtk.Align.CENTER)
+
+        self.hotkey_keycaps_box = build_keycap_box(("Ctrl", "Shift"))
+        hotkey_controls.append(self.hotkey_keycaps_box)
+
+        self.record_hotkey_btn = Gtk.Button(label="Record...")
+        self.record_hotkey_btn.add_css_class("vinput-btn-secondary")
+        self.record_hotkey_btn.add_css_class("vinput-btn-record")
+        self.record_hotkey_btn.set_valign(Gtk.Align.CENTER)
+        self.record_hotkey_btn.connect("clicked", self._on_record_hotkey_clicked)
+        hotkey_controls.append(self.record_hotkey_btn)
+
+        self.presets_popover = Gtk.Popover()
+        self.presets_popover.set_has_arrow(True)
+        self.presets_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        self.presets_box.set_margin_top(6)
+        self.presets_box.set_margin_bottom(6)
+        self.presets_box.set_margin_start(6)
+        self.presets_box.set_margin_end(6)
+        self.presets_popover.set_child(self.presets_box)
+        self.presets_popover.connect("show", self._refresh_presets_popover)
+
+        self.presets_menu_btn = Gtk.MenuButton(label="Presets")
+        self.presets_menu_btn.set_always_show_arrow(True)
+        self.presets_menu_btn.add_css_class("vinput-btn-secondary")
+        self.presets_menu_btn.set_valign(Gtk.Align.CENTER)
+        self.presets_menu_btn.set_popover(self.presets_popover)
+        hotkey_controls.append(self.presets_menu_btn)
+
+        self.toggle_hotkey_row.add_suffix(hotkey_controls)
+        shortcuts_group.add(self.toggle_hotkey_row)
+
+        self.hotkey_advisory_row = Gtk.ListBoxRow(activatable=False, selectable=False)
+        self.hotkey_advisory_row.add_css_class("vinput-advisory-row")
+        advisory_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        advisory_box.set_valign(Gtk.Align.CENTER)
+        advisory_icon = Gtk.Image.new_from_icon_name("dialog-warning-symbolic")
+        advisory_icon.set_pixel_size(14)
+        advisory_icon.add_css_class("vinput-advisory-icon")
+        self.hotkey_advisory_label = Gtk.Label(label="", xalign=0.0)
+        self.hotkey_advisory_label.set_use_markup(False)
+        self.hotkey_advisory_label.add_css_class("vinput-advisory-text")
+        self.hotkey_advisory_label.set_wrap(True)
+        self.hotkey_advisory_label.set_hexpand(True)
+        advisory_box.append(advisory_icon)
+        advisory_box.append(self.hotkey_advisory_label)
+        self.hotkey_advisory_row.set_child(advisory_box)
+        self.hotkey_advisory_row.set_visible(False)
+        shortcuts_group.add(self.hotkey_advisory_row)
+
+        emergency_row = Adw.ActionRow(use_markup=False)
+        emergency_row.set_title("Emergency Ungrab")
+        emergency_row.set_subtitle("Always active safety release")
+        emergency_row.add_suffix(build_keycap_box(("Ctrl", "Alt", "Shift", "Esc")))
+        shortcuts_group.add(emergency_row)
+
+        page.append(shortcuts_group)
 
         behavior_group = Adw.PreferencesGroup(title="Typing Behavior")
 
@@ -380,7 +794,9 @@ class VinputWindow(Adw.ApplicationWindow):
         self.default_profile_row.set_model(
             Gtk.StringList.new([label for _, label in PROFILE_OPTIONS])
         )
-        self.default_profile_row.connect("notify::selected", self._on_default_profile_changed)
+        self.default_profile_row.connect(
+            "notify::selected", self._on_default_profile_changed
+        )
         behavior_group.add(self.default_profile_row)
 
         self.strategy_row = Adw.ComboRow(
@@ -394,33 +810,36 @@ class VinputWindow(Adw.ApplicationWindow):
         behavior_group.add(self.strategy_row)
 
         page.append(behavior_group)
-
-        hotkeys_group = Adw.PreferencesGroup(title="Hotkeys")
-
-        toggle_row = Adw.ActionRow(use_markup=False)
-        toggle_row.set_title("Toggle Vietnamese / English")
-        toggle_row.set_subtitle("Switch active input mode for the focused window")
-        toggle_row.add_suffix(build_keycap_box(("Ctrl", "Shift")))
-        hotkeys_group.add(toggle_row)
-
-        emergency_row = Adw.ActionRow(use_markup=False)
-        emergency_row.set_title("Emergency Ungrab & Exit")
-        emergency_row.set_subtitle("Immediately release grabbed keyboards and exit the daemon")
-        emergency_row.add_suffix(build_keycap_box(("Ctrl", "Alt", "Shift", "Esc")))
-        hotkeys_group.add(emergency_row)
-
-        page.append(hotkeys_group)
         return page
 
     def _build_profiles_page(self) -> Gtk.Box:
-        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=20)
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
         page.add_css_class("vinput-page-box")
 
-        toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        tab_track = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
+        tab_track.set_homogeneous(True)
+        tab_track.add_css_class("vinput-tab-segmented")
+
+        for profile_key, tab_title, _ in PROFILE_TABS:
+            btn = Gtk.Button(label=tab_title)
+            btn.add_css_class("vinput-tab-seg")
+            btn.connect(
+                "clicked",
+                lambda _b, key=profile_key: self.select_profile_tab(key),
+            )
+            tab_track.append(btn)
+            self.profile_tab_buttons[profile_key] = btn
+
+        page.append(tab_track)
+
+        toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         self.profile_search = Gtk.SearchEntry()
-        self.profile_search.set_placeholder_text("Filter app patterns...")
+        self.profile_search.add_css_class("vinput-search-entry")
+        self.profile_search.set_placeholder_text("Filter patterns...")
         self.profile_search.set_hexpand(True)
-        self.profile_search.connect("search-changed", lambda _e: self._rebuild_profile_groups())
+        self.profile_search.connect(
+            "search-changed", lambda _e: self._rebuild_active_profile_group()
+        )
         toolbar.append(self.profile_search)
 
         self.window_picker_popover = Gtk.Popover()
@@ -430,127 +849,120 @@ class VinputWindow(Adw.ApplicationWindow):
         self.window_picker_box.set_margin_bottom(10)
         self.window_picker_box.set_margin_start(10)
         self.window_picker_box.set_margin_end(10)
-        self.window_picker_box.set_size_request(360, -1)
+        self.window_picker_box.set_size_request(340, -1)
 
         picker_scroller = Gtk.ScrolledWindow()
         picker_scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         picker_scroller.set_propagate_natural_height(True)
-        picker_scroller.set_max_content_height(320)
+        picker_scroller.set_max_content_height(300)
         picker_scroller.set_child(self.window_picker_box)
         self.window_picker_popover.set_child(picker_scroller)
         self.window_picker_popover.connect("show", self._refresh_window_picker)
 
-        picker_btn = Gtk.MenuButton(label="Pick Open Window")
-        picker_btn.add_css_class("vinput-primary-pill")
-        picker_btn.set_popover(self.window_picker_popover)
-        toolbar.append(picker_btn)
+        self.window_picker_btn = Gtk.MenuButton(label="Pick Window")
+        self.window_picker_btn.set_always_show_arrow(True)
+        self.window_picker_btn.add_css_class("vinput-btn-secondary")
+        self.window_picker_btn.set_popover(self.window_picker_popover)
+        toolbar.append(self.window_picker_btn)
 
         page.append(toolbar)
 
-        for profile_key, title, description in PROFILE_SECTIONS:
-            group = Adw.PreferencesGroup(title=title, description=description)
-            count_badge = Gtk.Label(label="0")
-            count_badge.add_css_class("vinput-count-badge")
-            count_badge.set_valign(Gtk.Align.CENTER)
-            group.set_header_suffix(count_badge)
-            self._profile_count_badges[profile_key] = count_badge
+        self.active_profile_group = Adw.PreferencesGroup()
 
-            add_row = Gtk.ListBoxRow(activatable=False, selectable=False)
-            add_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-            add_box.add_css_class("vinput-inline-add-box")
-            entry = Gtk.Entry()
-            entry.set_placeholder_text("app_id or prefix*")
-            entry.set_hexpand(True)
-            entry.connect("activate", lambda _e, key=profile_key: self._on_add_profile_pattern(key))
-            add_btn = Gtk.Button(label="Add")
-            add_btn.add_css_class("vinput-tonal-pill")
-            add_btn.connect("clicked", lambda _b, key=profile_key: self._on_add_profile_pattern(key))
-            add_box.append(entry)
-            add_box.append(add_btn)
-            add_row.set_child(add_box)
-            group.add(add_row)
+        header_row = Gtk.ListBoxRow(activatable=False, selectable=False)
+        header_row.add_css_class("vinput-profile-header-row")
+        header_inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
 
-            self._profile_groups[profile_key] = group
-            self._profile_entries[profile_key] = entry
-            page.append(group)
+        self.active_profile_desc_label = Gtk.Label(label="", xalign=0.0)
+        self.active_profile_desc_label.add_css_class("vinput-muted-caption")
+        self.active_profile_desc_label.set_wrap(True)
+        header_inner.append(self.active_profile_desc_label)
+
+        add_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.profile_add_entry = Gtk.Entry()
+        self.profile_add_entry.set_placeholder_text("app_id or glob*")
+        self.profile_add_entry.set_hexpand(True)
+        self.profile_add_entry.connect("activate", self._on_add_active_profile_pattern)
+        self.profile_add_btn = Gtk.Button(label="Add")
+        self.profile_add_btn.add_css_class("vinput-btn-secondary")
+        self.profile_add_btn.connect("clicked", self._on_add_active_profile_pattern)
+        add_bar.append(self.profile_add_entry)
+        add_bar.append(self.profile_add_btn)
+        header_inner.append(add_bar)
+
+        header_row.set_child(header_inner)
+        self.active_profile_group.add(header_row)
+        page.append(self.active_profile_group)
 
         return page
 
     def _build_macros_page(self) -> Gtk.Box:
-        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=20)
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
         page.add_css_class("vinput-page-box")
 
-        add_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-        add_card.add_css_class("vinput-card")
+        composer_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        composer_card.add_css_class("vinput-inset-card")
 
-        header_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-        title_lbl = Gtk.Label(label="Add Macro", xalign=0.0)
-        title_lbl.add_css_class("vinput-card-title")
-        sub_lbl = Gtk.Label(
-            label="Expand shorthand triggers on word boundary with automatic case matching",
-            xalign=0.0,
-        )
-        sub_lbl.add_css_class("vinput-card-subtitle")
-        header_box.append(title_lbl)
-        header_box.append(sub_lbl)
-        add_card.append(header_box)
-
-        inputs_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        inputs_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         self.macro_trigger_entry = Gtk.Entry()
-        self.macro_trigger_entry.set_placeholder_text("ko")
-        self.macro_trigger_entry.set_width_chars(12)
+        self.macro_trigger_entry.set_placeholder_text("Trigger")
+        self.macro_trigger_entry.set_width_chars(11)
         self.macro_trigger_entry.connect("changed", self._update_macro_preview)
         self.macro_trigger_entry.connect("activate", self._on_add_macro_clicked)
 
         arrow_lbl = Gtk.Label(label="→")
-        arrow_lbl.add_css_class("dim-label")
+        arrow_lbl.add_css_class("vinput-muted-caption")
 
         self.macro_replacement_entry = Gtk.Entry()
-        self.macro_replacement_entry.set_placeholder_text("không")
+        self.macro_replacement_entry.set_placeholder_text("Replacement")
         self.macro_replacement_entry.set_hexpand(True)
         self.macro_replacement_entry.connect("changed", self._update_macro_preview)
         self.macro_replacement_entry.connect("activate", self._on_add_macro_clicked)
 
         add_macro_btn = Gtk.Button(label="Add")
-        add_macro_btn.add_css_class("vinput-primary-pill")
+        add_macro_btn.add_css_class("vinput-btn-primary")
         add_macro_btn.connect("clicked", self._on_add_macro_clicked)
 
         inputs_row.append(self.macro_trigger_entry)
         inputs_row.append(arrow_lbl)
         inputs_row.append(self.macro_replacement_entry)
         inputs_row.append(add_macro_btn)
-        add_card.append(inputs_row)
+        composer_card.append(inputs_row)
 
         self.macro_preview_label = Gtk.Label(
             label=format_macro_preview("", ""),
             xalign=0.0,
         )
+        self.macro_preview_label.set_use_markup(False)
         self.macro_preview_label.add_css_class("vinput-macro-preview")
         self.macro_preview_label.set_wrap(True)
-        add_card.append(self.macro_preview_label)
+        composer_card.append(self.macro_preview_label)
 
-        page.append(add_card)
+        page.append(composer_card)
 
         self.macro_search = Gtk.SearchEntry()
+        self.macro_search.add_css_class("vinput-search-entry")
         self.macro_search.set_placeholder_text("Filter macros...")
-        self.macro_search.connect("search-changed", lambda _e: self._rebuild_macro_rows())
+        self.macro_search.connect(
+            "search-changed", lambda _e: self._rebuild_macro_rows()
+        )
         page.append(self.macro_search)
 
-        self.macros_group = Adw.PreferencesGroup(title="Active Macros")
+        self.macros_group = Adw.PreferencesGroup(title="Saved Macros")
         page.append(self.macros_group)
         return page
 
     def _build_sandbox_page(self) -> Gtk.Box:
-        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=20)
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
         page.add_css_class("vinput-page-box")
 
-        sandbox_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-        sandbox_card.add_css_class("vinput-card")
+        sandbox_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        sandbox_card.add_css_class("vinput-inset-card")
 
         sandbox_header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         sandbox_titles = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
         sandbox_titles.set_hexpand(True)
-        sandbox_title = Gtk.Label(label="Live Typing Sandbox", xalign=0.0)
+        sandbox_title = Gtk.Label(label="Live Typing Area", xalign=0.0)
         sandbox_title.add_css_class("vinput-card-title")
         sandbox_sub = Gtk.Label(
             label="Test Vietnamese Telex input, double-key undo, and Shift+Enter directly",
@@ -561,7 +973,7 @@ class VinputWindow(Adw.ApplicationWindow):
         sandbox_titles.append(sandbox_sub)
 
         clear_btn = Gtk.Button(label="Clear")
-        clear_btn.add_css_class("vinput-tonal-pill")
+        clear_btn.add_css_class("vinput-btn-secondary")
         clear_btn.set_valign(Gtk.Align.CENTER)
         clear_btn.connect("clicked", self._on_clear_sandbox_clicked)
         sandbox_header.append(sandbox_titles)
@@ -584,12 +996,14 @@ class VinputWindow(Adw.ApplicationWindow):
         self.sandbox_placeholder.add_css_class("vinput-sandbox-placeholder")
         self.sandbox_placeholder.set_can_target(False)
         self.sandbox_placeholder.set_wrap(True)
-        self.sandbox_view.get_buffer().connect("changed", self._on_sandbox_buffer_changed)
+        self.sandbox_view.get_buffer().connect(
+            "changed", self._on_sandbox_buffer_changed
+        )
 
         sandbox_scroller = Gtk.ScrolledWindow()
         sandbox_scroller.add_css_class("vinput-sandbox-frame")
-        sandbox_scroller.set_min_content_height(120)
-        sandbox_scroller.set_max_content_height(200)
+        sandbox_scroller.set_min_content_height(104)
+        sandbox_scroller.set_max_content_height(180)
         sandbox_scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         sandbox_scroller.set_child(self.sandbox_view)
 
@@ -599,11 +1013,11 @@ class VinputWindow(Adw.ApplicationWindow):
         sandbox_card.append(sandbox_overlay)
         page.append(sandbox_card)
 
-        sim_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-        sim_card.add_css_class("vinput-card")
+        sim_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        sim_card.add_css_class("vinput-inset-card")
 
         sim_titles = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-        sim_title = Gtk.Label(label="Telex Simulator", xalign=0.0)
+        sim_title = Gtk.Label(label="Telex Engine Trace", xalign=0.0)
         sim_title.add_css_class("vinput-card-title")
         sim_sub = Gtk.Label(
             label="Inspect step-by-step Telex diff traces using wayland-vinput --simulate",
@@ -614,13 +1028,13 @@ class VinputWindow(Adw.ApplicationWindow):
         sim_titles.append(sim_sub)
         sim_card.append(sim_titles)
 
-        sim_controls = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        sim_controls = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         self.sim_entry = Gtk.Entry()
         self.sim_entry.set_text(DEFAULT_SIMULATE_INPUT)
         self.sim_entry.set_hexpand(True)
         self.sim_entry.connect("activate", self._on_simulate_clicked)
         sim_btn = Gtk.Button(label="Simulate")
-        sim_btn.add_css_class("vinput-primary-pill")
+        sim_btn.add_css_class("vinput-btn-primary")
         sim_btn.connect("clicked", self._on_simulate_clicked)
         sim_controls.append(self.sim_entry)
         sim_controls.append(sim_btn)
@@ -632,42 +1046,55 @@ class VinputWindow(Adw.ApplicationWindow):
         self.sim_output_view.set_cursor_visible(False)
         self.sim_output_view.set_monospace(True)
         self.sim_output_view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
-        self.sim_output_view.set_top_margin(10)
-        self.sim_output_view.set_bottom_margin(10)
-        self.sim_output_view.set_left_margin(12)
-        self.sim_output_view.set_right_margin(12)
+        self.sim_output_view.set_top_margin(8)
+        self.sim_output_view.set_bottom_margin(8)
+        self.sim_output_view.set_left_margin(10)
+        self.sim_output_view.set_right_margin(10)
         self.sim_output_view.get_buffer().set_text(
             "Click Simulate to inspect the Telex engine diff trace."
         )
 
-        sim_scroller = Gtk.ScrolledWindow()
-        sim_scroller.add_css_class("vinput-trace-frame")
-        sim_scroller.set_min_content_height(120)
-        sim_scroller.set_max_content_height(220)
-        sim_scroller.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
-        sim_scroller.set_child(self.sim_output_view)
-        sim_card.append(sim_scroller)
+        self.sim_scroller = Gtk.ScrolledWindow()
+        self.sim_scroller.add_css_class("vinput-trace-frame")
+        self.sim_scroller.set_min_content_height(104)
+        self.sim_scroller.set_max_content_height(200)
+        self.sim_scroller.set_propagate_natural_height(True)
+        self.sim_scroller.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        self.sim_scroller.set_child(self.sim_output_view)
+        sim_card.append(self.sim_scroller)
         page.append(sim_card)
 
-        health_group = Adw.PreferencesGroup(title="System &amp; Daemon Health")
+        health_group = Adw.PreferencesGroup(title="System Health")
         refresh_diag_btn = Gtk.Button.new_from_icon_name("view-refresh-symbolic")
-        refresh_diag_btn.add_css_class("flat")
+        refresh_diag_btn.add_css_class("vinput-icon-btn")
         refresh_diag_btn.set_tooltip_text("Refresh diagnostics")
-        refresh_diag_btn.connect("clicked", lambda _b: self._refresh_diagnostics(show_toast=True))
+        refresh_diag_btn.connect(
+            "clicked", lambda _b: self._refresh_diagnostics(show_toast=True)
+        )
         health_group.set_header_suffix(refresh_diag_btn)
+
+        self.diag_hotkey_row = Adw.ActionRow(use_markup=False)
+        self.diag_hotkey_row.set_title("Active Hotkey")
+        self.diag_hotkey_tag = Gtk.Label(label="Ctrl + Shift")
+        self.diag_hotkey_tag.add_css_class("vinput-status-tag")
+        self.diag_hotkey_tag.add_css_class("mono")
+        self.diag_hotkey_tag.add_css_class("muted")
+        self.diag_hotkey_tag.set_valign(Gtk.Align.CENTER)
+        self.diag_hotkey_row.add_suffix(self.diag_hotkey_tag)
+        health_group.add(self.diag_hotkey_row)
 
         self.diag_daemon_row = Adw.ActionRow(use_markup=False)
         self.diag_daemon_row.set_title("Daemon Service")
-        self.diag_daemon_badge = Gtk.Label(label="unknown")
-        self.diag_daemon_badge.add_css_class("vinput-status-badge")
+        self.diag_daemon_badge = Gtk.Label(label="Unknown")
+        self.diag_daemon_badge.add_css_class("vinput-status-tag")
         self.diag_daemon_badge.set_valign(Gtk.Align.CENTER)
         self.diag_daemon_row.add_suffix(self.diag_daemon_badge)
         health_group.add(self.diag_daemon_row)
 
         self.diag_tray_row = Adw.ActionRow(use_markup=False)
         self.diag_tray_row.set_title("Tray Service")
-        self.diag_tray_badge = Gtk.Label(label="unknown")
-        self.diag_tray_badge.add_css_class("vinput-status-badge")
+        self.diag_tray_badge = Gtk.Label(label="Unknown")
+        self.diag_tray_badge.add_css_class("vinput-status-tag")
         self.diag_tray_badge.set_valign(Gtk.Align.CENTER)
         self.diag_tray_row.add_suffix(self.diag_tray_badge)
         health_group.add(self.diag_tray_row)
@@ -675,7 +1102,7 @@ class VinputWindow(Adw.ApplicationWindow):
         self.diag_socket_row = Adw.ActionRow(use_markup=False)
         self.diag_socket_row.set_title("IPC Socket")
         self.diag_socket_badge = Gtk.Label(label="Missing")
-        self.diag_socket_badge.add_css_class("vinput-status-badge")
+        self.diag_socket_badge.add_css_class("vinput-status-tag")
         self.diag_socket_badge.set_valign(Gtk.Align.CENTER)
         self.diag_socket_row.add_suffix(self.diag_socket_badge)
         health_group.add(self.diag_socket_row)
@@ -683,24 +1110,24 @@ class VinputWindow(Adw.ApplicationWindow):
         self.diag_config_row = Adw.ActionRow(use_markup=False)
         self.diag_config_row.set_title("Config File")
         self.diag_config_badge = Gtk.Label(label="Defaults")
-        self.diag_config_badge.add_css_class("vinput-status-badge")
+        self.diag_config_badge.add_css_class("vinput-status-tag")
         self.diag_config_badge.set_valign(Gtk.Align.CENTER)
         self.diag_config_row.add_suffix(self.diag_config_badge)
         health_group.add(self.diag_config_row)
 
         page.append(health_group)
 
-        footer_actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        footer_actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         open_cfg_btn = Gtk.Button(label="Open Config")
-        open_cfg_btn.add_css_class("vinput-tonal-pill")
+        open_cfg_btn.add_css_class("vinput-btn-secondary")
         open_cfg_btn.connect("clicked", self._on_open_config_clicked)
 
         copy_diag_btn = Gtk.Button(label="Copy Diagnostics")
-        copy_diag_btn.add_css_class("vinput-tonal-pill")
+        copy_diag_btn.add_css_class("vinput-btn-secondary")
         copy_diag_btn.connect("clicked", self._on_copy_diagnostics_clicked)
 
         restart_btn = Gtk.Button(label="Restart Daemon")
-        restart_btn.add_css_class("vinput-tonal-pill")
+        restart_btn.add_css_class("vinput-btn-secondary")
         restart_btn.connect("clicked", self._on_restart_daemon_clicked)
 
         footer_actions.append(open_cfg_btn)
@@ -710,15 +1137,33 @@ class VinputWindow(Adw.ApplicationWindow):
 
         return page
 
+    def _activate_page(self, page_id: str, page_title: str) -> None:
+        if self._recorder.active or self._capture_lease.is_active:
+            self._stop_hotkey_recording()
+        self._current_page_id = page_id
+        self.stack.set_visible_child_name(page_id)
+        self.header_title_label.set_label(page_title)
+        self.content_page.set_title(page_title)
+        if page_id == "sandbox":
+            self._refresh_diagnostics()
+
     def select_page(self, page_id: str) -> bool:
         row = self._nav_rows.get(page_id)
         if row is None:
             return False
-        self.nav_list.select_row(row)
-        self.stack.set_visible_child_name(page_id)
-        self.content_page.set_title(row.page_title)
-        if page_id == "sandbox":
-            self._refresh_diagnostics()
+        if self.nav_list.get_selected_row() is not row:
+            self.nav_list.select_row(row)
+        elif self._current_page_id != page_id:
+            meta = self._row_meta.get(row)
+            if meta is not None:
+                self._activate_page(*meta)
+        return True
+
+    def select_profile_tab(self, profile_key: str) -> bool:
+        if profile_key not in self.profile_tab_buttons:
+            return False
+        self._active_profile_tab = profile_key
+        self._rebuild_active_profile_group()
         return True
 
     def _show_toast(self, message: str) -> None:
@@ -733,51 +1178,273 @@ class VinputWindow(Adw.ApplicationWindow):
         label.add_css_class("ok" if ok else "muted")
 
     def _sync_config_controls(self) -> None:
-        self._syncing_controls = True
-        try:
+        with self._suppressing_control_signals():
             self.strict_undo_row.set_active(not self.config.restore_double_tone_undo)
-            profile_idx = next(
-                (i for i, (key, _) in enumerate(PROFILE_OPTIONS) if key == self.config.default_profile),
-                0,
+            profile_idx = _profile_index(self.config.default_profile)
+            self.default_profile_row.set_selected(
+                profile_idx if profile_idx is not None else 0
             )
-            self.default_profile_row.set_selected(profile_idx)
-            strategy_idx = next(
-                (
-                    i
-                    for i, (key, _) in enumerate(STRATEGY_OPTIONS)
-                    if key == self.config.browser_safe_strategy
-                ),
-                0,
+            strategy_idx = _strategy_index(self.config.browser_safe_strategy)
+            self.strategy_row.set_selected(
+                strategy_idx if strategy_idx is not None else 0
             )
-            self.strategy_row.set_selected(strategy_idx)
-        finally:
-            self._syncing_controls = False
+
+    def _sync_all_config_views(self) -> None:
+        self._sync_config_controls()
+        self._refresh_hotkey_ui()
+        self._rebuild_active_profile_group()
+        self._rebuild_macro_rows()
+
+    def _invalidate_conflict_cache(self) -> None:
+        self._conflict_cache_gen += 1
+        self._conflict_cache_key = None
+
+    def _get_cached_niri_conflict(self, hotkey: str) -> str | None:
+        key = (hotkey, self._conflict_cache_gen)
+        if self._conflict_cache_key != key:
+            self._conflict_cache_value = config_store.find_niri_hotkey_conflict(hotkey)
+            self._conflict_cache_key = key
+        return self._conflict_cache_value
+
+    def _refresh_hotkey_ui(self, preview_caps: tuple[str, ...] | None = None) -> None:
+        hotkey = self.config.toggle_hotkey
+        if self._recorder.active:
+            self.record_hotkey_btn.set_label("Cancel")
+            self.record_hotkey_btn.add_css_class("recording")
+            self.toggle_hotkey_row.set_subtitle("Press keys now, or Esc to cancel")
+            caps = preview_caps if preview_caps else ("Listening...",)
+            populate_keycap_box(self.hotkey_keycaps_box, caps, recording=True)
+        else:
+            self.record_hotkey_btn.set_label("Record...")
+            self.record_hotkey_btn.remove_css_class("recording")
+            self.toggle_hotkey_row.set_subtitle(hotkey_mode_subtitle(hotkey))
+            try:
+                caps = tuple(config_store.hotkey_keycaps(hotkey))
+            except ValueError:
+                caps = ("Ctrl", "Shift")
+            populate_keycap_box(self.hotkey_keycaps_box, caps, recording=False)
+
+        advisory = self._recorder_error_msg
+        if advisory is None:
+            advisory = self._get_cached_niri_conflict(hotkey)
+        if advisory:
+            self.hotkey_advisory_label.set_label(advisory)
+            self.hotkey_advisory_row.set_visible(True)
+        else:
+            self.hotkey_advisory_label.set_label("")
+            self.hotkey_advisory_row.set_visible(False)
+
+        self.diag_hotkey_row.set_subtitle(hotkey_mode_subtitle(hotkey))
+        self.diag_hotkey_tag.set_label(safe_format_hotkey_label(hotkey))
+
+    def _cancel_capture_timeout(self) -> None:
+        if self._capture_timeout_source_id is not None:
+            GLib.source_remove(self._capture_timeout_source_id)
+            self._capture_timeout_source_id = None
+
+    def _on_hotkey_capture_timeout(self) -> bool:
+        self._capture_timeout_source_id = None
+        if self._recorder.active or self._capture_lease.is_active:
+            self._stop_hotkey_recording()
+            self._show_toast("Shortcut recording timed out")
+        return False
+
+    def _start_hotkey_recording(self) -> None:
+        self._cancel_capture_timeout()
+        self._recorder_error_msg = None
+        self._capture_lease.acquire(self.socket_path)
+        self._recorder.start()
+        self._capture_timeout_source_id = GLib.timeout_add_seconds(
+            HOTKEY_CAPTURE_TIMEOUT_SEC,
+            self._on_hotkey_capture_timeout,
+        )
+        self._refresh_hotkey_ui()
+
+    def _stop_hotkey_recording(self, clear_error: bool = True) -> None:
+        self._cancel_capture_timeout()
+        if self._recorder.active:
+            self._recorder.cancel()
+        self._capture_lease.release()
+        if clear_error:
+            self._recorder_error_msg = None
+        self._refresh_hotkey_ui()
+
+    def _on_record_hotkey_clicked(self, _btn: Gtk.Button) -> None:
+        if self._recorder.active:
+            self._stop_hotkey_recording()
+        else:
+            self._start_hotkey_recording()
+
+    def _on_capture_key_pressed(
+        self,
+        _controller: Gtk.EventControllerKey,
+        keyval: int,
+        _keycode: int,
+        state: Gdk.ModifierType,
+    ) -> bool:
+        if not self._recorder.active:
+            return False
+        key_name = Gdk.keyval_name(keyval) or ""
+        extra_mods = gdk_modifiers_from_state(state)
+        result = self._recorder.on_key_press(key_name, extra_mods=extra_mods)
+        self._handle_recorder_result(result)
+        return True
+
+    def _on_capture_key_released(
+        self,
+        _controller: Gtk.EventControllerKey,
+        keyval: int,
+        _keycode: int,
+        _state: Gdk.ModifierType,
+    ) -> bool:
+        if not self._recorder.active:
+            return False
+        key_name = Gdk.keyval_name(keyval) or ""
+        result = self._recorder.on_key_release(key_name)
+        self._handle_recorder_result(result)
+        return True
+
+    def _handle_recorder_result(self, result: RecorderResult) -> None:
+        if result.kind == "preview":
+            self._recorder_error_msg = None
+            self._refresh_hotkey_ui(preview_caps=result.keycaps)
+        elif result.kind == "cancel":
+            self._cancel_capture_timeout()
+            self._capture_lease.release()
+            self._recorder_error_msg = None
+            self._refresh_hotkey_ui()
+        elif result.kind == "error":
+            self._recorder_error_msg = result.message
+            self._refresh_hotkey_ui()
+        elif result.kind == "commit":
+            self._cancel_capture_timeout()
+            self._capture_lease.release()
+            self._recorder_error_msg = None
+            self._apply_toggle_hotkey(result.hotkey)
+
+    def _refresh_presets_popover(self, _popover: Gtk.Popover) -> None:
+        _clear_box(self.presets_box)
+        current = self.config.toggle_hotkey
+        for preset_key, preset_label in config_store.TOGGLE_HOTKEY_PRESETS:
+            btn = Gtk.Button()
+            btn.add_css_class("vinput-preset-item")
+            is_active = current == preset_key
+            if is_active:
+                btn.add_css_class("active")
+
+            row_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            lbl = Gtk.Label(label=preset_label, xalign=0.0)
+            lbl.set_hexpand(True)
+            row_box.append(lbl)
+            if is_active:
+                check = Gtk.Image.new_from_icon_name("object-select-symbolic")
+                check.set_pixel_size(14)
+                row_box.append(check)
+            btn.set_child(row_box)
+            btn.connect(
+                "clicked",
+                lambda _b, key=preset_key: self._on_preset_selected(key),
+            )
+            self.presets_box.append(btn)
+
+    def _on_preset_selected(self, preset_key: str) -> None:
+        self.presets_popover.popdown()
+        if self._recorder.active or self._capture_lease.is_active:
+            self._stop_hotkey_recording()
+        self._apply_toggle_hotkey(preset_key)
+
+    def _apply_toggle_hotkey(self, raw_hotkey: str) -> None:
+        try:
+            canonical = config_store.normalize_toggle_hotkey(raw_hotkey)
+        except ValueError as err:
+            self._recorder_error_msg = str(err)
+            self._refresh_hotkey_ui()
+            return
+
+        previous = self.config.toggle_hotkey
+        self.config.toggle_hotkey = canonical
+        self._invalidate_conflict_cache()
+        self._recorder_error_msg = None
+        label = safe_format_hotkey_label(canonical)
+
+        try:
+            reply = ipc_client.send_command(
+                {
+                    "cmd": "set_toggle_hotkey",
+                    "hotkey": canonical,
+                    "persist": True,
+                },
+                self.socket_path,
+            )
+        except OSError:
+            try:
+                config_store.save_config_atomic(self.config, self.config_path)
+            except (OSError, ValueError) as err:
+                self.config.toggle_hotkey = previous
+                self._invalidate_conflict_cache()
+                self._refresh_hotkey_ui()
+                self._show_toast(f"Failed to save hotkey: {err}")
+                return
+            self._refresh_hotkey_ui()
+            self._show_toast(f"Toggle hotkey set to {label} (saved; daemon offline)")
+            return
+
+        if reply.get("ok") is False:
+            self.config.toggle_hotkey = previous
+            self._invalidate_conflict_cache()
+            self._refresh_hotkey_ui()
+            self._show_toast(
+                f"Daemon rejected hotkey: {reply.get('error', 'unknown')}"
+            )
+            return
+
+        self._apply_ipc_event(reply)
+        self._refresh_hotkey_ui()
+        self._show_toast(f"Toggle hotkey set to {label}")
+
+    def _sync_config_from_ipc_state(self, state: dict) -> bool:
+        hotkey_changed = False
+        if "restore_double_tone_undo" in state:
+            self.config.restore_double_tone_undo = bool(
+                state["restore_double_tone_undo"]
+            )
+        if "browser_safe_strategy" in state:
+            strategy = str(state["browser_safe_strategy"])
+            if _strategy_index(strategy) is not None:
+                self.config.browser_safe_strategy = strategy
+        if "toggle_hotkey" in state:
+            raw_hotkey = state["toggle_hotkey"]
+            if isinstance(raw_hotkey, str):
+                try:
+                    normalized = config_store.normalize_toggle_hotkey(raw_hotkey)
+                except ValueError:
+                    normalized = None
+                if normalized is not None and normalized != self.config.toggle_hotkey:
+                    self.config.toggle_hotkey = normalized
+                    self._invalidate_conflict_cache()
+                    hotkey_changed = True
+        return hotkey_changed
 
     def _update_live_mode_ui(self) -> None:
         state = self._live_state
 
-        for cls in ("mode-vi", "mode-en", "mode-off"):
-            self.sidebar_mode_btn.remove_css_class(cls)
-            self.hero_emblem.remove_css_class(cls)
-        for cls in ("state-vi", "state-en"):
-            self.hero_card.remove_css_class(cls)
         for cls in ("active-vi", "active-en"):
             self.seg_vi_btn.remove_css_class(cls)
             self.seg_en_btn.remove_css_class(cls)
+        for cls in ("mode-vi", "mode-en", "mode-off"):
+            self.focus_mode_label.remove_css_class(cls)
         for cls in ("online", "offline"):
             self.conn_dot.remove_css_class(cls)
 
         if state is None:
-            self.sidebar_mode_btn.set_label("OFF")
-            self.sidebar_mode_btn.add_css_class("mode-off")
-            self.hero_emblem.set_label("--")
-            self.hero_emblem.add_css_class("mode-off")
-            self.hero_title.set_label("Daemon Offline")
-            self.hero_subtitle.set_label("Changes save directly to config.toml")
             self.conn_dot.add_css_class("offline")
-            self.conn_label.set_label("Daemon offline")
+            self.conn_label.set_label("Offline")
             self.seg_vi_btn.set_sensitive(False)
             self.seg_en_btn.set_sensitive(False)
+            self.focus_app_label.set_label("No active window")
+            self.focus_profile_label.set_label("Changes save directly to config.toml")
+            self.focus_mode_label.set_label("Daemon Offline")
+            self.focus_mode_label.add_css_class("mode-off")
             return
 
         enabled = bool(state.get("enabled", False))
@@ -785,63 +1452,36 @@ class VinputWindow(Adw.ApplicationWindow):
         profile = str(state.get("profile", self.config.default_profile))
         profile_label = profile_display_name(profile)
 
+        self.conn_dot.add_css_class("online")
+        self.conn_label.set_label("Running")
         self.seg_vi_btn.set_sensitive(True)
         self.seg_en_btn.set_sensitive(True)
-        self.conn_dot.add_css_class("online")
-        self.conn_label.set_label("Daemon connected")
+
+        self.focus_app_label.set_label(app_id if app_id else "No focused window")
+        self.focus_profile_label.set_label(profile_label)
 
         if enabled:
-            self.sidebar_mode_btn.set_label("VI")
-            self.sidebar_mode_btn.add_css_class("mode-vi")
-            self.hero_emblem.set_label("VI")
-            self.hero_emblem.add_css_class("mode-vi")
-            self.hero_card.add_css_class("state-vi")
-            self.hero_title.set_label("Vietnamese · Telex")
             self.seg_vi_btn.add_css_class("active-vi")
+            self.focus_mode_label.set_label("Vietnamese (Telex)")
+            self.focus_mode_label.add_css_class("mode-vi")
         else:
-            self.sidebar_mode_btn.set_label("EN")
-            self.sidebar_mode_btn.add_css_class("mode-en")
-            self.hero_emblem.set_label("EN")
-            self.hero_emblem.add_css_class("mode-en")
-            self.hero_card.add_css_class("state-en")
-            self.hero_title.set_label("English · Passthrough")
             self.seg_en_btn.add_css_class("active-en")
-
-        if app_id:
-            self.hero_subtitle.set_label(f"Active: {app_id} · {profile_label}")
-        else:
-            self.hero_subtitle.set_label(f"Profile: {profile_label}")
-
-        if "restore_double_tone_undo" in state:
-            restore_val = bool(state["restore_double_tone_undo"])
-            self.config.restore_double_tone_undo = restore_val
-            self._syncing_controls = True
-            try:
-                self.strict_undo_row.set_active(not restore_val)
-            finally:
-                self._syncing_controls = False
-
-        if "browser_safe_strategy" in state:
-            strategy = str(state["browser_safe_strategy"])
-            strategy_idx = next(
-                (i for i, (key, _) in enumerate(STRATEGY_OPTIONS) if key == strategy),
-                None,
-            )
-            if strategy_idx is not None:
-                self.config.browser_safe_strategy = strategy
-                self._syncing_controls = True
-                try:
-                    self.strategy_row.set_selected(strategy_idx)
-                finally:
-                    self._syncing_controls = False
+            self.focus_mode_label.set_label("English")
+            self.focus_mode_label.add_css_class("mode-en")
 
     def _apply_ipc_event(self, event: dict) -> None:
         if "enabled" not in event:
             return
         self._live_state = event
+        hotkey_changed = self._sync_config_from_ipc_state(event)
         self._update_live_mode_ui()
+        self._sync_config_controls()
+        if hotkey_changed and not self._recorder.active:
+            self._refresh_hotkey_ui()
 
     def _connect_ipc(self) -> None:
+        if self._destroyed:
+            return
         self._cancel_reconnect()
         self._remove_watch()
         if not self._watcher.connect():
@@ -885,7 +1525,7 @@ class VinputWindow(Adw.ApplicationWindow):
         return True
 
     def _schedule_reconnect(self) -> None:
-        if self._reconnect_source_id is not None:
+        if self._destroyed or self._reconnect_source_id is not None:
             return
         self._reconnect_source_id = GLib.timeout_add(
             RECONNECT_INTERVAL_MS,
@@ -894,7 +1534,8 @@ class VinputWindow(Adw.ApplicationWindow):
 
     def _on_reconnect_timer(self) -> bool:
         self._reconnect_source_id = None
-        self._connect_ipc()
+        if not self._destroyed:
+            self._connect_ipc()
         return False
 
     def _remove_watch(self) -> None:
@@ -907,7 +1548,19 @@ class VinputWindow(Adw.ApplicationWindow):
             GLib.source_remove(self._reconnect_source_id)
             self._reconnect_source_id = None
 
+    def _cancel_restart_tasks(self) -> None:
+        if self._restart_cancellable is not None:
+            self._restart_cancellable.cancel()
+            self._restart_cancellable = None
+        if self._restart_refresh_source_id is not None:
+            GLib.source_remove(self._restart_refresh_source_id)
+            self._restart_refresh_source_id = None
+
     def _cleanup_ipc(self) -> None:
+        self._cancel_capture_timeout()
+        self._cancel_restart_tasks()
+        self._capture_lease.release()
+        self._recorder.cancel()
         self._remove_watch()
         self._cancel_reconnect()
         self._watcher.close()
@@ -917,27 +1570,41 @@ class VinputWindow(Adw.ApplicationWindow):
         return False
 
     def _on_destroy(self, _window: Gtk.Window) -> None:
+        self._destroyed = True
+        if self._dark_handler_id is not None:
+            self._style_manager.disconnect(self._dark_handler_id)
+            self._dark_handler_id = None
         self._cleanup_ipc()
 
-    def _persist_and_reload(self, toast_message: str) -> None:
+    def _persist_and_reload(
+        self,
+        toast_message: str,
+        previous_config: config_store.DaemonConfig | None = None,
+    ) -> bool:
         try:
             config_store.save_config_atomic(self.config, self.config_path)
         except (OSError, ValueError) as err:
+            if previous_config is not None:
+                self.config = previous_config
+                self._sync_all_config_views()
             self._show_toast(f"Failed to save config: {err}")
-            return
+            return False
 
         try:
             reply = ipc_client.send_command({"cmd": "reload_config"}, self.socket_path)
         except OSError:
             self._show_toast(f"{toast_message} (saved; daemon offline)")
-            return
+            return True
 
         if reply.get("ok") is False:
-            self._show_toast(f"Saved, but daemon reload failed: {reply.get('error', 'unknown')}")
-            return
+            self._show_toast(
+                f"Saved, but daemon reload failed: {reply.get('error', 'unknown')}"
+            )
+            return True
 
         self._apply_ipc_event(reply)
         self._show_toast(toast_message)
+        return True
 
     def _on_nav_row_selected(
         self,
@@ -946,25 +1613,9 @@ class VinputWindow(Adw.ApplicationWindow):
     ) -> None:
         if row is None:
             return
-        page_id = getattr(row, "page_id", None)
-        page_title = getattr(row, "page_title", None)
-        if page_id:
-            self.stack.set_visible_child_name(page_id)
-        if page_title:
-            self.content_page.set_title(page_title)
-        if page_id == "sandbox":
-            self._refresh_diagnostics()
-
-    def _on_toggle_mode_clicked(self, _btn: Gtk.Button) -> None:
-        try:
-            reply = ipc_client.send_command({"cmd": "toggle"}, self.socket_path)
-        except OSError:
-            self._show_toast("Daemon is offline")
-            return
-        if reply.get("ok") is False:
-            self._show_toast(f"Toggle failed: {reply.get('error', 'unknown')}")
-            return
-        self._apply_ipc_event(reply)
+        meta = self._row_meta.get(row)
+        if meta is not None:
+            self._activate_page(*meta)
 
     def _set_live_enabled(self, enabled: bool) -> None:
         try:
@@ -981,14 +1632,15 @@ class VinputWindow(Adw.ApplicationWindow):
         self._apply_ipc_event(reply)
 
     def _on_reload_clicked(self, _btn: Gtk.Button) -> None:
+        if self._recorder.active or self._capture_lease.is_active:
+            self._stop_hotkey_recording()
         try:
             self.config = config_store.load_config(self.config_path)
         except (OSError, ValueError) as err:
             self._show_toast(f"Config error: {err}")
             return
-        self._sync_config_controls()
-        self._rebuild_profile_groups()
-        self._rebuild_macro_rows()
+        self._invalidate_conflict_cache()
+        self._sync_all_config_views()
 
         try:
             reply = ipc_client.send_command({"cmd": "reload_config"}, self.socket_path)
@@ -999,6 +1651,7 @@ class VinputWindow(Adw.ApplicationWindow):
             self._show_toast(f"Daemon reload failed: {reply.get('error', 'unknown')}")
             return
         self._apply_ipc_event(reply)
+        self._refresh_hotkey_ui()
         self._show_toast("Configuration reloaded")
 
     def _on_strict_undo_toggled(self, row: Adw.SwitchRow, _pspec: object) -> None:
@@ -1006,6 +1659,7 @@ class VinputWindow(Adw.ApplicationWindow):
             return
         strict_enabled = row.get_active()
         restore_val = not strict_enabled
+        previous_restore = self.config.restore_double_tone_undo
         self.config.restore_double_tone_undo = restore_val
         state_label = "enabled" if strict_enabled else "disabled"
 
@@ -1022,19 +1676,25 @@ class VinputWindow(Adw.ApplicationWindow):
             try:
                 config_store.save_config_atomic(self.config, self.config_path)
             except (OSError, ValueError) as err:
+                self.config.restore_double_tone_undo = previous_restore
+                with self._suppressing_control_signals():
+                    self.strict_undo_row.set_active(
+                        not self.config.restore_double_tone_undo
+                    )
                 self._show_toast(f"Failed to save config: {err}")
                 return
             self._show_toast(f"Strict Telex Undo {state_label} (saved; daemon offline)")
             return
 
         if reply.get("ok") is False:
-            self.config.restore_double_tone_undo = not restore_val
-            self._syncing_controls = True
-            try:
-                self.strict_undo_row.set_active(not self.config.restore_double_tone_undo)
-            finally:
-                self._syncing_controls = False
-            self._show_toast(f"Daemon rejected update: {reply.get('error', 'unknown')}")
+            self.config.restore_double_tone_undo = previous_restore
+            with self._suppressing_control_signals():
+                self.strict_undo_row.set_active(
+                    not self.config.restore_double_tone_undo
+                )
+            self._show_toast(
+                f"Daemon rejected update: {reply.get('error', 'unknown')}"
+            )
             return
 
         self._apply_ipc_event(reply)
@@ -1049,8 +1709,9 @@ class VinputWindow(Adw.ApplicationWindow):
         key, label = PROFILE_OPTIONS[idx]
         if self.config.default_profile == key:
             return
+        previous = copy.deepcopy(self.config)
         self.config.default_profile = key
-        self._persist_and_reload(f"Default profile set to {label}")
+        self._persist_and_reload(f"Default profile set to {label}", previous)
 
     def _on_strategy_changed(self, row: Adw.ComboRow, _pspec: object) -> None:
         if self._syncing_controls:
@@ -1061,84 +1722,103 @@ class VinputWindow(Adw.ApplicationWindow):
         key, label = STRATEGY_OPTIONS[idx]
         if self.config.browser_safe_strategy == key:
             return
+        previous = copy.deepcopy(self.config)
         self.config.browser_safe_strategy = key
-        self._persist_and_reload(f"Browser-safe strategy set to {label}")
+        self._persist_and_reload(f"Browser-safe strategy set to {label}", previous)
 
     def _patterns_for_profile(self, profile: str) -> list[str]:
-        if profile == "auto-en":
-            return self.config.auto_en_apps
-        if profile == "browser-safe":
-            return self.config.browser_safe_apps
-        return self.config.standard_vi_apps
+        return self.config.apps_for_profile(profile)
 
-    def _rebuild_profile_groups(self) -> None:
+    def _update_profile_tab_headers(self) -> None:
+        for profile_key, tab_title, description in PROFILE_TABS:
+            count = len(self._patterns_for_profile(profile_key))
+            btn = self.profile_tab_buttons[profile_key]
+            btn.set_label(f"{tab_title} ({count})")
+            if profile_key == self._active_profile_tab:
+                btn.add_css_class("active")
+                self.active_profile_desc_label.set_label(description)
+            else:
+                btn.remove_css_class("active")
+
+    def _rebuild_active_profile_group(self) -> None:
+        self._update_profile_tab_headers()
+
+        for old_row in self._profile_dynamic_rows:
+            self.active_profile_group.remove(old_row)
+        self._profile_dynamic_rows.clear()
+
+        profile_key = self._active_profile_tab
         query = self.profile_search.get_text().strip().casefold()
-        for profile_key, _, _ in PROFILE_SECTIONS:
-            group = self._profile_groups[profile_key]
-            for old_row in self._profile_dynamic_rows[profile_key]:
-                group.remove(old_row)
-            self._profile_dynamic_rows[profile_key].clear()
+        patterns = self._patterns_for_profile(profile_key)
+        matching = [p for p in patterns if not query or query in p.casefold()]
 
-            patterns = self._patterns_for_profile(profile_key)
-            matching = [p for p in patterns if not query or query in p.casefold()]
-            count_badge = self._profile_count_badges.get(profile_key)
-            if count_badge is not None:
-                count_text = (
-                    f"{len(matching)}/{len(patterns)}" if query else str(len(patterns))
-                )
-                count_badge.set_label(count_text)
-
-            if not matching:
-                placeholder = Adw.ActionRow(
-                    title="No matching patterns" if query else "No patterns configured",
-                )
-                placeholder.set_sensitive(False)
-                group.add(placeholder)
-                self._profile_dynamic_rows[profile_key].append(placeholder)
-                continue
-
-            for pattern in matching:
-                row = Adw.ActionRow(use_markup=False)
-                row.set_title(pattern)
-                delete_btn = Gtk.Button.new_from_icon_name("user-trash-symbolic")
-                delete_btn.add_css_class("flat")
-                delete_btn.set_valign(Gtk.Align.CENTER)
-                delete_btn.set_tooltip_text(f"Remove {pattern}")
-                delete_btn.connect(
-                    "clicked",
-                    lambda _b, pat=pattern, prof=profile_key: self._on_remove_profile_pattern(
-                        pat, prof
-                    ),
-                )
-                row.add_suffix(delete_btn)
-                group.add(row)
-                self._profile_dynamic_rows[profile_key].append(row)
-
-    def _on_add_profile_pattern(self, profile_key: str) -> None:
-        entry = self._profile_entries[profile_key]
-        pattern = entry.get_text().strip()
-        if not pattern:
-            self._show_toast("Enter an app_id or prefix* pattern")
+        if not matching:
+            placeholder = Adw.ActionRow(
+                use_markup=False,
+                title="No matching patterns" if query else "No patterns configured",
+            )
+            placeholder.add_css_class("vinput-dense-row")
+            placeholder.set_sensitive(False)
+            self.active_profile_group.add(placeholder)
+            self._profile_dynamic_rows.append(placeholder)
             return
+
+        for pattern in matching:
+            row = Gtk.ListBoxRow(activatable=False, selectable=False)
+            row.add_css_class("vinput-dense-row")
+            row_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            row_box.set_valign(Gtk.Align.CENTER)
+
+            pat_label = Gtk.Label(label=pattern, xalign=0.0)
+            pat_label.set_use_markup(False)
+            pat_label.add_css_class("vinput-mono-row-label")
+            pat_label.set_hexpand(True)
+            pat_label.set_ellipsize(Pango.EllipsizeMode.END)
+
+            delete_btn = Gtk.Button.new_from_icon_name("user-trash-symbolic")
+            delete_btn.add_css_class("vinput-icon-btn")
+            delete_btn.set_valign(Gtk.Align.CENTER)
+            delete_btn.set_tooltip_text(f"Remove {pattern}")
+            delete_btn.connect(
+                "clicked",
+                lambda _b, pat=pattern, prof=profile_key: self._on_remove_profile_pattern(
+                    pat, prof
+                ),
+            )
+
+            row_box.append(pat_label)
+            row_box.append(delete_btn)
+            row.set_child(row_box)
+            self.active_profile_group.add(row)
+            self._profile_dynamic_rows.append(row)
+
+    def _on_add_active_profile_pattern(self, _widget: object = None) -> None:
+        pattern = self.profile_add_entry.get_text().strip()
+        if not pattern:
+            self._show_toast("Enter an app_id or glob* pattern")
+            return
+        profile_key = self._active_profile_tab
+        previous = copy.deepcopy(self.config)
         config_store.set_app_profile(self.config, pattern, profile_key)
-        entry.set_text("")
-        self._rebuild_profile_groups()
-        self._persist_and_reload(f"Added {pattern} to {profile_display_name(profile_key)}")
+        self._rebuild_active_profile_group()
+        if self._persist_and_reload(
+            f"Added {pattern} to {profile_display_name(profile_key)}",
+            previous,
+        ):
+            self.profile_add_entry.set_text("")
 
     def _on_remove_profile_pattern(self, pattern: str, profile_key: str) -> None:
+        previous = copy.deepcopy(self.config)
         if not config_store.remove_app_pattern(self.config, pattern, profile_key):
             return
-        self._rebuild_profile_groups()
+        self._rebuild_active_profile_group()
         self._persist_and_reload(
-            f"Removed {pattern} from {profile_display_name(profile_key)}"
+            f"Removed {pattern} from {profile_display_name(profile_key)}",
+            previous,
         )
 
     def _refresh_window_picker(self, _popover: Gtk.Popover) -> None:
-        child = self.window_picker_box.get_first_child()
-        while child is not None:
-            next_child = child.get_next_sibling()
-            self.window_picker_box.remove(child)
-            child = next_child
+        _clear_box(self.window_picker_box)
 
         heading = Gtk.Label(label="Open Niri Windows", xalign=0.0)
         heading.add_css_class("vinput-card-title")
@@ -1161,19 +1841,21 @@ class VinputWindow(Adw.ApplicationWindow):
 
             top_line = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
             app_lbl = Gtk.Label(label=app_id, xalign=0.0)
-            app_lbl.add_css_class("heading")
+            app_lbl.set_use_markup(False)
+            app_lbl.add_css_class("vinput-focus-app")
             app_lbl.set_hexpand(True)
             app_lbl.set_ellipsize(Pango.EllipsizeMode.END)
             top_line.append(app_lbl)
             if is_focused:
                 focused_lbl = Gtk.Label(label="Focused")
-                focused_lbl.add_css_class("vinput-status-badge")
+                focused_lbl.add_css_class("vinput-status-tag")
                 focused_lbl.add_css_class("ok")
                 top_line.append(focused_lbl)
             card.append(top_line)
 
             if title:
                 title_lbl = Gtk.Label(label=title, xalign=0.0)
+                title_lbl.set_use_markup(False)
                 title_lbl.add_css_class("vinput-card-subtitle")
                 title_lbl.set_ellipsize(Pango.EllipsizeMode.END)
                 card.append(title_lbl)
@@ -1185,7 +1867,9 @@ class VinputWindow(Adw.ApplicationWindow):
                 ("standard-vi", "Standard VI"),
             ):
                 btn = Gtk.Button(label=short_label)
-                btn.add_css_class("vinput-compact-pill")
+                btn.add_css_class("vinput-picker-assign-btn")
+                if prof_key == self._active_profile_tab:
+                    btn.add_css_class("current-tab")
                 btn.connect(
                     "clicked",
                     lambda _b, aid=app_id, pkey=prof_key: self._on_assign_window_profile(
@@ -1197,10 +1881,15 @@ class VinputWindow(Adw.ApplicationWindow):
             self.window_picker_box.append(card)
 
     def _on_assign_window_profile(self, app_id: str, profile_key: str) -> None:
+        previous = copy.deepcopy(self.config)
         config_store.set_app_profile(self.config, app_id, profile_key)
         self.window_picker_popover.popdown()
-        self._rebuild_profile_groups()
-        self._persist_and_reload(f"Assigned {app_id} to {profile_display_name(profile_key)}")
+        self._active_profile_tab = profile_key
+        self._rebuild_active_profile_group()
+        self._persist_and_reload(
+            f"Assigned {app_id} to {profile_display_name(profile_key)}",
+            previous,
+        )
 
     def _update_macro_preview(self, _entry: Gtk.Editable) -> None:
         self.macro_preview_label.set_label(
@@ -1214,6 +1903,9 @@ class VinputWindow(Adw.ApplicationWindow):
         for old_row in self._macro_dynamic_rows:
             self.macros_group.remove(old_row)
         self._macro_dynamic_rows.clear()
+        self._macro_trigger_size_group = Gtk.SizeGroup(
+            mode=Gtk.SizeGroupMode.HORIZONTAL
+        )
 
         query = self.macro_search.get_text().strip().casefold()
         items = [
@@ -1226,8 +1918,10 @@ class VinputWindow(Adw.ApplicationWindow):
 
         if not items:
             placeholder = Adw.ActionRow(
-                title="No matching macros" if query else "No macros configured yet",
+                use_markup=False,
+                title="No matching macros" if query else "No macros configured",
             )
+            placeholder.add_css_class("vinput-dense-row")
             placeholder.set_sensitive(False)
             self.macros_group.add(placeholder)
             self._macro_dynamic_rows.append(placeholder)
@@ -1235,14 +1929,17 @@ class VinputWindow(Adw.ApplicationWindow):
 
         for trigger, replacement in items:
             row = Adw.ActionRow(use_markup=False)
+            row.add_css_class("vinput-dense-row")
             row.set_title(replacement)
-            badge = Gtk.Label(label=trigger)
+            badge = Gtk.Label(label=trigger, xalign=0.0)
+            badge.set_use_markup(False)
             badge.add_css_class("vinput-macro-trigger")
             badge.set_valign(Gtk.Align.CENTER)
+            self._macro_trigger_size_group.add_widget(badge)
             row.add_prefix(badge)
 
             delete_btn = Gtk.Button.new_from_icon_name("user-trash-symbolic")
-            delete_btn.add_css_class("flat")
+            delete_btn.add_css_class("vinput-icon-btn")
             delete_btn.set_valign(Gtk.Align.CENTER)
             delete_btn.set_tooltip_text(f"Delete macro {trigger}")
             delete_btn.connect(
@@ -1259,19 +1956,21 @@ class VinputWindow(Adw.ApplicationWindow):
         if not trigger or not replacement:
             self._show_toast("Enter both a trigger and replacement")
             return
+        previous = copy.deepcopy(self.config)
         self.config.macros[trigger] = replacement
-        self.macro_trigger_entry.set_text("")
-        self.macro_replacement_entry.set_text("")
-        self._update_macro_preview(self.macro_trigger_entry)
         self._rebuild_macro_rows()
-        self._persist_and_reload(f"Saved macro {trigger} → {replacement}")
+        if self._persist_and_reload(f"Saved macro {trigger} → {replacement}", previous):
+            self.macro_trigger_entry.set_text("")
+            self.macro_replacement_entry.set_text("")
+            self._update_macro_preview(self.macro_trigger_entry)
 
     def _on_delete_macro_clicked(self, trigger: str) -> None:
         if trigger not in self.config.macros:
             return
+        previous = copy.deepcopy(self.config)
         del self.config.macros[trigger]
         self._rebuild_macro_rows()
-        self._persist_and_reload(f"Deleted macro {trigger}")
+        self._persist_and_reload(f"Deleted macro {trigger}", previous)
 
     def _on_sandbox_buffer_changed(self, buf: Gtk.TextBuffer) -> None:
         self.sandbox_placeholder.set_visible(buf.get_char_count() == 0)
@@ -1293,6 +1992,11 @@ class VinputWindow(Adw.ApplicationWindow):
     def _refresh_diagnostics(self, show_toast: bool = False) -> None:
         diag = config_store.collect_diagnostics(self.socket_path, self.config_path)
         self._last_diagnostics = diag
+
+        self.diag_hotkey_row.set_subtitle(hotkey_mode_subtitle(self.config.toggle_hotkey))
+        self.diag_hotkey_tag.set_label(
+            safe_format_hotkey_label(self.config.toggle_hotkey)
+        )
 
         daemon = diag["daemon"]
         tray = diag["tray"]
@@ -1344,7 +2048,11 @@ class VinputWindow(Adw.ApplicationWindow):
 
     def _on_copy_diagnostics_clicked(self, _btn: Gtk.Button) -> None:
         self._refresh_diagnostics()
-        summary = format_diagnostics_text(self._last_diagnostics, self._live_state)
+        summary = format_diagnostics_text(
+            self._last_diagnostics,
+            self._live_state,
+            self.config.toggle_hotkey,
+        )
         display = Gdk.Display.get_default()
         if display is None:
             self._show_toast("Clipboard unavailable")
@@ -1353,16 +2061,18 @@ class VinputWindow(Adw.ApplicationWindow):
         self._show_toast("Diagnostics copied to clipboard")
 
     def _on_restart_daemon_clicked(self, _btn: Gtk.Button) -> None:
+        self._cancel_restart_tasks()
         try:
             proc = Gio.Subprocess.new(
-                ["systemctl", "--user", "restart", "wayland-vinput.service"],
+                ["systemctl", "--user", "restart", config_store.DAEMON_UNIT],
                 Gio.SubprocessFlags.NONE,
             )
         except GLib.Error as err:
             self._show_toast(f"Failed to restart daemon: {err.message}")
             return
+        self._restart_cancellable = Gio.Cancellable()
         self._show_toast("Restarting wayland-vinput daemon...")
-        proc.wait_async(None, self._on_restart_daemon_finished)
+        proc.wait_async(self._restart_cancellable, self._on_restart_daemon_finished)
 
     def _on_restart_daemon_finished(
         self,
@@ -1372,13 +2082,27 @@ class VinputWindow(Adw.ApplicationWindow):
         try:
             proc.wait_finish(result)
         except GLib.Error as err:
+            if self._destroyed or err.matches(
+                Gio.io_error_quark(), Gio.IOErrorEnum.CANCELLED
+            ):
+                return
             self._show_toast(f"Daemon restart failed: {err.message}")
             return
+        if self._destroyed:
+            return
+        self._restart_cancellable = None
         if not proc.get_successful():
             self._show_toast("systemctl reported an error restarting daemon")
-        GLib.timeout_add(400, self._on_post_restart_refresh)
+        if self._restart_refresh_source_id is not None:
+            GLib.source_remove(self._restart_refresh_source_id)
+        self._restart_refresh_source_id = GLib.timeout_add(
+            400, self._on_post_restart_refresh
+        )
 
     def _on_post_restart_refresh(self) -> bool:
+        self._restart_refresh_source_id = None
+        if self._destroyed:
+            return False
         self._refresh_diagnostics()
         self._connect_ipc()
         return False

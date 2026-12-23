@@ -58,13 +58,17 @@ def fetch_status(
         return _read_json_line(sock, buf)
 
 
+def _encode_command(cmd: dict) -> bytes:
+    return (json.dumps(cmd, separators=(",", ":")) + "\n").encode("utf-8")
+
+
 def send_command(
     cmd: dict,
     socket_path: Path | None = None,
     timeout: float = 2.0,
 ) -> dict:
     target = socket_path if socket_path is not None else default_socket_path()
-    payload = (json.dumps(cmd, separators=(",", ":")) + "\n").encode("utf-8")
+    payload = _encode_command(cmd)
     buf = bytearray()
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
         sock.settimeout(timeout)
@@ -159,3 +163,60 @@ class AsyncSocketWatcher:
                 pass
             self._sock = None
         self._buf.clear()
+
+
+class HotkeyCaptureLease:
+    def __init__(self, socket_path: Path | None = None) -> None:
+        self.socket_path: Path = (
+            socket_path if socket_path is not None else default_socket_path()
+        )
+        self._sock: socket.socket | None = None
+
+    @property
+    def is_active(self) -> bool:
+        return self._sock is not None
+
+    def acquire(
+        self,
+        socket_path: Path | None = None,
+        timeout: float = 1.0,
+    ) -> bool:
+        self.release()
+        target = socket_path if socket_path is not None else self.socket_path
+        payload = _encode_command({"cmd": "set_hotkey_capture", "active": True})
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        buf = bytearray()
+        try:
+            sock.settimeout(timeout)
+            sock.connect(str(target))
+            _read_json_line(sock, buf)
+            sock.sendall(payload)
+            reply = _read_json_line(sock, buf)
+            if reply.get("ok") is False:
+                sock.close()
+                return False
+        except OSError:
+            try:
+                sock.close()
+            except OSError:
+                pass
+            return False
+        self._sock = sock
+        return True
+
+    def release(self) -> None:
+        if self._sock is None:
+            return
+        sock = self._sock
+        self._sock = None
+        payload = _encode_command({"cmd": "set_hotkey_capture", "active": False})
+        try:
+            sock.settimeout(0.5)
+            sock.sendall(payload)
+        except OSError:
+            pass
+        finally:
+            try:
+                sock.close()
+            except OSError:
+                pass
