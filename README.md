@@ -5,8 +5,8 @@
 ## Components
 
 - **`wayland-vinput daemon`**: Core input daemon (`evdev` grab, `uinput` passthrough, `zwp_virtual_keyboard_v1` injector, 14,438-syllable Telex engine, Niri IPC focus tracker, Unix socket JSONL server).
-- **`wayland-vinput tray`**: Standalone `StatusNotifierItem` + `DBusMenu` tray companion (`ksni`). Displays live `VI` / `EN` / `OFF` badges, toggles mode on left-click, and provides right-click quick settings (mode toggle, per-app profile switcher, Strict Telex Undo toggle, Open Settings, Reload Config, Restart Daemon).
-- **`wayland-vinput gui`**: On-demand GTK4 + libadwaita settings application (`gui/wayland_vinput_gui.py`) with General controls, App Profiles with a live Niri window picker, Macros editor, and a Live Typing Sandbox & Diagnostics view.
+- **`wayland-vinput tray`**: Standalone `StatusNotifierItem` + `DBusMenu` tray companion (`ksni`). Displays live `VI` (Apple Blue `#0071E3`) / `EN` (Graphite `#48484A`) / `OFF` badges with the active toggle hotkey in tooltips and menu labels, toggles mode on left-click, and provides right-click quick settings (mode toggle, per-app profile switcher, Strict Telex Undo toggle, Open Settings, Reload Config, Restart Daemon).
+- **`wayland-vinput gui`**: On-demand GTK4 + libadwaita settings application (`gui/wayland_vinput_gui.py`) styled to the Apple macOS System Settings specification in [DESIGN.md](DESIGN.md) (calibrated Light & Dark surfaces, header `VI | EN` switcher, live Shortcut Recorder with presets and read-only Niri `config.kdl` conflict advisory, 3-tab App Profiles with a live Niri window picker, Macros editor, and Live Typing Sandbox & Diagnostics).
 
 ## Build and install
 
@@ -73,6 +73,7 @@ Supported fields:
 - `default_profile`: Fallback profile for unmatched windows (`standard-vi`, `browser-safe`, or `auto-en`). Default is `standard-vi`.
 - `browser_safe_strategy`: Replacement strategy in `browser-safe` windows (`space-backspace` or `shift-left`). Default is `space-backspace`.
 - `restore_double_tone_undo`: When `false` (default, Strict Telex Undo), explicit double-key tone undo keeps the undone literal (`t-u-r-r-n` -> `turn`, `t-e-s-s-t` -> `test`, `l-o-o-o-k` -> `look`). Set to `true` to restore doubled tone keys on invalid prefixes for English words such as `coffee`, `buffer`, and `issue`.
+- `toggle_hotkey`: Configurable Vietnamese/English toggle shortcut. Supports modifier-only tap-and-release chords of 2+ modifiers (`ctrl+shift`, `alt+shift`, `ctrl+alt`, `super+shift`), modifier+key swallowed chords (`alt+z`, `ctrl+space`, `ctrl+shift+space`, `alt+grave`, `super+space`), and standalone non-printing function/dedicated keys (`f1`..`f12`, `pause`, `scrolllock`, `insert`, `capslock`). Rejects bare printable keys and collisions with `ctrl+alt+shift+esc`. Default is `ctrl+shift`.
 - `[profiles]`: `auto_en`, `browser_safe`, and `standard_vi` lists of `app_id` patterns (case-insensitive, optional trailing `*` wildcard). Precedence is `standard_vi`, then `browser_safe`, then `auto_en`, then `default_profile`.
 - `[macros]`: ASCII triggers mapped to replacement strings expanded on word boundaries with automatic case preservation.
 
@@ -86,8 +87,11 @@ You can also run `systemctl --user reload wayland-vinput.service` or send `SIGHU
 
 ## Hotkeys and typing behavior
 
-- `Ctrl+Shift`: Clean tap-and-release toggles the focused window between Vietnamese and English. Pressing another key or clicking a pointer button while holding `Ctrl` or `Shift` cancels the toggle.
-- `Ctrl+Alt+Shift+Escape`: Emergency ungrab. Releases all grabbed keyboards and exits immediately.
+- **Configurable Vi-En toggle (`toggle_hotkey`, default `Ctrl+Shift`)**:
+  - **Modifier-only chords** (`Ctrl+Shift`, `Alt+Shift`, `Ctrl+Alt`, `Super+Shift`, etc.): Clean tap-and-release toggles the focused window between Vietnamese and English without swallowing modifier releases. Pressing another key or clicking a pointer button cancels the toggle.
+  - **Modifier+key & function-key chords** (`Alt+Z`, `Ctrl+Space`, ``Alt+` ``, `F12`, `Pause`, etc.): Exact modifier match triggers immediately on key press and swallows press, repeat, and release so no trigger character leaks into the active application.
+  - Hot-swappable live via `wayland-vinput gui` (**Record...** interactive capture or **Presets**) or IPC (`set_toggle_hotkey`).
+- `Ctrl+Alt+Shift+Escape`: Emergency ungrab. Releases all grabbed keyboards and exits immediately (cannot be overridden or suspended during shortcut recording).
 - `Shift+Enter` and `Shift+Tab`: Preserved while composing words in Vietnamese mode so chat apps insert newlines instead of submitting.
 
 ## IPC and CLI
@@ -105,7 +109,7 @@ Pass `--socket <path>` to override the socket path.
 Every message is one UTF-8 JSON object terminated by `\n`. On connect, the daemon writes the current state event and broadcasts updates whenever mode, focus, profile, or settings change:
 
 ```json
-{"enabled":true,"mode":"telex","profile":"browser-safe","app_id":"helium","window_id":12,"restore_double_tone_undo":false,"browser_safe_strategy":"space-backspace"}
+{"enabled":true,"mode":"telex","profile":"browser-safe","app_id":"helium","window_id":12,"restore_double_tone_undo":false,"browser_safe_strategy":"space-backspace","toggle_hotkey":"ctrl+shift"}
 ```
 
 Supported client commands:
@@ -117,6 +121,8 @@ Supported client commands:
 {"cmd":"reload_config"}
 {"cmd":"set_app_profile","app_id":"helium","profile":"browser-safe","persist":true}
 {"cmd":"set_restore_double_tone_undo","enabled":false,"persist":true}
+{"cmd":"set_toggle_hotkey","hotkey":"alt+z","persist":true}
+{"cmd":"set_hotkey_capture","active":true}
 ```
 
 Invalid commands or failed config writes return an error reply without stopping the daemon:
