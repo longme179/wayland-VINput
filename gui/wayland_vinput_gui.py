@@ -46,6 +46,16 @@ STRATEGY_OPTIONS: tuple[tuple[str, str], ...] = (
     ("shift-left", "Shift + Left"),
 )
 
+THEME_SPECS: tuple[tuple[str, str, Adw.ColorScheme], ...] = (
+    ("system", "System", Adw.ColorScheme.DEFAULT),
+    ("light", "Light", Adw.ColorScheme.FORCE_LIGHT),
+    ("dark", "Dark", Adw.ColorScheme.FORCE_DARK),
+)
+
+_THEME_SCHEMES_BY_KEY: dict[str, Adw.ColorScheme] = {
+    key: scheme for key, _, scheme in THEME_SPECS
+}
+
 PROFILE_TABS: tuple[tuple[str, str, str], ...] = (
     (
         "auto-en",
@@ -451,16 +461,20 @@ class VinputWindow(Adw.ApplicationWindow):
         self.config_path: Path = (
             config_path if config_path is not None else config_store.default_config_path()
         )
+        self.gui_prefs_path: Path = config_store.gui_prefs_path_for_config(
+            self.config_path
+        )
         self.socket_path: Path = (
             socket_path if socket_path is not None else ipc_client.default_socket_path()
         )
         self.config: config_store.DaemonConfig = self._load_initial_config()
+        self._ui_theme: str = config_store.load_gui_theme(self.gui_prefs_path)
 
         self._style_manager = Adw.StyleManager.get_default()
         self._dark_handler_id: int | None = self._style_manager.connect(
             "notify::dark", self._on_style_dark_changed
         )
-        self._sync_theme_class()
+        self.theme_seg_buttons: dict[str, Gtk.Button] = {}
 
         self._destroyed: bool = False
         self._live_state: dict | None = None
@@ -491,6 +505,7 @@ class VinputWindow(Adw.ApplicationWindow):
         self._last_diagnostics: dict = {}
 
         self._build_layout()
+        self._apply_theme_preference(self._ui_theme, persist=False)
         self._install_key_capture_controller()
         self._sync_all_config_views()
         self._update_live_mode_ui()
@@ -529,6 +544,32 @@ class VinputWindow(Adw.ApplicationWindow):
 
     def _on_style_dark_changed(self, _manager: Adw.StyleManager, _pspec: object) -> None:
         self._sync_theme_class()
+
+    def _sync_theme_segmented(self) -> None:
+        for theme_key, btn in self.theme_seg_buttons.items():
+            if theme_key == self._ui_theme:
+                btn.add_css_class("active")
+            else:
+                btn.remove_css_class("active")
+
+    def _apply_theme_preference(self, theme: str, persist: bool = True) -> bool:
+        scheme = _THEME_SCHEMES_BY_KEY.get(theme)
+        if scheme is None:
+            return False
+        self._ui_theme = theme
+        self._style_manager.set_color_scheme(scheme)
+        self._sync_theme_class()
+        self._sync_theme_segmented()
+        if persist:
+            try:
+                config_store.save_gui_theme_atomic(theme, self.gui_prefs_path)
+            except OSError as err:
+                self._show_toast(f"Failed to save appearance: {err}")
+                return False
+        return True
+
+    def set_theme_preference(self, theme: str) -> bool:
+        return self._apply_theme_preference(theme, persist=True)
 
     def _on_window_is_active_changed(
         self,
@@ -810,6 +851,31 @@ class VinputWindow(Adw.ApplicationWindow):
         behavior_group.add(self.strategy_row)
 
         page.append(behavior_group)
+
+        appearance_group = Adw.PreferencesGroup(title="Appearance")
+
+        self.theme_row = Adw.ActionRow(use_markup=False)
+        self.theme_row.set_title("Theme")
+        self.theme_row.set_subtitle("Follow system appearance or lock Light / Dark")
+
+        theme_segmented = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
+        theme_segmented.set_homogeneous(True)
+        theme_segmented.add_css_class("vinput-theme-segmented")
+        theme_segmented.set_valign(Gtk.Align.CENTER)
+
+        for theme_key, theme_label, _ in THEME_SPECS:
+            btn = Gtk.Button(label=theme_label)
+            btn.add_css_class("vinput-theme-seg")
+            btn.connect(
+                "clicked",
+                lambda _b, key=theme_key: self.set_theme_preference(key),
+            )
+            theme_segmented.append(btn)
+            self.theme_seg_buttons[theme_key] = btn
+
+        self.theme_row.add_suffix(theme_segmented)
+        appearance_group.add(self.theme_row)
+        page.append(appearance_group)
         return page
 
     def _build_profiles_page(self) -> Gtk.Box:

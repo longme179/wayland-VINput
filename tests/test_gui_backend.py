@@ -308,6 +308,58 @@ class TestConfigStore(unittest.TestCase):
             )
             self.assertEqual(config_store.load_config(target), cfg)
 
+    def test_gui_theme_prefs_path_load_save_and_validation(self) -> None:
+        with mock.patch.dict(
+            os.environ, {"XDG_CONFIG_HOME": "/tmp/custom-xdg"}, clear=False
+        ):
+            self.assertEqual(
+                config_store.gui_prefs_path_for_config(),
+                Path("/tmp/custom-xdg/wayland-vinput/gui.json"),
+            )
+        self.assertEqual(
+            config_store.gui_prefs_path_for_config(Path("/tmp/alt/config.toml")),
+            Path("/tmp/alt/gui.json"),
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            prefs_path = Path(tmp) / "nested" / "gui.json"
+            self.assertEqual(config_store.load_gui_theme(prefs_path), "system")
+
+            for theme in config_store.VALID_UI_THEMES:
+                with self.subTest(theme=theme):
+                    saved = config_store.save_gui_theme_atomic(theme, prefs_path)
+                    self.assertEqual(saved, prefs_path)
+                    self.assertEqual(
+                        sorted(p.name for p in prefs_path.parent.iterdir()),
+                        ["gui.json"],
+                    )
+                    self.assertEqual(
+                        json.loads(prefs_path.read_text(encoding="utf-8")),
+                        {"theme": theme},
+                    )
+                    self.assertEqual(config_store.load_gui_theme(prefs_path), theme)
+
+            for invalid_theme in ("", "sepia", "LIGHT", "auto", 123):
+                with self.subTest(invalid_theme=invalid_theme):
+                    with self.assertRaises(ValueError):
+                        config_store.save_gui_theme_atomic(invalid_theme, prefs_path)
+
+            for bad_payload in (
+                "{not valid json",
+                '["dark"]',
+                '{"theme": "sepia"}',
+                '{"theme": 42}',
+                "{}",
+            ):
+                with self.subTest(bad_payload=bad_payload):
+                    prefs_path.write_text(bad_payload, encoding="utf-8")
+                    self.assertEqual(config_store.load_gui_theme(prefs_path), "system")
+
+            self.assertEqual(
+                config_store.load_gui_theme(prefs_path.parent),
+                "system",
+            )
+
     def test_set_app_profile_moves_case_insensitively_across_all_lists(self) -> None:
         cfg = config_store.DaemonConfig()
         self.assertFalse(config_store.set_app_profile(cfg, "   ", "standard-vi"))
@@ -874,6 +926,162 @@ class TestGuiCssAndWindow(unittest.TestCase):
                         self.assertTrue(win.strict_undo_row.get_active())
                 finally:
                     win.destroy()
+
+    def test_gui_appearance_selector_switches_and_persists_theme(self) -> None:
+        import gi
+
+        gi.require_version("Gtk", "4.0")
+        gi.require_version("Adw", "1")
+        from gi.repository import Adw
+
+        import wayland_vinput_gui
+
+        Adw.init()
+        style_manager = Adw.StyleManager.get_default()
+
+        def open_window(cfg_path: Path, sock_path: Path):
+            from contextlib import contextmanager
+
+            @contextmanager
+            def _ctx():
+                win = wayland_vinput_gui.VinputWindow(
+                    application=None,
+                    config_path=cfg_path,
+                    socket_path=sock_path,
+                    connect_ipc=False,
+                )
+                try:
+                    yield win
+                finally:
+                    win.destroy()
+
+            return _ctx()
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                cfg_path = Path(tmp) / "config.toml"
+                sock_path = Path(tmp) / "offline.sock"
+                prefs_path = cfg_path.parent / "gui.json"
+                with mock.patch.object(
+                    config_store, "find_niri_hotkey_conflict", return_value=None
+                ):
+                    with open_window(cfg_path, sock_path) as win:
+                        self.assertEqual(win.gui_prefs_path, prefs_path)
+                        self.assertEqual(
+                            style_manager.get_color_scheme(),
+                            Adw.ColorScheme.DEFAULT,
+                        )
+                        self.assertTrue(
+                            win.theme_seg_buttons["system"].has_css_class("active")
+                        )
+                        self.assertFalse(
+                            win.theme_seg_buttons["light"].has_css_class("active")
+                        )
+                        self.assertFalse(
+                            win.theme_seg_buttons["dark"].has_css_class("active")
+                        )
+
+                        self.assertTrue(win.set_theme_preference("light"))
+                        self.assertEqual(
+                            style_manager.get_color_scheme(),
+                            Adw.ColorScheme.FORCE_LIGHT,
+                        )
+                        self.assertTrue(win.has_css_class("vinput-light"))
+                        self.assertFalse(win.has_css_class("vinput-dark"))
+                        self.assertTrue(
+                            win.theme_seg_buttons["light"].has_css_class("active")
+                        )
+                        self.assertFalse(
+                            win.theme_seg_buttons["system"].has_css_class("active")
+                        )
+                        self.assertEqual(
+                            config_store.load_gui_theme(prefs_path), "light"
+                        )
+
+                        self.assertTrue(win.set_theme_preference("dark"))
+                        self.assertEqual(
+                            style_manager.get_color_scheme(),
+                            Adw.ColorScheme.FORCE_DARK,
+                        )
+                        self.assertTrue(win.has_css_class("vinput-dark"))
+                        self.assertFalse(win.has_css_class("vinput-light"))
+                        self.assertTrue(
+                            win.theme_seg_buttons["dark"].has_css_class("active")
+                        )
+                        self.assertFalse(
+                            win.theme_seg_buttons["light"].has_css_class("active")
+                        )
+                        self.assertEqual(
+                            config_store.load_gui_theme(prefs_path), "dark"
+                        )
+
+                        win.theme_seg_buttons["system"].emit("clicked")
+                        self.assertEqual(
+                            style_manager.get_color_scheme(),
+                            Adw.ColorScheme.DEFAULT,
+                        )
+                        self.assertTrue(
+                            win.theme_seg_buttons["system"].has_css_class("active")
+                        )
+                        self.assertEqual(
+                            config_store.load_gui_theme(prefs_path), "system"
+                        )
+
+                        self.assertFalse(win.set_theme_preference("sepia"))
+                        self.assertEqual(
+                            style_manager.get_color_scheme(),
+                            Adw.ColorScheme.DEFAULT,
+                        )
+
+                        with mock.patch.object(
+                            config_store,
+                            "save_gui_theme_atomic",
+                            side_effect=OSError("read-only fs"),
+                        ):
+                            self.assertFalse(win.set_theme_preference("dark"))
+                            self.assertEqual(
+                                style_manager.get_color_scheme(),
+                                Adw.ColorScheme.FORCE_DARK,
+                            )
+                            self.assertTrue(win.has_css_class("vinput-dark"))
+
+                        self.assertTrue(win.set_theme_preference("dark"))
+
+                    style_manager.set_color_scheme(Adw.ColorScheme.FORCE_LIGHT)
+                    with open_window(cfg_path, sock_path) as restored_dark:
+                        self.assertEqual(
+                            style_manager.get_color_scheme(),
+                            Adw.ColorScheme.FORCE_DARK,
+                        )
+                        self.assertTrue(restored_dark.has_css_class("vinput-dark"))
+                        self.assertFalse(restored_dark.has_css_class("vinput-light"))
+                        self.assertTrue(
+                            restored_dark.theme_seg_buttons["dark"].has_css_class(
+                                "active"
+                            )
+                        )
+                        self.assertFalse(
+                            restored_dark.theme_seg_buttons["system"].has_css_class(
+                                "active"
+                            )
+                        )
+                        self.assertTrue(restored_dark.set_theme_preference("light"))
+
+                    style_manager.set_color_scheme(Adw.ColorScheme.FORCE_DARK)
+                    with open_window(cfg_path, sock_path) as restored_light:
+                        self.assertEqual(
+                            style_manager.get_color_scheme(),
+                            Adw.ColorScheme.FORCE_LIGHT,
+                        )
+                        self.assertTrue(restored_light.has_css_class("vinput-light"))
+                        self.assertFalse(restored_light.has_css_class("vinput-dark"))
+                        self.assertTrue(
+                            restored_light.theme_seg_buttons["light"].has_css_class(
+                                "active"
+                            )
+                        )
+        finally:
+            style_manager.set_color_scheme(Adw.ColorScheme.DEFAULT)
 
     def test_gui_recording_lease_lifecycle_and_conflict_advisory(self) -> None:
         import gi

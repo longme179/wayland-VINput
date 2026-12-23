@@ -48,6 +48,8 @@ DEFAULT_BROWSER_SAFE_APPS: tuple[str, ...] = (
 
 VALID_PROFILES: tuple[str, ...] = ("standard-vi", "browser-safe", "auto-en")
 VALID_BROWSER_SAFE_STRATEGIES: tuple[str, ...] = ("space-backspace", "shift-left")
+VALID_UI_THEMES: tuple[str, ...] = ("system", "light", "dark")
+DEFAULT_UI_THEME: str = "system"
 
 DEFAULT_TOGGLE_HOTKEY: str = "ctrl+shift"
 TOGGLE_HOTKEY_PRESETS: tuple[tuple[str, str], ...] = (
@@ -375,26 +377,24 @@ def serialize_config(cfg: DaemonConfig) -> str:
     return "\n".join(lines) + "\n"
 
 
-def save_config_atomic(cfg: DaemonConfig, path: Path | None = None) -> Path:
-    target = path if path is not None else default_config_path()
-    serialized = serialize_config(cfg)
-    target.parent.mkdir(parents=True, exist_ok=True)
+def _write_text_atomic(path: Path, content: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
 
     tmp_path: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
             mode="w",
             encoding="utf-8",
-            dir=target.parent,
-            prefix=f".{target.name}.",
+            dir=path.parent,
+            prefix=f".{path.name}.",
             suffix=".tmp",
             delete=False,
         ) as handle:
             tmp_path = Path(handle.name)
-            handle.write(serialized)
+            handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp_path, target)
+        os.replace(tmp_path, path)
         tmp_path = None
     finally:
         if tmp_path is not None:
@@ -403,7 +403,40 @@ def save_config_atomic(cfg: DaemonConfig, path: Path | None = None) -> Path:
             except FileNotFoundError:
                 pass
 
-    return target
+    return path
+
+
+def save_config_atomic(cfg: DaemonConfig, path: Path | None = None) -> Path:
+    target = path if path is not None else default_config_path()
+    return _write_text_atomic(target, serialize_config(cfg))
+
+
+def gui_prefs_path_for_config(config_path: Path | None = None) -> Path:
+    base = config_path if config_path is not None else default_config_path()
+    return base.parent / "gui.json"
+
+
+def load_gui_theme(path: Path | None = None) -> str:
+    target = path if path is not None else gui_prefs_path_for_config()
+    try:
+        raw = target.read_text(encoding="utf-8")
+        parsed = json.loads(raw)
+    except (OSError, ValueError):
+        return DEFAULT_UI_THEME
+    if not isinstance(parsed, dict):
+        return DEFAULT_UI_THEME
+    theme = parsed.get("theme")
+    if isinstance(theme, str) and theme in VALID_UI_THEMES:
+        return theme
+    return DEFAULT_UI_THEME
+
+
+def save_gui_theme_atomic(theme: str, path: Path | None = None) -> Path:
+    if not isinstance(theme, str) or theme not in VALID_UI_THEMES:
+        raise ValueError(f"invalid ui theme: {theme!r}")
+    target = path if path is not None else gui_prefs_path_for_config()
+    content = json.dumps({"theme": theme}, indent=2) + "\n"
+    return _write_text_atomic(target, content)
 
 
 def set_app_profile(cfg: DaemonConfig, app_id: str, profile: str) -> bool:

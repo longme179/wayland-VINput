@@ -34,9 +34,10 @@ The interface obeys the single chromatic accent law. All interactive active stat
 | Sidebar | `#222224` | Navigation split pane and sidebar header bar |
 | Inset card | `#272729` | Grouped preference lists and inset cards |
 | Elevated layer | `#2c2c2e` | Secondary button backgrounds, keycaps, popover items |
-| Active neutral segment | `#3a3a3c` | Active `EN` segment and active App Profiles tab segment |
+| Active neutral segment | `#3a3a3c` | Active `EN` segment, active App Profiles tab segment, and active Appearance segment |
 | Hover fill | `#323236` | Row hover and secondary button hover |
-| Subtle fill | `rgba(255, 255, 255, 0.06)` | Segmented tracks, macro trigger tags, recessed trace frame |
+| Subtle fill | `rgba(255, 255, 255, 0.06)` | Header and tab segmented tracks, macro trigger tags |
+| Inset track | `#1c1c1e` | Recessed Appearance segmented track (`--vinput-inset-track`) and sandbox trace frame inside `#272729` cards |
 | Hairline | `rgba(255, 255, 255, 0.09)` | Card borders, sidebar divider, keycap borders, input borders |
 | Primary ink | `#f5f5f7` | Headings, row titles, primary controls, active text |
 | Secondary ink | `#98989d` | Subtitles, captions, inactive segmented labels, metadata |
@@ -83,7 +84,7 @@ Depth rules:
 
 ### Pages
 
-1. **General**: Opens with a single-row **Current Focus** inset card displaying the focused `app_id` in monospace, profile label, and active mode (`Vietnamese (Telex)`, `English`, or `Daemon Offline`). Next comes the **Shortcuts** inset group containing the interactive **Toggle Vietnamese / English** row (flat `6px` keycaps, **Record...** button that acquires a daemon capture lease and switches to **Cancel**, and **Presets** menu button with checkmarked presets), an inline muted advisory row shown only on Niri bind conflicts or invalid key presses, and a static **Emergency Ungrab** row (`Ctrl + Alt + Shift + Esc`). The page ends with the **Typing Behavior** inset group (**Strict Telex Undo**, **Default Profile**, **Browser-Safe Strategy**).
+1. **General**: Opens with a single-row **Current Focus** inset card displaying the focused `app_id` in monospace, profile label, and active mode (`Vietnamese (Telex)`, `English`, or `Daemon Offline`). Next comes the **Shortcuts** inset group containing the interactive **Toggle Vietnamese / English** row (flat `6px` keycaps, **Record...** button that acquires a daemon capture lease and switches to **Cancel**, and **Presets** menu button with checkmarked presets), an inline muted advisory row shown only on Niri bind conflicts or invalid key presses, and a static **Emergency Ungrab** row (`Ctrl + Alt + Shift + Esc`). Below it sit the **Typing Behavior** inset group (**Strict Telex Undo**, **Default Profile**, **Browser-Safe Strategy**) and the **Appearance** inset group with a single **Theme** row holding a 3-way segmented control (**System** | **Light** | **Dark**, `8px` track, `6px` active segment) persisted atomically in `gui.json` beside `config.toml`.
 2. **App Profiles**: Opens with a 3-tab segmented control (**Auto-English**, **Browser-Safe**, **Standard VI**) showing live counts. One toolbar row pairs a `999px` search entry with a `6px` **Pick Window** menu button listing open Niri windows. Below sits one inset card for the selected tab containing a 1-line explanation, an inline add bar, and dense `36px` monospace pattern rows with flat remove buttons.
 3. **Macros**: Opens with an inset composer card holding one horizontal input row (**Trigger**, arrow, **Replacement**, primary **Add** button) and a plain muted case-preview caption beneath it. Below sits a search bar and a 2-column inset list with uniform-width `6px` monospace trigger tags aligned via `Gtk.SizeGroup`, replacement text, and flat remove buttons.
 4. **Sandbox**: Stacks a **Live Typing Area** inset card (1px bordered text view with placeholder and secondary **Clear** button), a **Telex Engine Trace** inset card (input entry, primary **Simulate** button, recessed monospace output frame expanding naturally up to `200px`), a **System Health** inset group (**Active Hotkey**, **Daemon Service**, **Tray Service**, **IPC Socket**, **Config File**), and a footer row of secondary `6px` buttons (**Open Config**, **Copy Diagnostics**, **Restart Daemon**).
@@ -96,7 +97,7 @@ Depth rules:
 
 ### Do
 
-- Sync `.vinput-light` and `.vinput-dark` from `Adw.StyleManager.get_default().get_dark()` on startup and `notify::dark`.
+- Apply the saved theme preference (`system`, `light`, or `dark`) from `gui.json` to `Adw.StyleManager` on startup, and sync `.vinput-light` and `.vinput-dark` from `Adw.StyleManager.get_default().get_dark()` on startup and `notify::dark`.
 - Keep all interactive labels plain text (`use_markup=False`) so user-entered `app_id` patterns and macro strings containing `&` or `<` never break Pango rendering.
 - Keep preference lists dense and scannable, with one active profile list visible at a time on **App Profiles**.
 - Use flat `6px` radius buttons, keycaps, and tags everywhere outside search bars and switches.

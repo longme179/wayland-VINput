@@ -27,10 +27,10 @@
 Typing Vietnamese on Wayland compositors (especially inside browsers like Chromium/Helium and Electron apps) often suffers from dropped diacritics, broken address-bar autocompletion, or heavy background frameworks. `wayland-vinput` avoids the traditional IME stack altogether:
 
 - **Direct and fast**: Reads keyboards via `evdev`, forwards English keys straight through `uinput`, and injects Vietnamese text over `zwp_virtual_keyboard_v1` using a static `EIGHT_LEVEL` XKB keymap (~5 MB RAM, 1 thread).
-- **Accurate Telex engine**: Modern tone placement (`hoà`, `uý`, `tưởng`), 14,438-syllable Vietnamese dictionary, automatic English word restoration, mid-word double-key undo (`l-o-o-o-k` -> `look`, `t-u-r-r-n` -> `turn`), `Shift+Enter` / `Shift+Tab` preservation, and case-matching macros (`ko` -> `không`, `Ko` -> `Không`, `KO` -> `KHÔNG`).
+- **Accurate Telex engine**: Modern tone placement (`hoà`, `uý`, `tưởng`), free-order `đ` typing (`d-o-d-o-n-g-j` -> `động`, `d-o-o-n-g-d-j` -> `động`, `d-u-o-w-n-g-f-d` -> `đường`), 14,438-syllable Vietnamese dictionary, automatic English word restoration, mid-word double-key undo (`l-o-o-o-k` -> `look`, `t-u-r-r-n` -> `turn`), `Shift+Enter` / `Shift+Tab` preservation, and case-matching macros (`ko` -> `không`, `Ko` -> `Không`, `KO` -> `KHÔNG`).
 - **Smart per-window profiles (Niri)**: Automatically remembers `VI` / `EN` per window. Defaults terminals, IDEs, and games to English (`Auto-English`), protects browser address bars (`Browser-Safe`), and keeps chat/document apps in Vietnamese (`Standard VI`).
 - **Customizable Vi-En hotkey**: Switch with modifier-only taps (`Ctrl+Shift`, `Alt+Shift`, `Ctrl+Alt`, `Super+Shift`) or swallowed shortcuts (`Alt+Z`, `Ctrl+Space`, ``Alt+` ``, `F12`). Record any shortcut directly in Settings, with automatic Niri `config.kdl` conflict warnings.
-- **Native desktop companions**: Lightweight Rust system tray (`ksni`, ~7 MB RAM) with left-click toggle and right-click quick settings, plus an on-demand GTK4/libadwaita Settings app following [DESIGN.md](DESIGN.md) (Light and Dark modes).
+- **Native desktop companions**: Lightweight Rust system tray (`ksni`, ~7 MB RAM) with left-click toggle and right-click quick settings, plus an on-demand GTK4/libadwaita Settings app following [DESIGN.md](DESIGN.md) with an in-app **System / Light / Dark** appearance switcher.
 
 ### Interface Preview
 
@@ -194,12 +194,13 @@ wayland-vinput gui
   - `Standard VI`: Always starts in Vietnamese Telex mode.
   - Add any running app from **VINput Settings -> App Profiles -> Pick Window**.
 - **Macros (shorthand)**: Add pairs like `ko` -> `không` in **VINput Settings -> Macros**. Typing `ko `, `Ko `, or `KO ` automatically expands to `không `, `Không `, or `KHÔNG `.
+- **Switch Light / Dark appearance**: Open **VINput Settings -> General -> Appearance** and pick **System**, **Light**, or **Dark**. Your selection is saved separately in `~/.config/wayland-vinput/gui.json`.
 
 ---
 
 ### Configuration File
 
-Configuration lives at `~/.config/wayland-vinput/config.toml` (or `$XDG_CONFIG_HOME/wayland-vinput/config.toml`). You can edit it through `wayland-vinput gui` or copy the starter file:
+Configuration lives at `~/.config/wayland-vinput/config.toml` (or `$XDG_CONFIG_HOME/wayland-vinput/config.toml`). The Settings window theme preference lives separately in `~/.config/wayland-vinput/gui.json`. You can edit `config.toml` through `wayland-vinput gui` or copy the starter file:
 
 ```sh
 install -Dm644 packaging/config.example.toml ~/.config/wayland-vinput/config.toml
@@ -296,10 +297,10 @@ Visual design guidelines for the GTK4/libadwaita GUI and tray icon are documente
 Gõ tiếng Việt trên Wayland (đặc biệt trên các trình duyệt nhân Chromium/Helium và app Electron) rất hay gặp tình trạng mất dấu, nhảy chữ trên thanh địa chỉ, hoặc phải kéo theo cả hệ thống IME cồng kềnh. `wayland-vinput` (tên hiển thị **VINput**) giải quyết vấn đề này bằng kiến trúc gọn nhẹ viết bằng Rust:
 
 - **Gõ mượt và siêu nhẹ**: Đọc bàn phím trực tiếp qua `evdev`, chuyển thẳng phím tiếng Anh qua `uinput` và gõ chữ tiếng Việt qua `zwp_virtual_keyboard_v1` bằng bảng phím XKB tĩnh (~5 MB RAM, chạy 1 luồng duy nhất).
-- **Bộ gõ Telex chuẩn xác**: Bỏ dấu kiểu mới (`hoà`, `uý`, `tưởng`), từ điển 14.438 âm tiết tiếng Việt, tự khôi phục từ tiếng Anh chuẩn xác, hỗ trợ hoàn tác dấu ngay khi đang gõ (`l-o-o-o-k` -> `look`, `t-u-r-r-n` -> `turn`), giữ nguyên `Shift+Enter` / `Shift+Tab` để xuống dòng trong app chat, và hỗ trợ gõ tắt tự giữ chữ hoa (`ko` -> `không`, `Ko` -> `Không`, `KO` -> `KHÔNG`).
+- **Bộ gõ Telex chuẩn xác**: Bỏ dấu kiểu mới (`hoà`, `uý`, `tưởng`), hỗ trợ gõ chữ `đ` tự do toàn âm tiết (`d-o-d-o-n-g-j` -> `động`, `d-o-o-n-g-d-j` -> `động`, `d-u-o-w-n-g-f-d` -> `đường`), từ điển 14.438 âm tiết tiếng Việt, tự khôi phục từ tiếng Anh chuẩn xác, hỗ trợ hoàn tác dấu ngay khi đang gõ (`l-o-o-o-k` -> `look`, `t-u-r-r-n` -> `turn`), giữ nguyên `Shift+Enter` / `Shift+Tab` để xuống dòng trong app chat, và hỗ trợ gõ tắt tự giữ chữ hoa (`ko` -> `không`, `Ko` -> `Không`, `KO` -> `KHÔNG`).
 - **Tự nhận diện ứng dụng theo cửa sổ (Niri)**: Nhớ riêng trạng thái `VI` / `EN` cho từng cửa sổ. Tự động chuyển sang tiếng Anh khi vào terminal, trình code hay game (`Auto-English`), chống nhảy chữ trên thanh địa chỉ trình duyệt (`Browser-Safe`), và bật sẵn tiếng Việt cho các ứng dụng nhắn tin/soạn thảo (`Standard VI`).
 - **Tự do đổi phím tắt chuyển VI-EN**: Hỗ trợ cả kiểu bấm thả phím bổ trợ (`Ctrl+Shift`, `Alt+Shift`, `Ctrl+Alt`, `Super+Shift`) lẫn tổ hợp phím nhấn không làm rò ký tự (`Alt+Z`, `Ctrl+Space`, ``Alt+` ``, `F12`). Có thể ghi phím trực tiếp trong cài đặt kèm cảnh báo nếu bị trùng phím tắt với `config.kdl` của Niri.
-- **Khay hệ thống và giao diện cài đặt gọn gàng**: Icon khay hệ thống viết bằng Rust (`ksni`, ~7 MB RAM) hỗ trợ click chuột trái để đổi nhanh VI/EN và chuột phải mở menu cài đặt nhanh, đi kèm cửa sổ cài đặt GTK4/libadwaita thiết kế sạch theo chuẩn [DESIGN.md](DESIGN.md) (tự đổi Dark / Light mode theo máy).
+- **Khay hệ thống và giao diện cài đặt gọn gàng**: Icon khay hệ thống viết bằng Rust (`ksni`, ~7 MB RAM) hỗ trợ click chuột trái để đổi nhanh VI/EN và chuột phải mở menu cài đặt nhanh, đi kèm cửa sổ cài đặt GTK4/libadwaita thiết kế sạch theo chuẩn [DESIGN.md](DESIGN.md) với tùy chọn chuyển giao diện **System / Light / Dark** ngay trong ứng dụng.
 
 ### Xem nhanh giao diện
 
@@ -453,12 +454,13 @@ wayland-vinput gui
   - `Standard VI`: Luôn mở sẵn tiếng Việt (phù hợp cho Telegram, ứng dụng ghi chú, soạn thảo).
   - Bạn có thể thêm nhanh bất kỳ ứng dụng nào đang mở bằng nút **Pick Window** trong mục **App Profiles**.
 - **Từ gõ tắt (Macros)**: Thêm các cặp viết tắt như `ko` -> `không` trong mục **Macros**. Bộ gõ tự động giữ đúng kiểu chữ hoa khi bạn gõ `ko `, `Ko `, hay `KO `.
+- **Đổi giao diện Sáng / Tối**: Mở **VINput Settings -> General -> Appearance** rồi chọn **System**, **Light**, hoặc **Dark**. Lựa chọn này được lưu riêng trong `~/.config/wayland-vinput/gui.json`.
 
 ---
 
 ### Tệp cấu hình (`config.toml`)
 
-Cấu hình cá nhân được lưu tại `~/.config/wayland-vinput/config.toml` (hoặc `$XDG_CONFIG_HOME/wayland-vinput/config.toml`). Mọi thao tác trong `wayland-vinput gui` đều tự lưu và áp dụng ngay. Nếu thích chỉnh tay, bạn có thể chép file mẫu:
+Cấu hình cá nhân được lưu tại `~/.config/wayland-vinput/config.toml` (hoặc `$XDG_CONFIG_HOME/wayland-vinput/config.toml`). Tùy chọn giao diện của cửa sổ Settings được lưu riêng tại `~/.config/wayland-vinput/gui.json`. Mọi thao tác trong `wayland-vinput gui` đều tự lưu và áp dụng ngay. Nếu thích chỉnh tay, bạn có thể chép file mẫu:
 
 ```sh
 install -Dm644 packaging/config.example.toml ~/.config/wayland-vinput/config.toml
