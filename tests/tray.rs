@@ -13,14 +13,16 @@ use std::time::{Duration, Instant};
 use ksni::menu::{MenuItem, RadioGroup};
 use ksni::{Category, Tray};
 use rustix::event::{EventfdFlags, eventfd};
-use wayland_vinput::caret_popup::{
-    CaretModePopup, PILL_BUFFER_HEIGHT, PILL_BUFFER_WIDTH, render_pill_argb8888,
-    should_show_mode_popup,
-};
 use wayland_vinput::cli::{Command, launch_gui, parse_args, resolve_gui_script};
 use wayland_vinput::config::BrowserSafeStrategy;
 use wayland_vinput::engines::{CandidateState, ENGINE_VI_TELEX, ENGINE_ZH_PINYIN};
 use wayland_vinput::ipc::{IpcCommand, IpcServer, IpcStateEvent};
+use wayland_vinput::overlay::{
+    MAX_CANDIDATE_CARD_WIDTH, OverlayTheme, PILL_BUFFER_HEIGHT, PILL_BUFFER_WIDTH,
+    PILL_LOGICAL_HEIGHT, PILL_LOGICAL_WIDTH, UnifiedOverlay, compute_near_cursor_margins,
+    is_valid_caret_rect, load_overlay_theme, render_candidate_card,
+    render_candidate_card_with_hover, render_pill_argb8888, should_show_mode_popup,
+};
 use wayland_vinput::tray::{BadgeKind, TrayState, render_badge_icon, watch_ipc_until_stopped};
 use wayland_vinput::types::AppProfile;
 
@@ -63,6 +65,7 @@ fn sample_state_with_hotkey(
         active_engine: enabled.then(|| ENGINE_VI_TELEX.to_string()),
         enabled_engines: vec![ENGINE_VI_TELEX.to_string()],
         candidate: None,
+        overview_open: false,
     }
 }
 
@@ -161,7 +164,10 @@ fn render_badge_icon_produces_valid_distinct_argb32_badges() {
         assert!(vi_fill[3] > vi_fill[1]);
 
         let zh_fill = pixel_argb(&zh, mid, size as usize / 6);
-        assert_eq!(zh_fill, [255, 0, 113, 227]);
+        assert_eq!(zh_fill, [255, 201, 52, 43]);
+        assert!(zh_fill[1] > 180 && zh_fill[2] < 80 && zh_fill[3] < 80);
+        let zh_kerning_gap = pixel_argb(&zh, mid, mid);
+        assert_eq!(zh_kerning_gap, [255, 201, 52, 43]);
 
         let en_fill = pixel_argb(&en, mid, size as usize / 6);
         assert_eq!(en_fill, [255, 72, 72, 74]);
@@ -784,6 +790,7 @@ fn tray_multi_engine_metadata_badge_and_radio_menu_dispatch() {
         active_engine: Some(ENGINE_ZH_PINYIN.to_string()),
         enabled_engines: vec![ENGINE_VI_TELEX.to_string(), ENGINE_ZH_PINYIN.to_string()],
         candidate: None,
+        overview_open: false,
     };
 
     tray.apply_state(multi_zh.clone());
@@ -935,6 +942,7 @@ fn should_show_mode_popup_filters_startup_window_switches_and_candidates() {
         active_engine: Some(ENGINE_VI_TELEX.to_string()),
         enabled_engines: vec![ENGINE_VI_TELEX.to_string(), ENGINE_ZH_PINYIN.to_string()],
         candidate: None,
+        overview_open: false,
     };
 
     let mut zh_win1 = vi_win1.clone();
@@ -949,6 +957,9 @@ fn should_show_mode_popup_filters_startup_window_switches_and_candidates() {
     en_win2.window_id = Some(2);
     en_win2.app_id = "kitty".to_string();
 
+    let mut overview_win1 = en_win1.clone();
+    overview_win1.overview_open = true;
+
     let mut zh_with_candidate = zh_win1.clone();
     zh_with_candidate.candidate = Some(CandidateState {
         engine_id: ENGINE_ZH_PINYIN.to_string(),
@@ -962,6 +973,8 @@ fn should_show_mode_popup_filters_startup_window_switches_and_candidates() {
     assert_eq!(should_show_mode_popup(None, &vi_win1), None);
     assert_eq!(should_show_mode_popup(Some(&vi_win1), &en_win2), None);
     assert_eq!(should_show_mode_popup(Some(&vi_win1), &vi_win1), None);
+    assert_eq!(should_show_mode_popup(Some(&vi_win1), &overview_win1), None);
+    assert_eq!(should_show_mode_popup(Some(&overview_win1), &vi_win1), None);
     assert_eq!(
         should_show_mode_popup(Some(&vi_win1), &zh_win1),
         Some(BadgeKind::Chinese)
@@ -991,9 +1004,14 @@ fn should_show_mode_popup_filters_startup_window_switches_and_candidates() {
 
 #[test]
 fn render_pill_argb8888_produces_premultiplied_bgra_pills_with_distinct_glyphs() {
-    assert!(render_pill_argb8888(BadgeKind::Vietnamese, 0, 52).is_empty());
-    assert!(render_pill_argb8888(BadgeKind::Vietnamese, 92, 0).is_empty());
-    assert!(render_pill_argb8888(BadgeKind::Vietnamese, -4, 52).is_empty());
+    assert!(render_pill_argb8888(BadgeKind::Vietnamese, 0, 60).is_empty());
+    assert!(render_pill_argb8888(BadgeKind::Vietnamese, 100, 0).is_empty());
+    assert!(render_pill_argb8888(BadgeKind::Vietnamese, -4, 60).is_empty());
+
+    assert_eq!(PILL_LOGICAL_WIDTH, 50);
+    assert_eq!(PILL_LOGICAL_HEIGHT, 30);
+    assert_eq!(PILL_BUFFER_WIDTH, 100);
+    assert_eq!(PILL_BUFFER_HEIGHT, 60);
 
     let w = PILL_BUFFER_WIDTH as usize;
     let h = PILL_BUFFER_HEIGHT as usize;
@@ -1015,8 +1033,25 @@ fn render_pill_argb8888_produces_premultiplied_bgra_pills_with_distinct_glyphs()
 
     for buf in [&vi, &zh, &en] {
         assert_eq!(buf.len(), expected_len);
-        for (cx, cy) in [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)] {
-            assert_eq!(pixel_at(buf, cx, cy), 0);
+        for (cx, cy) in [
+            (0, 0),
+            (w - 1, 0),
+            (0, h - 1),
+            (w - 1, h - 1),
+            (0, h / 2),
+            (1, h / 2),
+            (w - 1, h / 2),
+            (w - 2, h / 2),
+            (w / 2, 0),
+            (w / 2, 1),
+            (w / 2, h - 1),
+            (w / 2, h - 2),
+        ] {
+            assert_eq!(
+                pixel_at(buf, cx, cy),
+                0,
+                "outer AA inset pixel ({cx},{cy}) must be transparent"
+            );
         }
         for chunk in buf.chunks_exact(4) {
             let px = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
@@ -1038,7 +1073,7 @@ fn render_pill_argb8888_produces_premultiplied_bgra_pills_with_distinct_glyphs()
     }
 
     assert_eq!(pixel_at(&vi, 14, h / 2), 0xFF00_71E3);
-    assert_eq!(pixel_at(&zh, 14, h / 2), 0xFF00_71E3);
+    assert_eq!(pixel_at(&zh, 14, h / 2), 0xFFC9_342B);
     assert_eq!(pixel_at(&en, 14, h / 2), 0xFF48_484A);
 
     assert_ne!(vi, zh);
@@ -1047,11 +1082,336 @@ fn render_pill_argb8888_produces_premultiplied_bgra_pills_with_distinct_glyphs()
 }
 
 #[test]
-fn caret_mode_popup_connect_returns_ok_none_without_wayland_display() {
+fn caret_rect_validation_and_near_cursor_margin_geometry() {
+    assert!(is_valid_caret_rect(150, 81, 0, 32));
+    assert!(is_valid_caret_rect(11, 11, 1, 27));
+    assert!(is_valid_caret_rect(0, 0, 8, 0));
+    assert!(is_valid_caret_rect(10, 10, 2, 160));
+    assert!(!is_valid_caret_rect(0, 0, 0, 0));
+    assert!(!is_valid_caret_rect(9, 1, 0, 998));
+    assert!(!is_valid_caret_rect(10, 10, -1, 24));
+    assert!(!is_valid_caret_rect(10, 10, 2, -1));
+
+    assert_eq!(
+        compute_near_cursor_margins(500.0, 400.0, 1920, 1080, 50, 30),
+        (512, 422)
+    );
+    assert_eq!(
+        compute_near_cursor_margins(500.0, 1050.0, 1920, 1080, 320, 74),
+        (512, 962)
+    );
+    assert_eq!(
+        compute_near_cursor_margins(1880.0, 400.0, 1920, 1080, 320, 74),
+        (1588, 422)
+    );
+    assert_eq!(
+        compute_near_cursor_margins(0.0, 0.0, 1920, 1080, 50, 30),
+        (12, 22)
+    );
+    assert_eq!(
+        compute_near_cursor_margins(-40.0, -40.0, 1920, 1080, 50, 30),
+        (12, 12)
+    );
+}
+
+#[test]
+fn render_candidate_card_supports_dark_light_hit_rects_empty_and_long_preedit() {
+    let empty_state = CandidateState {
+        engine_id: ENGINE_ZH_PINYIN.to_string(),
+        preedit: String::new(),
+        candidates: Vec::new(),
+        selected: 0,
+        page: 0,
+        total_pages: 0,
+    };
+    assert!(render_candidate_card(&empty_state, OverlayTheme::Dark, 2).is_none());
+
+    let sample = CandidateState {
+        engine_id: ENGINE_ZH_PINYIN.to_string(),
+        preedit: "ni'hao".to_string(),
+        candidates: vec!["你好".to_string(), "拟好".to_string(), "你".to_string()],
+        selected: 0,
+        page: 0,
+        total_pages: 2,
+    };
+
+    let dark = render_candidate_card(&sample, OverlayTheme::Dark, 2)
+        .expect("Cairo/Pango must render dark candidate card");
+    let light = render_candidate_card(&sample, OverlayTheme::Light, 2)
+        .expect("Cairo/Pango must render light candidate card");
+
+    assert!(dark.width > 0 && dark.height > 0);
+    assert!(dark.width <= MAX_CANDIDATE_CARD_WIDTH);
+    assert_eq!(dark.scale, 2);
+    assert_eq!(
+        dark.pixels.len(),
+        (dark.width * dark.scale * dark.height * dark.scale * 4) as usize
+    );
+    assert_eq!(
+        light.pixels.len(),
+        (light.width * light.scale * light.height * light.scale * 4) as usize
+    );
+    assert_ne!(dark.pixels, light.pixels);
+
+    for card in [&dark, &light] {
+        let bw = (card.width * card.scale) as usize;
+        let bh = (card.height * card.scale) as usize;
+        for (cx, cy) in [
+            (0, 0),
+            (bw - 1, 0),
+            (0, bh - 1),
+            (bw - 1, bh - 1),
+            (0, bh / 2),
+            (1, bh / 2),
+            (bw - 1, bh / 2),
+            (bw - 2, bh / 2),
+            (bw / 2, 0),
+            (bw / 2, 1),
+            (bw / 2, bh - 1),
+            (bw / 2, bh - 2),
+        ] {
+            let offset = (cy * bw + cx) * 4;
+            let px = u32::from_ne_bytes([
+                card.pixels[offset],
+                card.pixels[offset + 1],
+                card.pixels[offset + 2],
+                card.pixels[offset + 3],
+            ]);
+            assert_eq!(px, 0);
+        }
+        assert_eq!(card.hit_rects.len(), 3);
+        for (i, rect) in card.hit_rects.iter().enumerate() {
+            assert_eq!(rect.index, i);
+            assert!(rect.width > 0 && rect.height > 0);
+            assert!(rect.x >= 0 && rect.y >= 0);
+            assert!(rect.x + rect.width <= card.width);
+            assert!(rect.y + rect.height <= card.height);
+            assert!(rect.contains(
+                rect.x as f64 + rect.width as f64 * 0.5,
+                rect.y as f64 + rect.height as f64 * 0.5
+            ));
+            let s = card.scale as usize;
+            let first_px = {
+                let off = ((rect.y as usize * s + 2) * bw + (rect.x as usize * s + 2)) * 4;
+                u32::from_ne_bytes([
+                    card.pixels[off],
+                    card.pixels[off + 1],
+                    card.pixels[off + 2],
+                    card.pixels[off + 3],
+                ])
+            };
+            let mut has_contrast_glyph = false;
+            for py in (rect.y as usize * s)..((rect.y + rect.height) as usize * s) {
+                for px_x in (rect.x as usize * s)..((rect.x + rect.width) as usize * s) {
+                    let off = (py * bw + px_x) * 4;
+                    let val = u32::from_ne_bytes([
+                        card.pixels[off],
+                        card.pixels[off + 1],
+                        card.pixels[off + 2],
+                        card.pixels[off + 3],
+                    ]);
+                    if val != first_px {
+                        has_contrast_glyph = true;
+                        break;
+                    }
+                }
+                if has_contrast_glyph {
+                    break;
+                }
+            }
+            assert!(has_contrast_glyph);
+        }
+        for pair in card.hit_rects.windows(2) {
+            assert!(pair[0].x + pair[0].width <= pair[1].x);
+        }
+    }
+
+    let hovered = render_candidate_card_with_hover(&sample, OverlayTheme::Dark, 2, Some(1))
+        .expect("render hovered card");
+    assert_ne!(hovered.pixels, dark.pixels);
+
+    let no_candidates = CandidateState {
+        engine_id: ENGINE_ZH_PINYIN.to_string(),
+        preedit: "vvv".to_string(),
+        candidates: Vec::new(),
+        selected: 0,
+        page: 0,
+        total_pages: 0,
+    };
+    let empty_card = render_candidate_card(&no_candidates, OverlayTheme::Dark, 2)
+        .expect("render empty-candidate hint card");
+    assert!(empty_card.width > 0 && empty_card.height > 0);
+    assert!(empty_card.height < dark.height);
+    assert!(!empty_card.pixels.is_empty());
+    assert!(empty_card.hit_rects.is_empty());
+
+    let sparse = CandidateState {
+        engine_id: ENGINE_ZH_PINYIN.to_string(),
+        preedit: "ni'hao".to_string(),
+        candidates: vec![
+            String::new(),
+            "你好".to_string(),
+            String::new(),
+            "拟好".to_string(),
+        ],
+        selected: 3,
+        page: 0,
+        total_pages: 1,
+    };
+    let sparse_card =
+        render_candidate_card(&sparse, OverlayTheme::Dark, 2).expect("render sparse candidates");
+    assert_eq!(sparse_card.hit_rects.len(), 2);
+    assert_eq!(sparse_card.hit_rects[0].index, 1);
+    assert_eq!(sparse_card.hit_rects[1].index, 3);
+    let sparse_hover = render_candidate_card_with_hover(&sparse, OverlayTheme::Dark, 2, Some(1))
+        .expect("render hovered sparse candidate");
+    assert_ne!(sparse_hover.pixels, sparse_card.pixels);
+
+    let sel_rect = dark.hit_rects[0];
+    let bw = (dark.width * dark.scale) as usize;
+    let s = dark.scale as usize;
+    let y0 = sel_rect.y as usize * s;
+    let y1 = (sel_rect.y + sel_rect.height) as usize * s;
+    let x0 = sel_rect.x as usize * s;
+    let x1 = (sel_rect.x + sel_rect.width) as usize * s;
+    let mut ink_min_y = usize::MAX;
+    let mut ink_max_y = 0usize;
+    for py in y0..y1 {
+        for px_x in x0..x1 {
+            let off = (py * bw + px_x) * 4;
+            let val = u32::from_ne_bytes([
+                dark.pixels[off],
+                dark.pixels[off + 1],
+                dark.pixels[off + 2],
+                dark.pixels[off + 3],
+            ]);
+            let r = (val >> 16) & 0xFF;
+            let g = (val >> 8) & 0xFF;
+            let b = val & 0xFF;
+            if r >= 180 && g >= 180 && b >= 220 {
+                ink_min_y = ink_min_y.min(py);
+                ink_max_y = ink_max_y.max(py);
+            }
+        }
+    }
+    assert!(ink_min_y < ink_max_y);
+    let ink_center = (ink_min_y + ink_max_y) as f64 * 0.5;
+    let pill_center = (y0 + y1 - 1) as f64 * 0.5;
+    assert!((ink_center - pill_center).abs() <= 4.0);
+
+    let long_preedit = CandidateState {
+        engine_id: ENGINE_ZH_PINYIN.to_string(),
+        preedit: "a".repeat(64),
+        candidates: vec!["啊".to_string()],
+        selected: 0,
+        page: 0,
+        total_pages: 1,
+    };
+    let clamped = render_candidate_card(&long_preedit, OverlayTheme::Light, 2)
+        .expect("render clamped long preedit card");
+    assert!(clamped.width <= MAX_CANDIDATE_CARD_WIDTH);
+    assert_eq!(clamped.hit_rects.len(), 1);
+}
+
+#[test]
+fn load_overlay_theme_reads_gui_json_preferences() {
+    let dir = unique_temp_path("theme-prefs", "dir");
+    fs::create_dir_all(&dir).expect("create temp theme dir");
+    let prefs = dir.join("gui.json");
+
+    fs::write(&prefs, "{\"theme\":\"light\"}\n").expect("write light theme");
+    assert_eq!(load_overlay_theme(Some(&dir)), OverlayTheme::Light);
+
+    fs::write(&prefs, "{\"theme\":\"dark\"}\n").expect("write dark theme");
+    assert_eq!(load_overlay_theme(Some(&dir)), OverlayTheme::Dark);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tray_offline_activate_is_ignored_and_long_app_id_is_truncated_in_menu() {
+    let sock_path = unique_temp_path("offline-guard", "sock");
+    let _ = fs::remove_file(&sock_path);
+
+    let initial = sample_state(true, AppProfile::StandardVi, "helium", false);
+    let initial_srv = initial.clone();
+    let sock_srv = sock_path.clone();
+    let (cmd_tx, cmd_rx) = mpsc::channel();
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+
+    let server_thread = thread::spawn(move || {
+        let mut server = IpcServer::bind(sock_srv).expect("bind offline-guard mock server");
+        let reply_json = serde_json::to_string(&initial_srv).expect("serialize state");
+        ready_tx.send(()).expect("signal ready");
+
+        let mut cmds = Vec::new();
+        while !stop_srv.load(Ordering::Relaxed) {
+            server.accept_ready(&initial_srv);
+            let fds: Vec<i32> = server.client_fds().map(|fd| fd.as_raw_fd()).collect();
+            for fd in fds {
+                cmds.clear();
+                server.drain_client_commands(fd, false, &mut cmds);
+                for (client_fd, res) in cmds.drain(..) {
+                    if let Ok(cmd) = res {
+                        let _ = cmd_tx.send(cmd);
+                        server.send_to(client_fd, &reply_json);
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    });
+
+    ready_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("server ready");
+
+    let mut tray = TrayState::new(sock_path.clone());
+    tray.activate(0, 0);
+    assert!(cmd_rx.recv_timeout(Duration::from_millis(120)).is_err());
+
+    let long_app = "org.example.extremely.long.desktop.application.identifier.name";
+    tray.apply_state(sample_state(true, AppProfile::StandardVi, long_app, false));
+    let menu = tray.menu();
+    match &menu[0] {
+        MenuItem::Standard(item) => {
+            assert!(item.label.contains('…'));
+            assert!(item.label.len() < long_app.len() + 24);
+        }
+        other => panic!("expected truncated status header, got {other:?}"),
+    }
+    if let MenuItem::SubMenu(sub) = &menu[3] {
+        assert!(sub.label.contains('…'));
+        if let MenuItem::RadioGroup(group) = &sub.submenu[0] {
+            (group.select)(&mut tray, 2);
+        }
+    } else {
+        panic!("expected submenu at menu[3]");
+    }
+    assert_eq!(
+        cmd_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("full app_id dispatched"),
+        IpcCommand::SetAppProfile {
+            app_id: long_app.to_string(),
+            profile: AppProfile::AutoEn,
+            persist: true,
+        }
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    server_thread.join().expect("server thread");
+    let _ = fs::remove_file(&sock_path);
+}
+
+#[test]
+fn unified_overlay_connect_returns_ok_none_without_wayland_display() {
     let _guard = ENV_MUTEX.lock().expect("env mutex");
     let _restore_display = EnvRestore::set("WAYLAND_DISPLAY", None);
     let _restore_socket = EnvRestore::set("WAYLAND_SOCKET", None);
 
-    let popup = CaretModePopup::connect().expect("headless connect must not error");
-    assert!(popup.is_none());
+    let overlay = UnifiedOverlay::connect().expect("headless connect must not error");
+    assert!(overlay.is_none());
 }

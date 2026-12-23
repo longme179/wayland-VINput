@@ -15,21 +15,23 @@ use ksni::{Category, Icon, ToolTip};
 use rustix::event::{EventfdFlags, PollFd, PollFlags, Timespec, eventfd, poll};
 use rustix::io::Errno;
 
-use crate::caret_popup::{CaretModePopup, should_show_mode_popup};
 use crate::cli::launch_gui;
 use crate::engines::{ENGINE_VI_TELEX, ENGINE_ZH_PINYIN, EngineRegistry};
 use crate::hotkey::ToggleHotkey;
 use crate::ipc::{
     IpcCommand, IpcErrorReply, IpcStateEvent, default_socket_path, ignore_sigpipe, send_command,
 };
+use crate::overlay::{OverlayAction, UnifiedOverlay, should_show_mode_popup};
 use crate::types::AppProfile;
 
 const RECONNECT_DELAY: Duration = Duration::from_secs(1);
+const WAYLAND_RECONNECT_DELAY: Duration = Duration::from_secs(2);
 const MAX_IPC_LINE_BYTES: usize = 16 * 1024;
+const MAX_MENU_APP_ID_CHARS: usize = 36;
 const BADGE_HALF_EXTENT: f32 = 0.88;
 const BADGE_CORNER_RADIUS: f32 = 0.34;
 const GLYPH_STROKE_WIDE: f32 = 0.082;
-const GLYPH_STROKE_NARROW: f32 = 0.072;
+const GLYPH_STROKE_NARROW: f32 = 0.068;
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 static WAKE_FD: AtomicI32 = AtomicI32::new(-1);
@@ -155,6 +157,21 @@ fn profile_short_label(profile: AppProfile) -> &'static str {
     }
 }
 
+fn truncate_label(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_none() {
+        prefix
+    } else {
+        let mut truncated: String = prefix
+            .chars()
+            .take(max_chars.saturating_sub(1))
+            .collect();
+        truncated.push('…');
+        truncated
+    }
+}
+
 fn format_hotkey_label(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -274,7 +291,9 @@ impl ksni::Tray for TrayState {
     }
 
     fn activate(&mut self, _x: i32, _y: i32) {
-        dispatch_ipc_command(self.socket_path.clone(), IpcCommand::Toggle);
+        if self.active_state().is_some() {
+            dispatch_ipc_command(self.socket_path.clone(), IpcCommand::Toggle);
+        }
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
@@ -284,6 +303,7 @@ impl ksni::Tray for TrayState {
         let enabled_engines: &[String] = active.map_or(&[], |s| s.enabled_engines.as_slice());
         let multi_engine = enabled_engines.len() >= 2;
         let app_id = active.map(|s| s.app_id.as_str()).unwrap_or("");
+        let display_app_id = truncate_label(app_id, MAX_MENU_APP_ID_CHARS);
         let has_app = online && !app_id.is_empty();
         let hotkey = active
             .map(|s| format_hotkey_label(&s.toggle_hotkey))
@@ -294,13 +314,13 @@ impl ksni::Tray for TrayState {
                 if multi_engine && !hotkey.is_empty() {
                     format!(
                         "Window: {} ({})  [{hotkey}]",
-                        state.app_id,
+                        display_app_id,
                         profile_short_label(state.profile)
                     )
                 } else {
                     format!(
                         "Window: {} ({})",
-                        state.app_id,
+                        display_app_id,
                         profile_short_label(state.profile)
                     )
                 }
@@ -316,7 +336,7 @@ impl ksni::Tray for TrayState {
         };
 
         let profile_submenu_label = if has_app {
-            format!("Profile: {app_id}")
+            format!("Profile: {display_app_id}")
         } else {
             "App Profile".to_string()
         };
@@ -523,8 +543,15 @@ pub(crate) struct BadgePalette {
 
 pub(crate) fn badge_palette(kind: BadgeKind) -> BadgePalette {
     match kind {
-        BadgeKind::Vietnamese | BadgeKind::Chinese => BadgePalette {
+        BadgeKind::Vietnamese => BadgePalette {
             fill_rgb: [0.0, 113.0, 227.0],
+            rim_rgb: [255.0, 255.0, 255.0],
+            glyph_rgb: [255.0, 255.0, 255.0],
+            rim_width_px: 1.6,
+            rim_strength: 0.22,
+        },
+        BadgeKind::Chinese => BadgePalette {
+            fill_rgb: [201.0, 52.0, 43.0],
             rim_rgb: [255.0, 255.0, 255.0],
             glyph_rgb: [255.0, 255.0, 255.0],
             rim_width_px: 1.6,
@@ -579,12 +606,12 @@ pub(crate) fn glyph_distance(kind: BadgeKind, x: f32, y: f32) -> f32 {
         ),
         BadgeKind::Chinese => (
             &[
-                (-0.48, -0.34, -0.12, -0.34),
-                (-0.12, -0.34, -0.48, 0.34),
-                (-0.48, 0.34, -0.12, 0.34),
-                (0.12, -0.34, 0.12, 0.34),
-                (0.12, 0.00, 0.48, 0.00),
-                (0.48, -0.34, 0.48, 0.34),
+                (-0.50, -0.34, -0.14, -0.34),
+                (-0.14, -0.34, -0.50, 0.34),
+                (-0.50, 0.34, -0.14, 0.34),
+                (0.14, -0.34, 0.14, 0.34),
+                (0.14, 0.00, 0.50, 0.00),
+                (0.50, -0.34, 0.50, 0.34),
             ],
             GLYPH_STROKE_NARROW,
         ),
@@ -662,7 +689,7 @@ pub fn render_badge_icon(kind: BadgeKind, size: i32) -> Icon {
                     let edge_factor = ((badge_sd + palette.rim_width_px * px_unit)
                         / (palette.rim_width_px * px_unit))
                         .clamp(0.0, 1.0);
-                    let top_bias = if y < 0.0 { 1.0 } else { 0.55 };
+                    let top_bias = 0.775 - 0.225 * y.clamp(-1.0, 1.0);
                     edge_factor * palette.rim_strength * top_bias
                 }
             };
@@ -778,28 +805,127 @@ fn compute_poll_timeout(deadline: Option<Instant>, now: Instant) -> Option<Times
     })
 }
 
-fn poll_with_popup(
-    wake_fd: BorrowedFd<'_>,
-    stream_fd: Option<BorrowedFd<'_>>,
-    deadline: Option<Instant>,
-    popup: &mut Option<CaretModePopup>,
-) -> TrayPollResult {
-    let mut wayland_guard = None;
-    if let Some(p) = popup.as_mut() {
-        p.reconcile_timeout(Instant::now());
-        match p.prepare_read() {
-            Some(guard) => wayland_guard = Some(guard),
-            None => {
-                eprintln!("wayland-vinput tray: disabling mode popup after Wayland error");
-                *popup = None;
+struct OverlayHost {
+    enabled: bool,
+    overlay: Option<UnifiedOverlay>,
+    next_retry: Option<Instant>,
+    socket_path: PathBuf,
+}
+
+impl OverlayHost {
+    fn disabled() -> Self {
+        Self {
+            enabled: false,
+            overlay: None,
+            next_retry: None,
+            socket_path: PathBuf::new(),
+        }
+    }
+
+    fn connect(socket_path: PathBuf) -> Self {
+        let mut host = Self {
+            enabled: true,
+            overlay: None,
+            next_retry: None,
+            socket_path,
+        };
+        host.try_connect(Instant::now(), true);
+        host
+    }
+
+    fn try_connect(&mut self, now: Instant, log_error: bool) {
+        if !self.enabled || self.overlay.is_some() {
+            return;
+        }
+        if self.next_retry.is_some_and(|at| now < at) {
+            return;
+        }
+        match UnifiedOverlay::connect() {
+            Ok(Some(overlay)) => {
+                self.overlay = Some(overlay);
+                self.next_retry = None;
+            }
+            Ok(None) => {
+                self.next_retry = Some(now + WAYLAND_RECONNECT_DELAY);
+            }
+            Err(err) => {
+                if log_error {
+                    eprintln!("wayland-vinput tray: Wayland overlay unavailable: {err}");
+                }
+                self.next_retry = Some(now + WAYLAND_RECONNECT_DELAY);
             }
         }
     }
 
-    let effective_deadline = match (
-        deadline,
-        popup.as_ref().and_then(CaretModePopup::hide_deadline),
-    ) {
+    fn disable_for_retry(&mut self, reason: &str) {
+        eprintln!("wayland-vinput tray: {reason}; will reconnect");
+        self.overlay = None;
+        self.next_retry = Some(Instant::now() + WAYLAND_RECONNECT_DELAY);
+    }
+
+    fn flush_actions(&mut self) {
+        let Some(ov) = self.overlay.as_mut() else {
+            return;
+        };
+        for action in ov.take_actions() {
+            match action {
+                OverlayAction::SelectCandidate(index) => {
+                    dispatch_ipc_command(
+                        self.socket_path.clone(),
+                        IpcCommand::SelectCandidate { index },
+                    );
+                }
+            }
+        }
+    }
+
+    fn dispatch_before_ipc(&mut self) {
+        let failed = match self.overlay.as_mut() {
+            Some(ov) => !ov.dispatch(),
+            None => false,
+        };
+        if failed {
+            self.disable_for_retry("Wayland dispatch failed");
+        } else {
+            self.flush_actions();
+        }
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        if let Some(ov) = self.overlay.as_ref() {
+            ov.next_deadline()
+        } else if self.enabled {
+            self.next_retry
+        } else {
+            None
+        }
+    }
+}
+
+fn poll_with_overlay(
+    wake_fd: BorrowedFd<'_>,
+    stream_fd: Option<BorrowedFd<'_>>,
+    deadline: Option<Instant>,
+    host: &mut OverlayHost,
+) -> TrayPollResult {
+    let now = Instant::now();
+    host.try_connect(now, false);
+
+    let mut wayland_guard = None;
+    let mut prepare_failed = false;
+    if let Some(ov) = host.overlay.as_mut() {
+        ov.reconcile_timers(now);
+        match ov.prepare_read() {
+            Some(guard) => wayland_guard = Some(guard),
+            None => prepare_failed = true,
+        }
+    }
+    host.flush_actions();
+    if prepare_failed {
+        host.disable_for_retry("Wayland prepare_read failed");
+    }
+
+    let effective_deadline = match (deadline, host.next_deadline()) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (Some(a), None) => Some(a),
         (None, Some(b)) => Some(b),
@@ -810,8 +936,8 @@ fn poll_with_popup(
     let socket_flags = PollFlags::IN | PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL;
     let wl_dead_flags = PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL;
 
-    let (wake, stream_ready, wl_revents, poll_err) = {
-        let mut fds = Vec::with_capacity(3);
+    let (wake, stream_ready, wl_revents, theme_ready, poll_err) = {
+        let mut fds = Vec::with_capacity(4);
         fds.push(PollFd::from_borrowed_fd(wake_fd, PollFlags::IN));
         let stream_idx = stream_fd.map(|fd| {
             let idx = fds.len();
@@ -826,6 +952,15 @@ fn poll_with_popup(
             ));
             idx
         });
+        let theme_idx = host
+            .overlay
+            .as_ref()
+            .and_then(UnifiedOverlay::theme_fd)
+            .map(|fd| {
+                let idx = fds.len();
+                fds.push(PollFd::from_borrowed_fd(fd, PollFlags::IN));
+                idx
+            });
 
         match poll(&mut fds, timeout.as_ref()) {
             Ok(_) => {
@@ -833,29 +968,45 @@ fn poll_with_popup(
                 let stream_ready =
                     stream_idx.is_some_and(|i| fds[i].revents().intersects(socket_flags));
                 let wl_revents = wl_idx.map_or(PollFlags::empty(), |i| fds[i].revents());
-                (wake, stream_ready, wl_revents, false)
+                let theme_ready =
+                    theme_idx.is_some_and(|i| fds[i].revents().contains(PollFlags::IN));
+                (wake, stream_ready, wl_revents, theme_ready, false)
             }
-            Err(Errno::INTR) => (false, false, PollFlags::empty(), false),
-            Err(_) => (false, false, PollFlags::empty(), true),
+            Err(Errno::INTR) => (false, false, PollFlags::empty(), false, false),
+            Err(_) => (false, false, PollFlags::empty(), false, true),
         }
     };
 
     if let Some(guard) = wayland_guard {
-        if wl_revents.intersects(wl_dead_flags) {
+        let has_in = wl_revents.contains(PollFlags::IN);
+        let has_dead = wl_revents.intersects(wl_dead_flags);
+        if !has_in && has_dead {
             drop(guard);
-            eprintln!("wayland-vinput tray: disabling mode popup after Wayland hangup");
-            *popup = None;
-        } else if let Some(p) = popup.as_mut()
-            && !p.finish_read(guard, wl_revents.contains(PollFlags::IN))
-        {
-            eprintln!("wayland-vinput tray: disabling mode popup after Wayland read failure");
-            *popup = None;
+            host.disable_for_retry("Wayland socket hangup");
+        } else {
+            let read_ok = match host.overlay.as_mut() {
+                Some(ov) => ov.finish_read(guard, has_in),
+                None => {
+                    drop(guard);
+                    true
+                }
+            };
+            host.flush_actions();
+            if !read_ok {
+                host.disable_for_retry("Wayland read failed");
+            } else if has_dead {
+                host.disable_for_retry("Wayland socket hangup");
+            }
         }
     }
 
-    if let Some(p) = popup.as_mut() {
-        p.reconcile_timeout(Instant::now());
+    if let Some(ov) = host.overlay.as_mut() {
+        if theme_ready {
+            ov.handle_theme_events();
+        }
+        ov.reconcile_timers(Instant::now());
     }
+    host.flush_actions();
 
     TrayPollResult {
         wake,
@@ -868,11 +1019,11 @@ fn wait_for_reconnect_or_wake(
     wake_fd: BorrowedFd<'_>,
     delay: Duration,
     should_stop: &dyn Fn() -> bool,
-    popup: &mut Option<CaretModePopup>,
+    host: &mut OverlayHost,
 ) {
     let deadline = Instant::now() + delay;
     while !should_stop() && Instant::now() < deadline {
-        let outcome = poll_with_popup(wake_fd, None, Some(deadline), popup);
+        let outcome = poll_with_overlay(wake_fd, None, Some(deadline), host);
         if outcome.wake || outcome.poll_err {
             break;
         }
@@ -884,8 +1035,8 @@ fn stream_ipc_events(
     wake_fd: BorrowedFd<'_>,
     should_stop: &dyn Fn() -> bool,
     was_online: &mut bool,
-    popup: &mut Option<CaretModePopup>,
-    on_update: &mut impl FnMut(Option<IpcStateEvent>, &mut Option<CaretModePopup>),
+    host: &mut OverlayHost,
+    on_update: &mut impl FnMut(Option<IpcStateEvent>, &mut OverlayHost),
 ) {
     let mut read_buf = Vec::with_capacity(512);
     let mut chunk = [0u8; 2048];
@@ -912,7 +1063,9 @@ fn stream_ipc_events(
                                 match serde_json::from_str::<IpcStateEvent>(trimmed) {
                                     Ok(event) => {
                                         *was_online = true;
-                                        on_update(Some(event), popup);
+                                        host.dispatch_before_ipc();
+                                        on_update(Some(event), host);
+                                        host.flush_actions();
                                     }
                                     Err(err) => {
                                         eprintln!(
@@ -942,7 +1095,7 @@ fn stream_ipc_events(
         }
 
         loop {
-            let outcome = poll_with_popup(wake_fd, Some(stream.as_fd()), None, popup);
+            let outcome = poll_with_overlay(wake_fd, Some(stream.as_fd()), None, host);
             if outcome.wake || should_stop() || outcome.poll_err {
                 return;
             }
@@ -953,13 +1106,13 @@ fn stream_ipc_events(
     }
 }
 
-fn watch_ipc_with_popup(
+fn watch_ipc_with_overlay(
     socket_path: &Path,
     wake_fd: BorrowedFd<'_>,
     reconnect_delay: Duration,
     should_stop: &dyn Fn() -> bool,
-    popup: &mut Option<CaretModePopup>,
-    mut on_update: impl FnMut(Option<IpcStateEvent>, &mut Option<CaretModePopup>),
+    host: &mut OverlayHost,
+    mut on_update: impl FnMut(Option<IpcStateEvent>, &mut OverlayHost),
 ) {
     let mut was_online = false;
     while !should_stop() {
@@ -973,19 +1126,19 @@ fn watch_ipc_with_popup(
                         wake_fd,
                         should_stop,
                         &mut was_online,
-                        popup,
+                        host,
                         &mut on_update,
                     );
                 }
                 if was_online && !should_stop() {
                     was_online = false;
-                    on_update(None, popup);
+                    on_update(None, host);
                 }
             }
             Err(_) => {
                 if was_online && !should_stop() {
                     was_online = false;
-                    on_update(None, popup);
+                    on_update(None, host);
                 }
             }
         }
@@ -993,7 +1146,7 @@ fn watch_ipc_with_popup(
         if should_stop() {
             break;
         }
-        wait_for_reconnect_or_wake(wake_fd, reconnect_delay, should_stop, popup);
+        wait_for_reconnect_or_wake(wake_fd, reconnect_delay, should_stop, host);
     }
 }
 
@@ -1004,13 +1157,13 @@ pub fn watch_ipc_until_stopped(
     should_stop: &dyn Fn() -> bool,
     mut on_update: impl FnMut(Option<IpcStateEvent>),
 ) {
-    let mut no_popup = None;
-    watch_ipc_with_popup(
+    let mut host = OverlayHost::disabled();
+    watch_ipc_with_overlay(
         socket_path,
         wake_fd,
         reconnect_delay,
         should_stop,
-        &mut no_popup,
+        &mut host,
         |event, _| on_update(event),
     );
 }
@@ -1028,40 +1181,37 @@ pub fn run_tray(socket_path: Option<&Path>) -> io::Result<()> {
         .spawn()
         .map_err(|err| io::Error::other(format!("failed to start StatusNotifierItem tray: {err}")))?;
 
-    let mut popup = match CaretModePopup::connect() {
-        Ok(popup) => popup,
-        Err(err) => {
-            eprintln!("wayland-vinput tray: mode indicator popup disabled: {err}");
-            None
-        }
-    };
+    let mut host = OverlayHost::connect(resolved_socket.clone());
     let mut prev_raw: Option<IpcStateEvent> = None;
     let mut last_state: Option<IpcStateEvent> = None;
     let should_stop = || signal.is_stopped() || handle.is_closed();
 
-    watch_ipc_with_popup(
+    watch_ipc_with_overlay(
         &resolved_socket,
         signal.as_fd(),
         RECONNECT_DELAY,
         &should_stop,
-        &mut popup,
-        |next_raw, popup| {
-            if let Some(p) = popup.as_mut() {
+        &mut host,
+        |next_raw, host| {
+            if let Some(ov) = host.overlay.as_mut() {
                 match next_raw.as_ref() {
                     Some(event) => {
-                        if event.candidate.is_some() {
-                            p.hide();
-                        } else if let Some(badge) = should_show_mode_popup(prev_raw.as_ref(), event)
-                        {
-                            p.show(badge, Instant::now());
-                        } else if prev_raw
-                            .as_ref()
-                            .is_some_and(|prev| prev.window_id != event.window_id)
-                        {
-                            p.hide();
+                        if let Some(candidate) = event.candidate.as_ref() {
+                            ov.show_candidates(candidate);
+                        } else {
+                            ov.hide_candidates();
+                            if let Some(badge) = should_show_mode_popup(prev_raw.as_ref(), event) {
+                                ov.show_mode_pill(badge, Instant::now());
+                            } else if event.overview_open
+                                || prev_raw
+                                    .as_ref()
+                                    .is_some_and(|prev| prev.window_id != event.window_id)
+                            {
+                                ov.hide_mode_pill();
+                            }
                         }
                     }
-                    None => p.hide(),
+                    None => ov.hide_all(),
                 }
             }
             prev_raw = next_raw.clone();

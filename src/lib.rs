@@ -1,4 +1,3 @@
-pub mod caret_popup;
 pub mod cli;
 pub mod config;
 pub mod context;
@@ -8,6 +7,7 @@ pub mod injector;
 pub mod input;
 pub mod ipc;
 pub mod loop_runner;
+pub mod overlay;
 pub mod router;
 pub mod tray;
 pub mod types;

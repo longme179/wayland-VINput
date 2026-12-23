@@ -49,6 +49,10 @@ fn default_enabled_engines() -> Vec<String> {
     vec![ENGINE_VI_TELEX.to_string()]
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IpcStateEvent {
     pub enabled: bool,
@@ -66,6 +70,8 @@ pub struct IpcStateEvent {
     pub enabled_engines: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate: Option<CandidateState>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub overview_open: bool,
 }
 
 impl IpcStateEvent {
@@ -94,6 +100,7 @@ impl IpcStateEvent {
             active_engine,
             enabled_engines: ctx.enabled_engines().to_vec(),
             candidate,
+            overview_open: ctx.is_overview_open(),
         }
     }
 }

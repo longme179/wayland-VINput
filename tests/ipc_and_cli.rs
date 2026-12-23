@@ -182,6 +182,7 @@ fn snapshot_on_connect_broadcast_and_broken_pipe_isolation() {
             active_engine: Some(ENGINE_VI_TELEX.to_string()),
             enabled_engines: vec![ENGINE_VI_TELEX.to_string()],
             candidate: None,
+            overview_open: false,
         }
     );
 
@@ -539,6 +540,7 @@ fn client_helpers_and_cli_binary_end_to_end() {
             active_engine: Some(ENGINE_VI_TELEX.to_string()),
             enabled_engines: vec![ENGINE_VI_TELEX.to_string()],
             candidate: None,
+            overview_open: false,
         }
     );
 
@@ -861,6 +863,7 @@ fn ipc_set_app_profile_and_restore_double_tone_undo_persist_broadcast_and_rollba
             active_engine: Some(ENGINE_VI_TELEX.to_string()),
             enabled_engines: vec![ENGINE_VI_TELEX.to_string()],
             candidate: None,
+            overview_open: false,
         }
     );
 
@@ -2099,4 +2102,34 @@ fn candidate_pointer_flush_defers_for_pinyin_cancels_on_select_and_flushes_sync_
     drop(reader);
     drop(server);
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ipc_state_event_overview_open_roundtrip_and_backward_compatibility() {
+    let mut ctx = WindowContext::new(DaemonConfig::default());
+    ctx.apply_event(NiriEvent::WindowOpenedOrChanged(NiriWindow {
+        id: WindowId(7),
+        app_id: "helium".to_string(),
+        is_focused: true,
+    }));
+    assert!(!ctx.is_overview_open());
+
+    let normal = IpcStateEvent::from_context(&ctx);
+    assert!(!normal.overview_open);
+    let normal_json = serde_json::to_string(&normal).expect("serialize normal state");
+    assert!(!normal_json.contains("overview_open"));
+    let parsed_legacy: IpcStateEvent =
+        serde_json::from_str(&normal_json).expect("deserialize legacy JSON without overview_open");
+    assert!(!parsed_legacy.overview_open);
+
+    ctx.apply_event(NiriEvent::OverviewOpenedOrClosed(true));
+    assert!(ctx.is_overview_open());
+    let overview = IpcStateEvent::from_context(&ctx);
+    assert!(overview.overview_open);
+    assert!(!overview.enabled);
+    let overview_json = serde_json::to_string(&overview).expect("serialize overview state");
+    assert!(overview_json.contains("\"overview_open\":true"));
+    let parsed_overview: IpcStateEvent =
+        serde_json::from_str(&overview_json).expect("deserialize overview JSON");
+    assert!(parsed_overview.overview_open);
 }

@@ -294,6 +294,10 @@ impl WindowContext {
         self.focused
     }
 
+    pub fn is_overview_open(&self) -> bool {
+        self.overview_open
+    }
+
     pub fn cycle_active_engine(&mut self) -> Option<&str> {
         let enabled = &self.config.enabled_engines;
         if let Some(state) = self.focused.and_then(|id| self.windows.get_mut(&id)) {
