@@ -59,10 +59,11 @@ fn run(cmd: Command) -> Result<(), String> {
             )
             .map_err(|e| e.to_string())?;
             println!(
-                "daemon summary: key_events={} vk_diffs={} vk_taps={} uinput_events={} pointer_flushes={} toggles={} focus_changes={} config_reloads={} emergency_exit={}",
+                "daemon summary: key_events={} vk_diffs={} vk_taps={} unicode_commits={} uinput_events={} pointer_flushes={} toggles={} focus_changes={} config_reloads={} emergency_exit={}",
                 result.key_events,
                 result.vk_diffs,
                 result.vk_taps,
+                result.unicode_commits,
                 result.uinput_events,
                 result.pointer_flushes,
                 result.toggles,

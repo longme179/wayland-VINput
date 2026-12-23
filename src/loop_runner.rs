@@ -15,7 +15,8 @@ use crate::config::{
 use crate::context::{NiriEvent, NiriIpc, WindowContext};
 use crate::engines::EngineRegistry;
 use crate::hotkey::{HotkeyOutcome, HotkeyTracker, ToggleHotkey};
-use crate::injector::virtual_kb::{InjectorError, VirtualKeyboard};
+use crate::injector::DeliveryDispatcher;
+use crate::injector::virtual_kb::InjectorError;
 use crate::input::{DeviceManager, RawKeyEvent, UinputPassthrough, install_panic_ungrab_hook};
 use crate::ipc::{
     IpcCommand, IpcErrorReply, IpcServer, IpcStateEvent, default_socket_path, ignore_sigpipe,
@@ -294,6 +295,7 @@ pub struct DaemonStats {
     pub key_events: u64,
     pub vk_diffs: u64,
     pub vk_taps: u64,
+    pub unicode_commits: u64,
     pub uinput_events: u64,
     pub pointer_flushes: u64,
     pub toggles: u64,
@@ -618,23 +620,10 @@ pub fn handle_ipc_command(
     }
 }
 
-fn ensure_vk_keymap_synced(
-    vk: &mut VirtualKeyboard,
-    vk_keymap_synced: &mut bool,
-) -> io::Result<()> {
-    if !*vk_keymap_synced {
-        vk.sync_keymap()
-            .map_err(|err| io::Error::other(err.to_string()))?;
-        *vk_keymap_synced = true;
-    }
-    Ok(())
-}
-
 fn dispatch_output_ops(
     ops: &mut Vec<OutputOp>,
     uinput: &mut UinputPassthrough,
-    vk: &mut VirtualKeyboard,
-    vk_keymap_synced: &mut bool,
+    dispatcher: &mut DeliveryDispatcher,
     browser_safe_strategy: BrowserSafeStrategy,
     stats: &mut DaemonStats,
 ) -> io::Result<Option<char>> {
@@ -650,13 +639,8 @@ fn dispatch_output_ops(
                 text,
                 browser_safe,
             } => {
-                ensure_vk_keymap_synced(vk, vk_keymap_synced)?;
-                let res = if browser_safe && backspaces > 0 {
-                    vk.emit_browser_safe_diff(backspaces, &text, browser_safe_strategy)
-                } else {
-                    vk.emit_diff(backspaces, &text)
-                };
-                match res {
+                match dispatcher.emit_vk_diff(backspaces, &text, browser_safe, browser_safe_strategy)
+                {
                     Ok(()) => stats.vk_diffs += 1,
                     Err(InjectorError::UnsupportedChar(ch)) => {
                         unsupported_char = Some(ch);
@@ -667,16 +651,18 @@ fn dispatch_output_ops(
                 }
             }
             OutputOp::VkKeyTap { evdev_code, shift } => {
-                ensure_vk_keymap_synced(vk, vk_keymap_synced)?;
-                vk.emit_key_tap(evdev_code, shift)
+                dispatcher
+                    .emit_vk_key_tap(evdev_code, shift)
                     .map_err(|err| io::Error::other(err.to_string()))?;
                 stats.vk_taps += 1;
             }
             OutputOp::UnicodeCommit(text) => {
-                eprintln!(
-                    "warning: unicode commit ({} chars) ignored without unicode virtual keyboard",
-                    text.chars().count()
-                );
+                if !text.is_empty() {
+                    dispatcher
+                        .emit_unicode_commit(&text)
+                        .map_err(|err| io::Error::other(err.to_string()))?;
+                    stats.unicode_commits += 1;
+                }
             }
         }
     }
@@ -702,8 +688,8 @@ pub fn run_daemon(
     let mut context = WindowContext::new(config);
 
     let mut uinput = UinputPassthrough::create()?;
-    let (mut vk, upload_dur) =
-        VirtualKeyboard::connect().map_err(|err| io::Error::other(err.to_string()))?;
+    let (mut dispatcher, upload_dur) =
+        DeliveryDispatcher::connect().map_err(|err| io::Error::other(err.to_string()))?;
     let mut devices = DeviceManager::new()?;
     let signal_fd = SignalFd::new()?;
 
@@ -746,7 +732,6 @@ pub fn run_daemon(
     let mut hotkeys = HotkeyTracker::with_toggle(context.toggle_hotkey());
     let mut hotkey_capture: Option<HotkeyCaptureLease> = None;
     let mut stats = DaemonStats::default();
-    let mut vk_keymap_synced = false;
     let deadline = duration.map(|d| Instant::now() + d);
 
     let mut ready_kbs: Vec<(RawFd, bool)> = Vec::new();
@@ -927,7 +912,7 @@ pub fn run_daemon(
                 let delta = context.apply_event(ev);
                 if delta.focus_changed {
                     stats.focus_changes += 1;
-                    vk_keymap_synced = false;
+                    dispatcher.on_focus_changed();
                 }
                 if delta.focus_changed || delta.mode_changed {
                     router.flush();
@@ -970,8 +955,7 @@ pub fn run_daemon(
                     match dispatch_output_ops(
                         &mut ops_buf,
                         &mut uinput,
-                        &mut vk,
-                        &mut vk_keymap_synced,
+                        &mut dispatcher,
                         context.browser_safe_strategy(),
                         &mut stats,
                     ) {
@@ -1047,8 +1031,7 @@ pub fn run_daemon(
                         let unsupported_char = match dispatch_output_ops(
                             &mut ops_buf,
                             &mut uinput,
-                            &mut vk,
-                            &mut vk_keymap_synced,
+                            &mut dispatcher,
                             context.browser_safe_strategy(),
                             &mut stats,
                         ) {
@@ -1104,7 +1087,7 @@ pub fn run_daemon(
 
     let _ = uinput.release_all_keys();
     devices.ungrab_all();
-    drop(vk);
+    drop(dispatcher);
 
     match loop_err {
         Some(err) => Err(err),

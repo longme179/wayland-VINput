@@ -16,7 +16,7 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use wayland_vinput::cli::{Command, parse_args};
 use wayland_vinput::config::{BrowserSafeStrategy, DaemonConfig, load_config, parse_config_str};
 use wayland_vinput::context::{NiriEvent, NiriWindow, WindowContext};
-use wayland_vinput::engines::{CandidateState, ENGINE_VI_TELEX};
+use wayland_vinput::engines::{CandidateState, ENGINE_VI_TELEX, ENGINE_ZH_PINYIN};
 use wayland_vinput::hotkey::{HotkeyTracker, ToggleHotkey};
 use wayland_vinput::injector::keymap::lookup_char;
 use wayland_vinput::ipc::{
@@ -1720,6 +1720,90 @@ fn ipc_engine_commands_and_backward_compatible_state_serialization() {
 
     let io_err: IpcErrorReply = read_json_line(&mut reader);
     assert!(!io_err.ok);
+
+    {
+        let mut cmd_ctx = IpcCommandCtx {
+            config_path: Some(cfg_path.as_path()),
+            context: &mut ctx,
+            router: &mut router,
+            hotkeys: &mut hotkeys,
+            hotkey_capture: &mut hotkey_capture,
+            ipc_server: &mut server,
+            last_ipc_state: &mut last_state,
+            stats: &mut stats,
+            pending_ops: &mut pending_ops,
+        };
+        handle_ipc_command(
+            fd,
+            Ok(IpcCommand::SetEnabledEngines {
+                engines: vec![ENGINE_VI_TELEX.to_string(), ENGINE_ZH_PINYIN.to_string()],
+                persist: true,
+            }),
+            &mut cmd_ctx,
+        );
+        handle_ipc_command(
+            fd,
+            Ok(IpcCommand::SetActiveEngine {
+                engine: Some(ENGINE_ZH_PINYIN.to_string()),
+            }),
+            &mut cmd_ctx,
+        );
+    }
+
+    for ch in "nihao".chars() {
+        let code = lookup_char(ch).expect("pinyin key").evdev_code;
+        router.handle_key_for_engine(
+            code,
+            1,
+            ModifierMask::NONE,
+            ctx.active_engine(),
+            ctx.active_profile(),
+            &mut pending_ops,
+        );
+        router.handle_key_for_engine(
+            code,
+            0,
+            ModifierMask::NONE,
+            ctx.active_engine(),
+            ctx.active_profile(),
+            &mut pending_ops,
+        );
+    }
+    assert!(pending_ops.is_empty());
+
+    {
+        let mut cmd_ctx = IpcCommandCtx {
+            config_path: Some(cfg_path.as_path()),
+            context: &mut ctx,
+            router: &mut router,
+            hotkeys: &mut hotkeys,
+            hotkey_capture: &mut hotkey_capture,
+            ipc_server: &mut server,
+            last_ipc_state: &mut last_state,
+            stats: &mut stats,
+            pending_ops: &mut pending_ops,
+        };
+        handle_ipc_command(
+            fd,
+            Ok(IpcCommand::SelectCandidate { index: 0 }),
+            &mut cmd_ctx,
+        );
+    }
+
+    let multi_enabled_reply: IpcStateEvent = read_json_line(&mut reader);
+    assert_eq!(
+        multi_enabled_reply.enabled_engines,
+        vec![ENGINE_VI_TELEX.to_string(), ENGINE_ZH_PINYIN.to_string()]
+    );
+    let zh_active_reply: IpcStateEvent = read_json_line(&mut reader);
+    assert_eq!(zh_active_reply.active_engine.as_deref(), Some(ENGINE_ZH_PINYIN));
+    assert_eq!(zh_active_reply.mode, ENGINE_ZH_PINYIN);
+    let after_select_reply: IpcStateEvent = read_json_line(&mut reader);
+    assert_eq!(after_select_reply.candidate, None);
+    assert_eq!(
+        pending_ops,
+        vec![OutputOp::UnicodeCommit("你好".to_string())]
+    );
 
     drop(reader);
     drop(server);

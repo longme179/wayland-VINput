@@ -5,6 +5,9 @@ use wayland_vinput::injector::keymap::{
     EVDEV_BACKSPACE, EVDEV_ENTER, EVDEV_ESC, EVDEV_LEFT, EVDEV_RIGHT, EVDEV_TAB, LevelShift,
     VI_ENTRIES, XKB_KEYCODE_OFFSET, build_xkb_keymap, lookup_char,
 };
+use wayland_vinput::injector::unicode_kb::{
+    MAX_UNICODE_SLOTS, UNICODE_EVDEV_SLOTS, build_unicode_keymap, plan_unicode_chunks,
+};
 use wayland_vinput::types::ModifierMask;
 
 #[repr(C)]
@@ -195,4 +198,81 @@ fn libxkbcommon_compiles_keymap_and_resolves_all_characters() {
     assert_eq!(harness.resolve_sym(EVDEV_ENTER), 0xff0d);
     assert_eq!(harness.resolve_sym(EVDEV_LEFT), 0xff51);
     assert_eq!(harness.resolve_sym(EVDEV_RIGHT), 0xff53);
+}
+
+#[test]
+fn libxkbcommon_compiles_unicode_keymap_for_hanzi_ascii_punctuation_and_emoji() {
+    let samples = [
+        ("hanzi", "你好世界中国越南"),
+        ("ascii", "nihao"),
+        ("cjk_punct", "，。！？"),
+        ("emoji", "😀🎉"),
+        ("mixed_repeated", "你好，nihao！😀你好世界"),
+    ];
+
+    for (label, text) in samples {
+        let chunks = plan_unicode_chunks(text);
+        assert_eq!(chunks.len(), 1, "expected 1 chunk for {label}");
+        let (unique_chars, evdev_codes) = &chunks[0];
+        let keymap = build_unicode_keymap(unique_chars, &format!("VINput-Unicode-test-{label}"));
+        let mut harness = XkbHarness::from_keymap(&keymap);
+
+        let mut decoded = String::new();
+        for &evdev_code in evdev_codes {
+            let cp = harness.resolve_utf32(evdev_code, false, LevelShift::Base);
+            let ch = char::from_u32(cp).unwrap_or_else(|| {
+                panic!("invalid Unicode scalar U+{cp:06X} for {label} evdev={evdev_code}")
+            });
+            decoded.push(ch);
+        }
+        assert_eq!(decoded, text, "Unicode keymap round-trip mismatch for {label}");
+    }
+
+    let forbidden_evdev = [
+        EVDEV_ESC,
+        EVDEV_BACKSPACE,
+        EVDEV_TAB,
+        EVDEV_ENTER,
+        29,
+        42,
+        54,
+        56,
+        57,
+        58,
+        100,
+        116,
+        125,
+    ];
+    for &code in &UNICODE_EVDEV_SLOTS {
+        assert!(
+            !forbidden_evdev.contains(&code),
+            "UNICODE_EVDEV_SLOTS must not contain control/modifier/ACPI code {code}"
+        );
+    }
+
+    let nul_safe_keymap = build_unicode_keymap(&['你'], "VINput-\0\"\\-test");
+    let mut nul_harness = XkbHarness::from_keymap(&nul_safe_keymap);
+    assert_eq!(
+        nul_harness.resolve_utf32(UNICODE_EVDEV_SLOTS[0], false, LevelShift::Base),
+        '你' as u32
+    );
+
+    let long_text: String = (0..(MAX_UNICODE_SLOTS + 25))
+        .map(|i| char::from_u32(0x4E00 + i as u32).expect("valid CJK Unified Ideograph"))
+        .collect();
+    let chunks = plan_unicode_chunks(&long_text);
+    assert_eq!(chunks.len(), 2);
+    assert_eq!(chunks[0].0.len(), MAX_UNICODE_SLOTS);
+    assert_eq!(chunks[1].0.len(), 25);
+
+    let mut reassembled = String::new();
+    for (idx, (unique_chars, evdev_codes)) in chunks.iter().enumerate() {
+        let keymap = build_unicode_keymap(unique_chars, &format!("VINput-Unicode-chunk-{idx}"));
+        let mut harness = XkbHarness::from_keymap(&keymap);
+        for &evdev_code in evdev_codes {
+            let cp = harness.resolve_utf32(evdev_code, false, LevelShift::Base);
+            reassembled.push(char::from_u32(cp).expect("valid CJK scalar"));
+        }
+    }
+    assert_eq!(reassembled, long_text);
 }

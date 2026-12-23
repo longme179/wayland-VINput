@@ -1,4 +1,5 @@
 pub mod vi_telex;
+pub mod zh_pinyin;
 
 use std::fmt;
 
@@ -6,8 +7,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::DaemonConfig;
 use crate::engines::vi_telex::TelexEngine;
+use crate::engines::zh_pinyin::ZhPinyinEngine;
 
 pub const ENGINE_VI_TELEX: &str = "vi-telex";
+pub use zh_pinyin::ENGINE_ZH_PINYIN;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TextDiff {
@@ -139,10 +142,20 @@ fn build_vi_telex(config: &DaemonConfig) -> Box<dyn InputEngine> {
     ))
 }
 
-const REGISTERED_ENGINES: [RegisteredEngine; 1] = [RegisteredEngine {
-    descriptor: vi_telex::DESCRIPTOR,
-    build: build_vi_telex,
-}];
+fn build_zh_pinyin(_config: &DaemonConfig) -> Box<dyn InputEngine> {
+    Box::new(ZhPinyinEngine::new())
+}
+
+const REGISTERED_ENGINES: [RegisteredEngine; 2] = [
+    RegisteredEngine {
+        descriptor: vi_telex::DESCRIPTOR,
+        build: build_vi_telex,
+    },
+    RegisteredEngine {
+        descriptor: zh_pinyin::DESCRIPTOR,
+        build: build_zh_pinyin,
+    },
+];
 
 const KNOWN_DESCRIPTORS: [EngineDescriptor; REGISTERED_ENGINES.len()] = {
     let mut descriptors = [REGISTERED_ENGINES[0].descriptor; REGISTERED_ENGINES.len()];

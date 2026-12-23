@@ -15,7 +15,7 @@ use wayland_vinput::config::{
 };
 use wayland_vinput::context::{ContextDelta, NiriEvent, NiriIpc, NiriWindow, WindowContext};
 use wayland_vinput::engine::MacroTable;
-use wayland_vinput::engines::ENGINE_VI_TELEX;
+use wayland_vinput::engines::{ENGINE_VI_TELEX, ENGINE_ZH_PINYIN, zh_pinyin};
 use wayland_vinput::hotkey::ToggleHotkey;
 use wayland_vinput::injector::keymap::{
     EVDEV_BACKSPACE, EVDEV_CAPSLOCK, EVDEV_ENTER, EVDEV_ESC, EVDEV_LEFT, EVDEV_LEFTALT,
@@ -1871,4 +1871,39 @@ fn enabled_engines_config_validation_context_cycling_and_router_dispatch() {
             },
         ]
     );
+
+    assert!(
+        !zh_pinyin::dict::is_loaded(),
+        "default vi-telex setup must never lazily load Chinese Pinyin dictionary"
+    );
+
+    let multi_cfg = parse_config_str("enabled_engines = [\"vi-telex\", \"zh-pinyin\"]\n")
+        .expect("parse multi-engine config");
+    assert_eq!(
+        multi_cfg.enabled_engines,
+        vec![ENGINE_VI_TELEX.to_string(), ENGINE_ZH_PINYIN.to_string()]
+    );
+    let serialized_multi = serialize_config(&multi_cfg).expect("serialize multi-engine config");
+    assert_eq!(
+        parse_config_str(&serialized_multi).expect("round-trip multi-engine config"),
+        multi_cfg
+    );
+
+    let mut multi_ctx = WindowContext::new(multi_cfg);
+    assert_eq!(multi_ctx.active_engine(), Some(ENGINE_VI_TELEX));
+    assert_eq!(multi_ctx.cycle_active_engine(), Some(ENGINE_ZH_PINYIN));
+    assert_eq!(multi_ctx.cycle_active_engine(), None);
+    assert_eq!(multi_ctx.cycle_active_engine(), Some(ENGINE_VI_TELEX));
+    assert_eq!(
+        multi_ctx.set_active_engine(Some(ENGINE_ZH_PINYIN)),
+        Ok(true)
+    );
+    assert_eq!(multi_ctx.active_engine(), Some(ENGINE_ZH_PINYIN));
+    assert_eq!(
+        multi_ctx.set_enabled_engines(vec![ENGINE_VI_TELEX.to_string()]),
+        Ok(true)
+    );
+    assert_eq!(multi_ctx.active_engine(), None);
+    assert!(multi_ctx.set_active_engine(Some(ENGINE_ZH_PINYIN)).is_err());
+    assert!(!zh_pinyin::dict::is_loaded());
 }
