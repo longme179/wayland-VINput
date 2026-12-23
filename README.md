@@ -104,7 +104,21 @@ Requirements:
 
 ### Step-by-Step Installation
 
-#### 1. Install build tools and optional GUI packages
+#### Option A: Download Prebuilt Release (Linux x86_64 — Fastest)
+
+Download `wayland-vinput-v0.2.0-linux-x86_64.tar.gz` from [GitHub Releases](https://github.com/longme179/wayland-VINput/releases), extract it, and run the included installer:
+
+```sh
+tar -xzf wayland-vinput-v0.2.0-linux-x86_64.tar.gz
+cd wayland-vinput-v0.2.0-linux-x86_64
+./install.sh
+```
+
+`./install.sh` installs the binary, Settings GUI, desktop icon, and systemd user units into `~/.local` and `~/.config/systemd/user`, then prints the one-time `sudo` commands for `/dev/uinput` and the `input` group if your system does not have them yet. (For the optional Settings GUI, make sure your distro has `python3-gi` / `python3-gobject`, `gtk4`, and `libadwaita` installed.)
+
+#### Option B: Build from Source
+
+##### 1. Install build tools and optional GUI packages
 
 Choose the command for your distribution:
 
@@ -408,7 +422,21 @@ Yêu cầu hệ thống:
 
 ### Hướng dẫn tải xuống và cài đặt từng bước
 
-#### Bước 1: Cài các gói cần thiết
+#### Cách 1: Tải bản dựng sẵn trên GitHub Releases (Linux x86_64 — Nhanh nhất)
+
+Tải tệp `wayland-vinput-v0.2.0-linux-x86_64.tar.gz` tại trang [GitHub Releases](https://github.com/longme179/wayland-VINput/releases), giải nén rồi chạy script cài đặt đi kèm:
+
+```sh
+tar -xzf wayland-vinput-v0.2.0-linux-x86_64.tar.gz
+cd wayland-vinput-v0.2.0-linux-x86_64
+./install.sh
+```
+
+Script `./install.sh` sẽ tự chép binary, cửa sổ Settings, biểu tượng ứng dụng và 2 dịch vụ systemd vào `~/.local` và `~/.config/systemd/user`, đồng thời in ra bộ lệnh `sudo` một lần duy nhất cho `/dev/uinput` và nhóm `input` nếu máy bạn chưa cấp quyền. (Nếu mở cửa sổ Settings GUI, máy cần cài sẵn gói `python3-gobject`/`python3-gi`, `gtk4`, và `libadwaita`.)
+
+#### Cách 2: Tự biên dịch từ mã nguồn
+
+##### Bước 1: Cài các gói cần thiết
 
 Chọn lệnh tương ứng với bản phân phối Linux bạn đang dùng:
 

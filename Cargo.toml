@@ -2,7 +2,11 @@
 name = "wayland-vinput"
 version = "0.2.0"
 edition = "2024"
-description = "Standalone Wayland Vietnamese Telex input daemon using static XKB virtual keyboard"
+description = "Standalone Vietnamese Telex and Chinese Pinyin input daemon for wlroots Wayland compositors"
+
+[profile.release]
+lto = "thin"
+strip = true
 
 [dependencies]
 evdev = "0.13"

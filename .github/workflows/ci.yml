@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Python GTK4 and libadwaita packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            python3-gi \
+            gir1.2-gtk-4.0 \
+            gir1.2-adw-1
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check shell scripts
+        run: bash -n packaging/install.sh packaging/uninstall.sh
+
+      - name: Check Rust warnings
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo check --all-targets --locked
+
+      - name: Run Rust tests
+        run: cargo test --locked
+
+      - name: Run headless Python tests
+        run: env -u DISPLAY -u WAYLAND_DISPLAY python3 -m unittest discover -s tests -p 'test_*.py'
