@@ -854,12 +854,80 @@ class TestGuiCssAndWindow(unittest.TestCase):
         self.assertIn("#ff7d75", css_text)
         self.assertIn("#ff6961", css_text)
 
-        svg_text = (REPO_ROOT / "packaging" / "wayland-vinput.svg").read_text(
-            encoding="utf-8"
-        )
-        self.assertNotIn("linearGradient", svg_text)
-        self.assertNotIn("radialGradient", svg_text)
+        svg_path = REPO_ROOT / "packaging" / "wayland-vinput.svg"
+        svg_text = svg_path.read_text(encoding="utf-8")
         self.assertIn("#0071E3", svg_text)
+        self.assertNotIn("<text", svg_text.lower())
+        self.assertNotIn("<image", svg_text.lower())
+        import xml.etree.ElementTree as ET
+
+        svg_root = ET.fromstring(svg_text)
+        self.assertEqual(svg_root.attrib.get("viewBox"), "0 0 512 512")
+        from gi.repository import Gdk
+
+        texture = Gdk.Texture.new_from_filename(str(svg_path))
+        self.assertEqual(texture.get_width(), 512)
+        self.assertEqual(texture.get_height(), 512)
+
+    def test_brand_logo_resolution_and_corrupt_svg_fallback(self) -> None:
+        import ui_common
+        import wayland_vinput_gui
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_gui = root / "installed" / "gui"
+            fake_gui.mkdir(parents=True)
+            xdg_data = root / "xdg_data"
+            xdg_svg = (
+                xdg_data
+                / "icons"
+                / "hicolor"
+                / "scalable"
+                / "apps"
+                / "wayland-vinput.svg"
+            )
+            xdg_svg.parent.mkdir(parents=True)
+            xdg_svg.write_bytes(
+                (REPO_ROOT / "packaging" / "wayland-vinput.svg").read_bytes()
+            )
+            fallback_home = root / "home"
+            stale_svg = (
+                fallback_home
+                / ".local"
+                / "share"
+                / "icons"
+                / "hicolor"
+                / "scalable"
+                / "apps"
+                / "wayland-vinput.svg"
+            )
+            stale_svg.parent.mkdir(parents=True)
+            stale_svg.write_text("<svg/>", encoding="utf-8")
+
+            found_xdg = wayland_vinput_gui._find_brand_svg_path(
+                gui_dir=fake_gui,
+                env={"XDG_DATA_HOME": str(xdg_data)},
+                home=fallback_home,
+            )
+            self.assertEqual(found_xdg, xdg_svg)
+
+            found_home = wayland_vinput_gui._find_brand_svg_path(
+                gui_dir=fake_gui,
+                env={},
+                home=fallback_home,
+            )
+            self.assertEqual(found_home, stale_svg)
+
+            ui_common.init_adwaita_cleanly()
+            bad_svg = root / "corrupt.svg"
+            bad_svg.write_text("not-an-svg", encoding="utf-8")
+            fallback_img = wayland_vinput_gui._build_brand_logo(28, svg_path=bad_svg)
+            self.assertEqual(fallback_img.get_pixel_size(), 28)
+            self.assertEqual(fallback_img.get_icon_name(), "wayland-vinput")
+
+            good_img = wayland_vinput_gui._build_brand_logo(28, svg_path=xdg_svg)
+            self.assertEqual(good_img.get_pixel_size(), 28)
+            self.assertIsNotNone(good_img.get_paintable())
 
     def test_shortcut_recorder_state_machine(self) -> None:
         import wayland_vinput_gui
@@ -1038,6 +1106,8 @@ class TestGuiCssAndWindow(unittest.TestCase):
                     self.assertFalse(hasattr(win, "hero_card"))
                     self.assertFalse(hasattr(win, "diag_candidates_row"))
                     self.assertEqual(win.diag_tray_row.get_title(), "Tray & Overlay")
+                    self.assertEqual(win.brand_icon.get_pixel_size(), 28)
+                    self.assertIsNotNone(win.brand_icon.get_paintable())
 
                     win._sync_theme_class(False)
                     self.assertTrue(win.has_css_class("vinput-light"))

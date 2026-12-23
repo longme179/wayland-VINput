@@ -5,6 +5,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 import copy
 from dataclasses import dataclass
+import os
 from pathlib import Path
 import queue
 import signal
@@ -462,6 +463,47 @@ def populate_keycap_box(
         box.append(cap)
 
 
+def _find_brand_svg_path(
+    gui_dir: Path | None = None,
+    env: dict[str, str] | None = None,
+    home: Path | None = None,
+) -> Path | None:
+    base_gui_dir = gui_dir if gui_dir is not None else GUI_DIR
+    env_map = env if env is not None else os.environ
+    xdg_data = env_map.get("XDG_DATA_HOME", "").strip()
+    data_home = (
+        Path(xdg_data)
+        if xdg_data
+        else (home if home is not None else Path.home()) / ".local" / "share"
+    )
+    candidates = (
+        base_gui_dir.parent / "packaging" / "wayland-vinput.svg",
+        data_home / "icons" / "hicolor" / "scalable" / "apps" / "wayland-vinput.svg",
+    )
+    for path in candidates:
+        if path.is_file():
+            return path
+    return None
+
+
+def _build_brand_logo(
+    pixel_size: int = 28,
+    svg_path: Path | None = None,
+) -> Gtk.Image:
+    resolved = svg_path if svg_path is not None else _find_brand_svg_path()
+    image: Gtk.Image | None = None
+    if resolved is not None:
+        try:
+            texture = Gdk.Texture.new_from_filename(str(resolved))
+            image = Gtk.Image.new_from_paintable(texture)
+        except GLib.Error:
+            image = None
+    if image is None:
+        image = Gtk.Image.new_from_icon_name("wayland-vinput")
+    image.set_pixel_size(pixel_size)
+    return image
+
+
 class VinputWindow(Adw.ApplicationWindow):
     def __init__(
         self,
@@ -791,14 +833,21 @@ class VinputWindow(Adw.ApplicationWindow):
         sidebar_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         sidebar_box.add_css_class("vinput-sidebar-box")
 
-        brand_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+        brand_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=9)
         brand_box.add_css_class("vinput-brand-box")
+        self.brand_icon = _build_brand_logo(28)
+        self.brand_icon.add_css_class("vinput-brand-icon")
+        self.brand_icon.set_valign(Gtk.Align.CENTER)
+        brand_text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+        brand_text.set_valign(Gtk.Align.CENTER)
         brand_title = Gtk.Label(label="VINput", xalign=0.0)
         brand_title.add_css_class("vinput-brand-title")
         brand_subtitle = Gtk.Label(label="Wayland Input", xalign=0.0)
         brand_subtitle.add_css_class("vinput-brand-subtitle")
-        brand_box.append(brand_title)
-        brand_box.append(brand_subtitle)
+        brand_text.append(brand_title)
+        brand_text.append(brand_subtitle)
+        brand_box.append(self.brand_icon)
+        brand_box.append(brand_text)
         sidebar_box.append(brand_box)
 
         self.nav_list = Gtk.ListBox()

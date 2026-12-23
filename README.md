@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="packaging/wayland-vinput.svg" alt="VINput icon" width="76" height="76" />
+  <img src="packaging/wayland-vinput.svg" alt="VINput logo" width="96" height="96" />
   <h1>wayland-vinput (VINput)</h1>
   <p>Standalone, low-latency Vietnamese Telex and Chinese Pinyin input method for Wayland (built for Niri), pairing a single-threaded Rust daemon with a unified Rust tray and native Wayland overlay plus a clean GTK4/libadwaita settings app.</p>
   <p><strong><a href="#english">English</a></strong> &nbsp;|&nbsp; <strong><a href="#tiếng-việt">Tiếng Việt</a></strong></p>

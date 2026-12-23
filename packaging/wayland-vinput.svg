@@ -1,6 +1,103 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
-  <rect x="8" y="8" width="112" height="112" rx="28" fill="#0071E3"/>
-  <rect x="9" y="9" width="110" height="110" rx="27" fill="none" stroke="#FFFFFF" stroke-opacity="0.18" stroke-width="2"/>
-  <path d="M29 41 L43 41 L55 77 L67 41 L81 41 L61.5 91 L48.5 91 Z" fill="#FFFFFF"/>
-  <rect x="87" y="41" width="13" height="50" rx="4" fill="#FFFFFF"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="vinput-base-lip" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0049A3"/>
+      <stop offset="76%" stop-color="#00357F"/>
+      <stop offset="100%" stop-color="#002966"/>
+    </linearGradient>
+    <linearGradient id="vinput-skirt" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0C72E4"/>
+      <stop offset="48%" stop-color="#0056C2"/>
+      <stop offset="100%" stop-color="#003F94"/>
+    </linearGradient>
+    <linearGradient id="vinput-flank-l" x1="0" y1="0.2" x2="1" y2="0.45">
+      <stop offset="0%" stop-color="#2997FF" stop-opacity="0.50"/>
+      <stop offset="42%" stop-color="#0B71E0" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#004BA6" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="vinput-flank-r" x1="1" y1="0.2" x2="0" y2="0.45">
+      <stop offset="0%" stop-color="#002F73" stop-opacity="0.34"/>
+      <stop offset="48%" stop-color="#004BA6" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#004BA6" stop-opacity="0"/>
+    </linearGradient>
+    <radialGradient id="vinput-ridge-bl" cx="18%" cy="84%" r="36%">
+      <stop offset="0%" stop-color="#248EF7" stop-opacity="0.54"/>
+      <stop offset="65%" stop-color="#0866D4" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#004BA6" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="vinput-ridge-br" cx="84%" cy="84%" r="36%">
+      <stop offset="0%" stop-color="#1A82EE" stop-opacity="0.46"/>
+      <stop offset="65%" stop-color="#055EC7" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#004BA6" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="vinput-top" x1="0.12" y1="0.06" x2="0.88" y2="0.96">
+      <stop offset="0%" stop-color="#0068D8"/>
+      <stop offset="46%" stop-color="#0071E3"/>
+      <stop offset="100%" stop-color="#2997FF"/>
+    </linearGradient>
+    <radialGradient id="vinput-dish-glow" cx="62%" cy="76%" r="64%">
+      <stop offset="0%" stop-color="#62B8FF" stop-opacity="0.32"/>
+      <stop offset="58%" stop-color="#0071E3" stop-opacity="0"/>
+      <stop offset="100%" stop-color="#00479E" stop-opacity="0.20"/>
+    </radialGradient>
+    <linearGradient id="vinput-top-rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#B0E0FF" stop-opacity="0.78"/>
+      <stop offset="28%" stop-color="#4AA7FF" stop-opacity="0.28"/>
+      <stop offset="76%" stop-color="#4AA7FF" stop-opacity="0.26"/>
+      <stop offset="100%" stop-color="#A6DCFF" stop-opacity="0.82"/>
+    </linearGradient>
+    <linearGradient id="vinput-outer-rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#7AC4FF" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#6BB8FF" stop-opacity="0.18"/>
+    </linearGradient>
+    <linearGradient id="vinput-homing" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#CBE4FF"/>
+    </linearGradient>
+    <clipPath id="vinput-skirt-clip">
+      <path d="M 126.00 86.00 L 386.00 86.00 C 428.56 86.00 462.00 119.44 462.00 162.00 L 462.00 370.00 C 462.00 417.36 435.36 444.00 388.00 444.00 L 124.00 444.00 C 76.64 444.00 50.00 417.36 50.00 370.00 L 50.00 162.00 C 50.00 119.44 83.44 86.00 126.00 86.00 Z"/>
+    </clipPath>
+    <filter id="vinput-drop" x="-12%" y="-10%" width="124%" height="128%">
+      <feDropShadow dx="0" dy="14" stdDeviation="12" flood-color="#001D4A" flood-opacity="0.26"/>
+    </filter>
+    <filter id="vinput-overhang" x="-15%" y="-15%" width="130%" height="145%">
+      <feGaussianBlur stdDeviation="12"/>
+    </filter>
+    <filter id="vinput-glyph-shadow" x="-10%" y="-10%" width="120%" height="130%">
+      <feDropShadow dx="0" dy="3" stdDeviation="2.2" flood-color="#00357A" flood-opacity="0.28"/>
+    </filter>
+  </defs>
+
+  <g filter="url(#vinput-drop)">
+    <path d="M 126.00 86.00 L 386.00 86.00 C 428.56 86.00 462.00 119.44 462.00 162.00 L 462.00 376.00 C 462.00 428.48 432.48 458.00 380.00 458.00 L 132.00 458.00 C 79.52 458.00 50.00 428.48 50.00 376.00 L 50.00 162.00 C 50.00 119.44 83.44 86.00 126.00 86.00 Z" fill="url(#vinput-base-lip)"/>
+  </g>
+
+  <path d="M 126.00 86.00 L 386.00 86.00 C 428.56 86.00 462.00 119.44 462.00 162.00 L 462.00 370.00 C 462.00 417.36 435.36 444.00 388.00 444.00 L 124.00 444.00 C 76.64 444.00 50.00 417.36 50.00 370.00 L 50.00 162.00 C 50.00 119.44 83.44 86.00 126.00 86.00 Z" fill="url(#vinput-skirt)"/>
+
+  <g clip-path="url(#vinput-skirt-clip)">
+    <rect x="44" y="80" width="212" height="370" fill="url(#vinput-flank-l)"/>
+    <rect x="256" y="80" width="212" height="370" fill="url(#vinput-flank-r)"/>
+    <rect x="44" y="80" width="424" height="370" fill="url(#vinput-ridge-bl)"/>
+    <rect x="44" y="80" width="424" height="370" fill="url(#vinput-ridge-br)"/>
+    <path d="M 146.00 52.00 L 366.00 52.00 C 401.84 52.00 422.00 72.16 422.00 108.00 L 422.00 306.00 C 422.00 341.84 401.84 362.00 366.00 362.00 L 146.00 362.00 C 110.16 362.00 90.00 341.84 90.00 306.00 L 90.00 108.00 C 90.00 72.16 110.16 52.00 146.00 52.00 Z" transform="translate(0, 20)" fill="#001D4A" fill-opacity="0.56" filter="url(#vinput-overhang)"/>
+  </g>
+
+  <path d="M 126.00 86.00 L 386.00 86.00 C 428.56 86.00 462.00 119.44 462.00 162.00 L 462.00 376.00 C 462.00 428.48 432.48 458.00 380.00 458.00 L 132.00 458.00 C 79.52 458.00 50.00 428.48 50.00 376.00 L 50.00 162.00 C 50.00 119.44 83.44 86.00 126.00 86.00 Z" fill="none" stroke="url(#vinput-outer-rim)" stroke-width="2.2"/>
+
+  <path d="M 146.00 52.00 L 366.00 52.00 C 401.84 52.00 422.00 72.16 422.00 108.00 L 422.00 306.00 C 422.00 341.84 401.84 362.00 366.00 362.00 L 146.00 362.00 C 110.16 362.00 90.00 341.84 90.00 306.00 L 90.00 108.00 C 90.00 72.16 110.16 52.00 146.00 52.00 Z" fill="url(#vinput-top)"/>
+  <path d="M 147.00 61.00 L 365.00 61.00 C 395.72 61.00 413.00 78.28 413.00 109.00 L 413.00 305.00 C 413.00 335.72 395.72 353.00 365.00 353.00 L 147.00 353.00 C 116.28 353.00 99.00 335.72 99.00 305.00 L 99.00 109.00 C 99.00 78.28 116.28 61.00 147.00 61.00 Z" fill="url(#vinput-dish-glow)"/>
+  <path d="M 146.00 52.00 L 366.00 52.00 C 401.84 52.00 422.00 72.16 422.00 108.00 L 422.00 306.00 C 422.00 341.84 401.84 362.00 366.00 362.00 L 146.00 362.00 C 110.16 362.00 90.00 341.84 90.00 306.00 L 90.00 108.00 C 90.00 72.16 110.16 52.00 146.00 52.00 Z" fill="none" stroke="url(#vinput-top-rim)" stroke-width="3.6"/>
+
+  <path d="M168.0 271.0L129.8 161.0L154.3 161.0L171.9 214.5C173.5 219.8 175.2 225.4 177.0 231.3C178.8 237.3 180.6 243.6 182.6 250.3C184.5 243.6 186.2 237.3 187.9 231.3C189.6 225.4 191.3 219.8 192.9 214.5L209.9 161.0L234.1 161.0L196.7 271.0ZM267.8 161.2L267.8 271.0L245.2 271.0L245.2 161.2ZM285.9 271.0L285.9 161.2L309.6 161.2L344.6 217.4C345.9 219.4 347.6 222.4 349.7 226.1C351.9 229.9 354.0 233.8 356.2 237.7C356.0 233.4 355.9 229.2 355.9 225.1C355.8 221.0 355.8 217.8 355.8 215.5L355.8 161.2L378.2 161.2L378.2 271.0L354.5 271.0L322.7 220.2C321.1 217.7 319.0 214.2 316.4 209.7C313.8 205.2 311.0 200.1 307.9 194.5C308.1 200.3 308.2 205.4 308.3 209.9C308.4 214.3 308.4 217.7 308.4 220.1L308.4 271.0Z" fill="#FFFFFF" filter="url(#vinput-glyph-shadow)"/>
+
+  <g fill="none" stroke="#EDF6FF" stroke-opacity="0.90" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round">
+    <circle cx="366.0" cy="108.0" r="22.5"/>
+    <ellipse cx="366.0" cy="108.0" rx="10.4" ry="22.5"/>
+    <line x1="344.5" y1="108.0" x2="387.5" y2="108.0"/>
+    <path d="M 347.5 97.8 Q 366.0 102.6 384.5 97.8"/>
+    <path d="M 347.5 118.2 Q 366.0 113.4 384.5 118.2"/>
+  </g>
+
+  <rect x="219" y="325" width="74" height="11" rx="5.5" fill="#00367E" fill-opacity="0.34"/>
+  <rect x="219" y="322" width="74" height="10" rx="5" fill="url(#vinput-homing)"/>
 </svg>

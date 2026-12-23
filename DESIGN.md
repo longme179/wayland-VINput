@@ -74,7 +74,7 @@ Every corner radius comes from a 4-step grammar:
 
 Depth rules:
 
-- Zero `linear-gradient` or `radial-gradient` declarations in `gui/style.css` or `packaging/wayland-vinput.svg`.
+- Zero `linear-gradient` or `radial-gradient` declarations in `gui/style.css`. UI surfaces stay flat while `packaging/wayland-vinput.svg` renders the standalone 3D keycap app icon.
 - Zero decorative `box-shadow` declarations. Only `box-shadow: none;` is allowed to remove default GTK chrome shadows.
 - Separate adjacent regions with background tone steps and 1px hairline borders.
 
@@ -84,7 +84,7 @@ Depth rules:
 
 - Default window size is `820x560` with a minimum size of `660x460`.
 - `Adw.NavigationSplitView` constrains the sidebar to `204px` minimum, `228px` maximum, and `0.25` width fraction.
-- The sidebar opens with a quiet `VINput` wordmark and `Wayland Input` caption, lists 4 navigation items (`General`, `App Profiles`, `Macros`, `Sandbox`), and ends with a plain daemon status row (7px dot plus `Running` or `Offline` text, with no pill border).
+- The sidebar opens with the 28px `wayland-vinput` keycap logo beside a quiet `VINput` wordmark and `Wayland Input` caption, lists 4 navigation items (`General`, `App Profiles`, `Macros`, `Sandbox`), and ends with a plain daemon status row (7px dot plus `Running` or `Offline` text, with no pill border).
 - The content `Adw.HeaderBar` shows the current page title (`14px`, weight `600`) and packs a compact adaptive segmented switcher (`8px` track, `6px` segments) next to an icon-only `Reload Config` button (`view-refresh-symbolic`). When only `vi-telex` is enabled, it renders `VI | EN`; when multiple engines are enabled, it appends one segment per enabled engine badge (`VI | ZH | EN`) in configured cycle order. Active `VI` uses `.active-vi` (`#0071e3`), active `ZH` uses `.active-zh` (`#c9342b`), and active `EN` uses `.active-en`.
 
 ### Pages
@@ -114,7 +114,7 @@ Both the transient language mode pill and the Chinese Pinyin candidate popup ren
 
 ### App icon
 
-`packaging/wayland-vinput.svg` uses a flat solid `#0071E3` squircle (`rx="28"`), a subtle inner `#FFFFFF` stroke at `0.18` opacity, and a centered white `VI` wordmark with no gradient definitions.
+`packaging/wayland-vinput.svg` is a pure vector (`512x512` `viewBox`) 3D sculpted Apple Blue (`#0071E3`) mechanical keycap on a transparent canvas with pure `<path>` white `VIN` lettering, a centered tactile homing bar, a top-right macOS Globe multilingual sub-legend, and zero `<text>` or embedded `<image>` elements.
 
 ## Anti-generic-AI do and don't checklist
 
@@ -130,5 +130,5 @@ Both the transient language mode pill and the Chinese Pinyin candidate popup ren
 - Do not add a large Hero banner card or gradient emblem to the **General** page.
 - Do not apply `border-radius: 999px` to regular buttons, macro triggers, or status badges.
 - Do not use decorative colors outside Apple blue for interactive controls and semantic Apple crimson reserved for `ZH` language identity.
-- Do not use `font-weight: 500`, decorative `box-shadow`, or `linear-gradient` / `radial-gradient`.
+- Do not use `font-weight: 500`, decorative `box-shadow`, or `linear-gradient` / `radial-gradient` in `gui/style.css`.
 - Do not stack all three App Profile lists vertically in one long scrolling column.
