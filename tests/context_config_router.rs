@@ -2440,7 +2440,7 @@ fn p23_router_numpad_capslock_shift_backspace_repeat_and_deactivate() {
         &mut kp1_ops,
     );
     apply_vk_ops(&kp1_ops, &mut num_screen);
-    assert_eq!(num_screen, "số1");
+    assert_eq!(num_screen, "soos1");
 
     let mut zh_kpdot_idle_ops = Vec::new();
     for code in [81u16, 83, 79, 75] {
@@ -3075,4 +3075,105 @@ fn p23_vk_modifier_restore_and_delivery_core_keymap_sync() {
         barrier_core.vi_vk().log,
         vec!["sync:0:2", "diff:1:se:0:2", "vi_rt"]
     );
+}
+
+#[test]
+fn p26_multi_compositor_parsers_and_window_list() {
+    use wayland_vinput::compositor::{
+        encode_sway_ipc_message, parse_hex_window_id, parse_hyprland_clients_json,
+        parse_hyprland_event_line, parse_sway_tree_json, parse_sway_window_event_json,
+    };
+    use wayland_vinput::types::WindowId;
+
+    assert_eq!(parse_hex_window_id("0x55a1bc"), Some(WindowId(0x55a1bc)));
+    assert_eq!(parse_hex_window_id("55a1bc"), Some(WindowId(0x55a1bc)));
+    assert_eq!(parse_hex_window_id(""), None);
+
+    let hypr_clients = r#"[
+        {"address": "0x10", "class": "kitty"},
+        {"address": "0x20", "class": "", "initialClass": "firefox"}
+    ]"#;
+    let hypr_active = r#"{"address": "0x20"}"#;
+    let hypr_wins = parse_hyprland_clients_json(hypr_clients, Some(hypr_active))
+        .expect("parse hyprland clients");
+    assert_eq!(hypr_wins.len(), 2);
+    assert_eq!(hypr_wins[0].app_id, "kitty");
+    assert!(!hypr_wins[0].is_focused);
+    assert_eq!(hypr_wins[1].app_id, "firefox");
+    assert!(hypr_wins[1].is_focused);
+
+    assert_eq!(
+        parse_hyprland_event_line("openwindow>>30,1,org.telegram.desktop,Telegram"),
+        Some(NiriEvent::WindowOpenedOrChanged(NiriWindow {
+            id: WindowId(0x30),
+            app_id: "org.telegram.desktop".to_string(),
+            is_focused: false,
+        }))
+    );
+    assert_eq!(
+        parse_hyprland_event_line("activewindowv2>>30"),
+        Some(NiriEvent::WindowFocusChanged(Some(WindowId(0x30))))
+    );
+    assert_eq!(
+        parse_hyprland_event_line("activewindowv2>>"),
+        Some(NiriEvent::WindowFocusChanged(None))
+    );
+    assert_eq!(
+        parse_hyprland_event_line("closewindow>>30"),
+        Some(NiriEvent::WindowClosed(WindowId(0x30)))
+    );
+
+    let sway_tree = r#"{
+        "id": 1,
+        "type": "root",
+        "nodes": [{
+            "id": 2,
+            "type": "output",
+            "nodes": [{
+                "id": 3,
+                "type": "workspace",
+                "nodes": [
+                    {"id": 10, "type": "con", "app_id": "foot", "focused": false, "pid": 100},
+                    {"id": 11, "type": "con", "app_id": null, "window_properties": {"class": "Code"}, "focused": true, "pid": 101}
+                ],
+                "floating_nodes": [
+                    {"id": 12, "type": "floating_con", "app_id": "firefox", "focused": false, "pid": 102}
+                ]
+            }]
+        }]
+    }"#;
+    let sway_wins = parse_sway_tree_json(sway_tree).expect("parse sway tree");
+    assert_eq!(sway_wins.len(), 3);
+    assert_eq!(sway_wins[0].app_id, "foot");
+    assert_eq!(sway_wins[1].app_id, "Code");
+    assert!(sway_wins[1].is_focused);
+    assert_eq!(sway_wins[2].app_id, "firefox");
+
+    let sway_focus = r#"{"change":"focus","container":{"id":12,"type":"floating_con","app_id":"firefox","focused":true,"pid":102}}"#;
+    assert_eq!(
+        parse_sway_window_event_json(sway_focus),
+        Some(NiriEvent::WindowOpenedOrChanged(NiriWindow {
+            id: WindowId(12),
+            app_id: "firefox".to_string(),
+            is_focused: true,
+        }))
+    );
+    let sway_close = r#"{"change":"close","container":{"id":12,"type":"floating_con"}}"#;
+    assert_eq!(
+        parse_sway_window_event_json(sway_close),
+        Some(NiriEvent::WindowClosed(WindowId(12)))
+    );
+
+    let framed = encode_sway_ipc_message(4, b"hi");
+    assert_eq!(&framed[..6], b"i3-ipc");
+    assert_eq!(u32::from_le_bytes([framed[6], framed[7], framed[8], framed[9]]), 2);
+    assert_eq!(u32::from_le_bytes([framed[10], framed[11], framed[12], framed[13]]), 4);
+    assert_eq!(&framed[14..], b"hi");
+
+    let mut ctx = WindowContext::new(DaemonConfig::default());
+    ctx.apply_event(NiriEvent::WindowsChanged(sway_wins));
+    let listed = ctx.list_windows();
+    assert_eq!(listed.len(), 3);
+    assert!(listed[0].is_focused);
+    assert_eq!(listed[0].app_id, "Code");
 }

@@ -16,9 +16,9 @@ import tomllib
 from typing import TypeVar
 
 try:
-    from .ipc_client import default_socket_path
+    from .ipc_client import default_socket_path, send_command as ipc_send_command
 except ImportError:
-    from ipc_client import default_socket_path
+    from ipc_client import default_socket_path, send_command as ipc_send_command
 
 SETTINGS_APP_ID: str = "io.github.longme179.WaylandVinput"
 
@@ -753,10 +753,10 @@ def parse_niri_windows_json(raw: str) -> list[dict]:
     )
 
 
-def list_niri_windows() -> list[dict]:
+def _list_hyprland_windows() -> list[dict]:
     try:
         proc = subprocess.run(
-            ["niri", "msg", "-j", "windows"],
+            ["hyprctl", "-j", "clients"],
             capture_output=True,
             text=True,
             timeout=2.0,
@@ -766,7 +766,92 @@ def list_niri_windows() -> list[dict]:
         return []
     if proc.returncode != 0:
         return []
-    return parse_niri_windows_json(proc.stdout)
+    try:
+        raw = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(raw, list):
+        return []
+    mapped: list[dict] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        app_id = item.get("class") or item.get("initialClass") or ""
+        if isinstance(app_id, str) and app_id.strip():
+            mapped.append({"app_id": app_id, "is_focused": False})
+    return parse_niri_windows_json(json.dumps(mapped))
+
+
+def _collect_sway_nodes(node: object, out: list[dict]) -> None:
+    if not isinstance(node, dict):
+        return
+    node_type = node.get("type")
+    if node_type in ("con", "floating_con"):
+        app_id = node.get("app_id")
+        if not app_id and isinstance(node.get("window_properties"), dict):
+            app_id = node["window_properties"].get("class")
+        if isinstance(app_id, str) and app_id.strip():
+            out.append({"app_id": app_id, "is_focused": bool(node.get("focused"))})
+    for key in ("nodes", "floating_nodes"):
+        children = node.get(key)
+        if isinstance(children, list):
+            for child in children:
+                _collect_sway_nodes(child, out)
+
+
+def _list_sway_windows() -> list[dict]:
+    try:
+        proc = subprocess.run(
+            ["swaymsg", "-t", "get_tree"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if proc.returncode != 0:
+        return []
+    try:
+        root = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return []
+    collected: list[dict] = []
+    _collect_sway_nodes(root, collected)
+    return parse_niri_windows_json(json.dumps(collected))
+
+
+def list_niri_windows(socket_path: Path | None = None) -> list[dict]:
+    if socket_path is not None:
+        try:
+            reply = ipc_send_command({"cmd": "list_windows"}, socket_path)
+            raw_windows = reply.get("windows")
+            if isinstance(raw_windows, list) and raw_windows:
+                return parse_niri_windows_json(json.dumps(raw_windows))
+        except Exception:
+            pass
+    if os.environ.get("NIRI_SOCKET"):
+        try:
+            proc = subprocess.run(
+                ["niri", "msg", "-j", "windows"],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+            )
+            if proc.returncode == 0:
+                return parse_niri_windows_json(proc.stdout)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        windows = _list_hyprland_windows()
+        if windows:
+            return windows
+    if os.environ.get("SWAYSOCK"):
+        windows = _list_sway_windows()
+        if windows:
+            return windows
+    return []
 
 
 def find_vinput_binary(binary: str | None = None) -> Path:

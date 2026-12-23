@@ -871,8 +871,8 @@ fn ipc_set_app_profile_and_restore_double_tone_undo_persist_broadcast_and_rollba
         }
 
         let still_composing = router.is_composing();
-        let typed_coffee = type_router_ascii(&mut router, "coffee ");
-        (still_composing, typed_coffee)
+        let typed_turrn = type_router_ascii(&mut router, "turrn ");
+        (still_composing, typed_turrn)
     });
 
     ready_rx
@@ -1032,9 +1032,9 @@ fn ipc_set_app_profile_and_restore_double_tone_undo_persist_broadcast_and_rollba
 
     watcher.join().expect("watcher thread");
     stop.store(true, Ordering::Relaxed);
-    let (still_composing, typed_coffee) = server_thread.join().expect("server thread");
+    let (still_composing, typed_turrn) = server_thread.join().expect("server thread");
     assert!(!still_composing, "active profile change must flush router");
-    assert_eq!(typed_coffee, "cofee ");
+    assert_eq!(typed_turrn, "turn ");
 
     let fail_sock = dir.join("fail.sock");
     let fail_cfg_dir = dir.join("unwritable-dir");
@@ -1101,7 +1101,7 @@ fn ipc_set_app_profile_and_restore_double_tone_undo_persist_broadcast_and_rollba
     assert!(!undo_err.ok);
     assert_eq!(ctx.active_profile(), AppProfile::BrowserSafe);
     assert!(!ctx.restore_double_tone_undo());
-    assert_eq!(type_router_ascii(&mut router, "coffee "), "cofee ");
+    assert_eq!(type_router_ascii(&mut router, "turrn "), "turn ");
 
     {
         let mut pending_ops = Vec::new();
@@ -1128,7 +1128,7 @@ fn ipc_set_app_profile_and_restore_double_tone_undo_persist_broadcast_and_rollba
     }
     let synced_state: IpcStateEvent = read_json_line(&mut reader);
     assert!(synced_state.restore_double_tone_undo);
-    assert_eq!(type_router_ascii(&mut router, "coffee "), "coffee ");
+    assert_eq!(type_router_ascii(&mut router, "turrn "), "turrn ");
 
     drop(reader);
     drop(server);
@@ -1506,13 +1506,6 @@ fn cli_parses_all_ipc_subcommands_and_rejects_invalid_flags() {
                 socket: Some(PathBuf::from("/tmp/s.sock")),
             },
         ),
-        (
-            "candidate-ui",
-            Command::CandidateUi { socket: None },
-            Command::CandidateUi {
-                socket: Some(PathBuf::from("/tmp/s.sock")),
-            },
-        ),
     ];
 
     for (subcmd, without_sock, with_sock) in cases {
@@ -1533,99 +1526,10 @@ fn cli_parses_all_ipc_subcommands_and_rejects_invalid_flags() {
     assert!(help.status.success());
     let help_text = String::from_utf8(help.stdout).expect("UTF-8 help");
     for token in [
-        "--socket",
-        "status",
-        "toggle",
-        "on",
-        "off",
-        "watch",
-        "reload",
-        "tray",
-        "gui",
-        "candidate-ui",
+        "--socket", "status", "toggle", "on", "off", "watch", "reload", "tray", "gui",
     ] {
         assert!(help_text.contains(token), "missing {token} in help text");
     }
-}
-
-#[test]
-fn candidate_ui_cli_resolves_script_via_env_xdg_and_home() {
-    let bin = env!("CARGO_BIN_EXE_wayland-vinput");
-    let fake_script = unique_temp_path("cand-override", "py");
-    fs::write(
-        &fake_script,
-        "import os\nprint(f\"{os.getpid()}|{os.environ.get('WAYLAND_VINPUT_SOCKET', '')}\")\n",
-    )
-    .expect("write temp candidate script");
-
-    let sock = PathBuf::from("/tmp/candidate-cli-test.sock");
-    let child = ProcessCommand::new(bin)
-        .args(["candidate-ui", "--socket"])
-        .arg(&sock)
-        .env("WAYLAND_VINPUT_CANDIDATES", &fake_script)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn candidate-ui via env override");
-    let expected_pid = child.id();
-    let out_env = child
-        .wait_with_output()
-        .expect("wait for candidate-ui via env override");
-    assert!(out_env.status.success());
-    assert_eq!(
-        String::from_utf8(out_env.stdout).expect("UTF-8 stdout").trim(),
-        format!("{expected_pid}|{}", sock.display())
-    );
-
-    let xdg_root = unique_temp_path("cand-xdg", "dir");
-    let xdg_script = xdg_root.join("wayland-vinput/gui/wayland_vinput_candidates.py");
-    fs::create_dir_all(xdg_script.parent().expect("parent")).expect("create xdg dir");
-    fs::write(&xdg_script, "print('cand-xdg-ok')\n").expect("write xdg script");
-
-    let out_xdg = ProcessCommand::new(bin)
-        .arg("candidate-ui")
-        .env("WAYLAND_VINPUT_CANDIDATES", "")
-        .env("XDG_DATA_HOME", &xdg_root)
-        .output()
-        .expect("run candidate-ui via XDG_DATA_HOME");
-    assert!(out_xdg.status.success());
-    assert_eq!(
-        String::from_utf8(out_xdg.stdout).expect("UTF-8 stdout").trim(),
-        "cand-xdg-ok"
-    );
-
-    let home_root = unique_temp_path("cand-home", "dir");
-    let home_script =
-        home_root.join(".local/share/wayland-vinput/gui/wayland_vinput_candidates.py");
-    fs::create_dir_all(home_script.parent().expect("parent")).expect("create home dir");
-    fs::write(&home_script, "print('cand-home-ok')\n").expect("write home script");
-
-    let out_home = ProcessCommand::new(bin)
-        .arg("candidate-ui")
-        .env("WAYLAND_VINPUT_CANDIDATES", "")
-        .env("XDG_DATA_HOME", "")
-        .env("HOME", &home_root)
-        .output()
-        .expect("run candidate-ui via HOME");
-    assert!(out_home.status.success());
-    assert_eq!(
-        String::from_utf8(out_home.stdout).expect("UTF-8 stdout").trim(),
-        "cand-home-ok"
-    );
-
-    let out_missing = ProcessCommand::new(bin)
-        .arg("candidate-ui")
-        .env(
-            "WAYLAND_VINPUT_CANDIDATES",
-            "/nonexistent/wayland_vinput_candidates.py",
-        )
-        .output()
-        .expect("run candidate-ui with missing script");
-    assert!(!out_missing.status.success());
-
-    let _ = fs::remove_file(&fake_script);
-    let _ = fs::remove_dir_all(&xdg_root);
-    let _ = fs::remove_dir_all(&home_root);
 }
 
 #[test]

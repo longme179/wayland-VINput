@@ -1,6 +1,5 @@
 use std::env;
 use std::ffi::OsString;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
 use std::thread;
@@ -43,9 +42,6 @@ pub enum Command {
     Gui {
         socket: Option<PathBuf>,
     },
-    CandidateUi {
-        socket: Option<PathBuf>,
-    },
     DumpXkb,
     PocType {
         text: String,
@@ -67,11 +63,10 @@ pub enum Command {
 }
 
 pub fn usage() -> &'static str {
-    "Usage:\n  wayland-vinput [daemon [--config <path>] [--socket <path>] [--stats] [--duration-secs <n>]]\n  wayland-vinput status [--socket <path>]\n  wayland-vinput toggle [--socket <path>]\n  wayland-vinput on [--socket <path>]\n  wayland-vinput off [--socket <path>]\n  wayland-vinput watch [--socket <path>]\n  wayland-vinput reload [--socket <path>]\n  wayland-vinput tray [--socket <path>]\n  wayland-vinput gui [--socket <path>]\n  wayland-vinput candidate-ui [--socket <path>]\n  wayland-vinput --dump-xkb\n  wayland-vinput --poc-type <text> [--delay-ms <ms>] [--backspaces <n>]\n  wayland-vinput --bench-vk [--iters <n>] [--delay-ms <ms>]\n  wayland-vinput --passthrough-test [--stats] [--duration-secs <n>]\n  wayland-vinput --simulate [--engine <vi-telex|zh-pinyin>] [--] <keystrokes>"
+    "Usage:\n  wayland-vinput [daemon [--config <path>] [--socket <path>] [--stats] [--duration-secs <n>]]\n  wayland-vinput status [--socket <path>]\n  wayland-vinput toggle [--socket <path>]\n  wayland-vinput on [--socket <path>]\n  wayland-vinput off [--socket <path>]\n  wayland-vinput watch [--socket <path>]\n  wayland-vinput reload [--socket <path>]\n  wayland-vinput tray [--socket <path>]\n  wayland-vinput gui [--socket <path>]\n  wayland-vinput --dump-xkb\n  wayland-vinput --poc-type <text> [--delay-ms <ms>] [--backspaces <n>]\n  wayland-vinput --bench-vk [--iters <n>] [--delay-ms <ms>]\n  wayland-vinput --passthrough-test [--stats] [--duration-secs <n>]\n  wayland-vinput --simulate [--engine <vi-telex|zh-pinyin>] [--] <keystrokes>"
 }
 
 const GUI_SCRIPT_REL_PATH: &str = "gui/wayland_vinput_gui.py";
-const CANDIDATES_SCRIPT_REL_PATH: &str = "gui/wayland_vinput_candidates.py";
 const GUI_DATA_SUBDIR: &str = "wayland-vinput";
 
 fn resolve_script_from(
@@ -132,16 +127,6 @@ pub fn resolve_gui_script() -> Option<PathBuf> {
     resolve_script_from(
         GUI_SCRIPT_REL_PATH,
         env::var_os("WAYLAND_VINPUT_GUI"),
-        env::var_os("XDG_DATA_HOME"),
-        env::var_os("HOME"),
-        env::current_exe().ok(),
-    )
-}
-
-pub fn resolve_candidates_script() -> Option<PathBuf> {
-    resolve_script_from(
-        CANDIDATES_SCRIPT_REL_PATH,
-        env::var_os("WAYLAND_VINPUT_CANDIDATES"),
         env::var_os("XDG_DATA_HOME"),
         env::var_os("HOME"),
         env::current_exe().ok(),
@@ -216,29 +201,6 @@ pub fn launch_gui(socket: Option<&Path>, detach: bool) -> Result<(), String> {
         socket,
         detach,
     )
-}
-
-pub fn launch_candidate_ui(socket: Option<&Path>, detach: bool) -> Result<(), String> {
-    launch_python_script(
-        resolve_candidates_script(),
-        "wayland_vinput_candidates.py",
-        "WAYLAND_VINPUT_CANDIDATES",
-        "Candidate UI",
-        socket,
-        detach,
-    )
-}
-
-pub fn exec_candidate_ui(socket: Option<&Path>) -> Result<(), String> {
-    let (mut cmd, script) = build_python_command(
-        resolve_candidates_script(),
-        "wayland_vinput_candidates.py",
-        "WAYLAND_VINPUT_CANDIDATES",
-        "Candidate UI",
-        socket,
-    )?;
-    let err = cmd.exec();
-    Err(format!("failed to exec {}: {err}", script.display()))
 }
 
 fn parse_socket_flag<I>(args: &mut I) -> Result<Option<PathBuf>, String>
@@ -340,9 +302,6 @@ where
             socket: parse_socket_flag(&mut args)?,
         }),
         "gui" => Ok(Command::Gui {
-            socket: parse_socket_flag(&mut args)?,
-        }),
-        "candidate-ui" => Ok(Command::CandidateUi {
             socket: parse_socket_flag(&mut args)?,
         }),
         "--dump-xkb" => {

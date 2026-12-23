@@ -144,6 +144,19 @@ pub enum IpcCommand {
     SetHotkeyCapture {
         active: bool,
     },
+    ListWindows,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpcWindowInfo {
+    pub id: u64,
+    pub app_id: String,
+    pub is_focused: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpcWindowsReply {
+    pub windows: Vec<IpcWindowInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

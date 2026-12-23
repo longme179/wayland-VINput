@@ -1,109 +1,62 @@
+@define-color vinput_canvas #f5f5f7;
+@define-color vinput_sidebar #ededf0;
+@define-color vinput_card #ffffff;
+@define-color vinput_elevated #ffffff;
+@define-color vinput_seg_active #ffffff;
+@define-color vinput_hover #f0f0f3;
+@define-color vinput_hover_strong #e8e8ed;
+@define-color vinput_subtle rgba(0, 0, 0, 0.05);
+@define-color vinput_hairline rgba(0, 0, 0, 0.08);
+@define-color vinput_control_border rgba(0, 0, 0, 0.12);
+@define-color vinput_frame_border rgba(0, 0, 0, 0.10);
+@define-color vinput_ink #1d1d1f;
+@define-color vinput_ink_secondary #6e6e73;
+@define-color vinput_placeholder rgba(29, 29, 31, 0.42);
+@define-color vinput_accent #0071e3;
+@define-color vinput_accent_hover #0077ed;
+@define-color vinput_accent_text #0066cc;
+@define-color vinput_accent_solid #0071e3;
+@define-color vinput_accent_solid_hover #0077ed;
+@define-color vinput_accent_tint rgba(0, 113, 227, 0.12);
+@define-color vinput_record_bg rgba(0, 113, 227, 0.10);
+@define-color vinput_record_border rgba(0, 113, 227, 0.35);
+@define-color vinput_keycap_bg rgba(0, 0, 0, 0.05);
+@define-color vinput_keycap_border rgba(0, 0, 0, 0.10);
+@define-color vinput_switch_bg rgba(0, 0, 0, 0.14);
+@define-color vinput_online #248a3d;
+@define-color vinput_online_bg rgba(36, 138, 61, 0.12);
+@define-color vinput_online_border rgba(36, 138, 61, 0.22);
+@define-color vinput_advisory #b25000;
+@define-color vinput_frame_bg #f5f5f7;
+@define-color vinput_trace_bg rgba(0, 0, 0, 0.05);
+@define-color vinput_inset_track rgba(0, 0, 0, 0.05);
+@define-color vinput_picker_bg #f5f5f7;
+@define-color vinput_picker_btn_bg #ffffff;
+@define-color vinput_popover_bg #ffffff;
+@define-color vinput_popover_border rgba(0, 0, 0, 0.10);
+@define-color vinput_cand_badge_ink #0066cc;
+@define-color vinput_zh_solid #c9342b;
+@define-color vinput_zh_solid_hover #dc3e35;
+@define-color vinput_zh_text #b52a22;
+@define-color vinput_zh_badge_ink #b52a22;
+@define-color vinput_zh_tint rgba(201, 52, 43, 0.12);
+@define-color vinput_zh_border rgba(201, 52, 43, 0.24);
+
 window.vinput-window {
   font-family: "Inter Display", "Inter", sans-serif;
   font-weight: 400;
-  background-color: var(--vinput-canvas);
-  color: var(--vinput-ink);
+  background-color: @vinput_canvas;
+  color: @vinput_ink;
 }
 
-window.vinput-window.vinput-light {
-  --vinput-canvas: #f5f5f7;
-  --vinput-sidebar: #ededf0;
-  --vinput-card: #ffffff;
-  --vinput-elevated: #ffffff;
-  --vinput-seg-active: #ffffff;
-  --vinput-hover: #f0f0f3;
-  --vinput-hover-strong: #e8e8ed;
-  --vinput-subtle: rgba(0, 0, 0, 0.05);
-  --vinput-hairline: rgba(0, 0, 0, 0.08);
-  --vinput-control-border: rgba(0, 0, 0, 0.12);
-  --vinput-frame-border: rgba(0, 0, 0, 0.10);
-  --vinput-ink: #1d1d1f;
-  --vinput-ink-secondary: #6e6e73;
-  --vinput-placeholder: rgba(29, 29, 31, 0.42);
-  --vinput-accent: #0071e3;
-  --vinput-accent-hover: #0077ed;
-  --vinput-accent-text: #0066cc;
-  --vinput-accent-solid: #0071e3;
-  --vinput-accent-solid-hover: #0077ed;
-  --vinput-accent-tint: rgba(0, 113, 227, 0.12);
-  --vinput-record-bg: rgba(0, 113, 227, 0.10);
-  --vinput-record-border: rgba(0, 113, 227, 0.35);
-  --vinput-keycap-bg: rgba(0, 0, 0, 0.05);
-  --vinput-keycap-border: rgba(0, 0, 0, 0.10);
-  --vinput-switch-bg: rgba(0, 0, 0, 0.14);
-  --vinput-online: #248a3d;
-  --vinput-online-bg: rgba(36, 138, 61, 0.12);
-  --vinput-online-border: rgba(36, 138, 61, 0.22);
-  --vinput-advisory: #b25000;
-  --vinput-frame-bg: #f5f5f7;
-  --vinput-trace-bg: rgba(0, 0, 0, 0.05);
-  --vinput-inset-track: rgba(0, 0, 0, 0.05);
-  --vinput-picker-bg: #f5f5f7;
-  --vinput-picker-btn-bg: #ffffff;
-  --vinput-popover-bg: #ffffff;
-  --vinput-popover-border: rgba(0, 0, 0, 0.10);
-  --vinput-cand-badge-ink: #0066cc;
-  --vinput-zh-solid: #c9342b;
-  --vinput-zh-solid-hover: #dc3e35;
-  --vinput-zh-text: #b52a22;
-  --vinput-zh-badge-ink: #b52a22;
-  --vinput-zh-tint: rgba(201, 52, 43, 0.12);
-  --vinput-zh-border: rgba(201, 52, 43, 0.24);
-}
-
-window.vinput-window.vinput-dark {
-  --vinput-canvas: #1c1c1e;
-  --vinput-sidebar: #222224;
-  --vinput-card: #272729;
-  --vinput-elevated: #2c2c2e;
-  --vinput-seg-active: #3a3a3c;
-  --vinput-hover: #323236;
-  --vinput-hover-strong: #48484a;
-  --vinput-subtle: rgba(255, 255, 255, 0.06);
-  --vinput-hairline: rgba(255, 255, 255, 0.09);
-  --vinput-control-border: rgba(255, 255, 255, 0.12);
-  --vinput-frame-border: rgba(255, 255, 255, 0.11);
-  --vinput-ink: #f5f5f7;
-  --vinput-ink-secondary: #98989d;
-  --vinput-placeholder: rgba(245, 245, 247, 0.38);
-  --vinput-accent: #2997ff;
-  --vinput-accent-hover: #40a3ff;
-  --vinput-accent-text: #2997ff;
-  --vinput-accent-solid: #0071e3;
-  --vinput-accent-solid-hover: #0077ed;
-  --vinput-accent-tint: rgba(41, 151, 255, 0.16);
-  --vinput-record-bg: rgba(41, 151, 255, 0.14);
-  --vinput-record-border: rgba(41, 151, 255, 0.40);
-  --vinput-keycap-bg: #2c2c2e;
-  --vinput-keycap-border: rgba(255, 255, 255, 0.12);
-  --vinput-switch-bg: rgba(255, 255, 255, 0.18);
-  --vinput-online: #30d158;
-  --vinput-online-bg: rgba(48, 209, 88, 0.14);
-  --vinput-online-border: rgba(48, 209, 88, 0.25);
-  --vinput-advisory: #ffd60a;
-  --vinput-frame-bg: #1c1c1e;
-  --vinput-trace-bg: #1c1c1e;
-  --vinput-inset-track: #1c1c1e;
-  --vinput-picker-bg: #2c2c2e;
-  --vinput-picker-btn-bg: #3a3a3c;
-  --vinput-popover-bg: #2c2c2e;
-  --vinput-popover-border: rgba(255, 255, 255, 0.12);
-  --vinput-cand-badge-ink: #40a3ff;
-  --vinput-zh-solid: #c9342b;
-  --vinput-zh-solid-hover: #dc3e35;
-  --vinput-zh-text: #ff6961;
-  --vinput-zh-badge-ink: #ff7d75;
-  --vinput-zh-tint: rgba(255, 105, 97, 0.14);
-  --vinput-zh-border: rgba(255, 105, 97, 0.28);
-}
 
 window.vinput-window .vinput-sidebar-pane {
-  background-color: var(--vinput-sidebar);
-  border-right: 1px solid var(--vinput-hairline);
+  background-color: @vinput_sidebar;
+  border-right: 1px solid @vinput_hairline;
 }
 
 window.vinput-window .vinput-content-pane {
-  background-color: var(--vinput-canvas);
+  background-color: @vinput_canvas;
 }
 
 window.vinput-window headerbar {
@@ -114,7 +67,7 @@ window.vinput-window headerbar {
 }
 
 window.vinput-window headerbar.vinput-content-header {
-  border-bottom: 1px solid var(--vinput-hairline);
+  border-bottom: 1px solid @vinput_hairline;
 }
 
 .vinput-header-title {
@@ -144,7 +97,7 @@ window.vinput-window .vinput-focus-profile,
 window.vinput-window .vinput-macro-preview,
 window.vinput-window .vinput-conn-label,
 window.vinput-window .vinput-keycap-plus {
-  color: var(--vinput-ink-secondary);
+  color: @vinput_ink_secondary;
 }
 
 .vinput-brand-subtitle {
@@ -166,12 +119,12 @@ list.vinput-nav-list > row {
 }
 
 window.vinput-window list.vinput-nav-list > row:hover {
-  background-color: var(--vinput-subtle);
+  background-color: @vinput_subtle;
 }
 
 window.vinput-window list.vinput-nav-list > row:selected {
-  background-color: var(--vinput-accent-tint);
-  color: var(--vinput-ink);
+  background-color: @vinput_accent_tint;
+  color: @vinput_ink;
 }
 
 list.vinput-nav-list > row label {
@@ -184,11 +137,11 @@ list.vinput-nav-list > row:selected label {
 }
 
 window.vinput-window list.vinput-nav-list > row image {
-  color: var(--vinput-ink-secondary);
+  color: @vinput_ink_secondary;
 }
 
 window.vinput-window list.vinput-nav-list > row:selected image {
-  color: var(--vinput-accent);
+  color: @vinput_accent;
 }
 
 .vinput-conn-row {
@@ -202,7 +155,7 @@ window.vinput-window list.vinput-nav-list > row:selected image {
 }
 
 window.vinput-window .vinput-conn-dot.online {
-  background-color: var(--vinput-online);
+  background-color: @vinput_online;
 }
 
 .vinput-conn-dot.offline {
@@ -218,12 +171,12 @@ window.vinput-window .vinput-mode-segmented,
 window.vinput-window .vinput-tab-segmented,
 window.vinput-window .vinput-theme-segmented {
   border-radius: 8px;
-  border: 1px solid var(--vinput-hairline);
+  border: 1px solid @vinput_hairline;
 }
 
 window.vinput-window .vinput-mode-segmented,
 window.vinput-window .vinput-tab-segmented {
-  background-color: var(--vinput-subtle);
+  background-color: @vinput_subtle;
 }
 
 .vinput-mode-segmented {
@@ -236,7 +189,7 @@ window.vinput-window .vinput-tab-segmented {
 
 window.vinput-window .vinput-theme-segmented {
   padding: 2px;
-  background-color: var(--vinput-inset-track);
+  background-color: @vinput_inset_track;
 }
 
 window.vinput-window button.vinput-mode-seg,
@@ -245,7 +198,7 @@ window.vinput-window button.vinput-theme-seg {
   border-radius: 6px;
   font-size: 12px;
   background-color: transparent;
-  color: var(--vinput-ink-secondary);
+  color: @vinput_ink_secondary;
   border: 1px solid transparent;
   box-shadow: none;
   transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
@@ -259,42 +212,42 @@ window.vinput-window button.vinput-mode-seg {
 }
 
 window.vinput-window button.vinput-mode-seg:hover:not(:disabled) {
-  background-color: var(--vinput-subtle);
-  color: var(--vinput-ink);
+  background-color: @vinput_subtle;
+  color: @vinput_ink;
 }
 
 window.vinput-window button.vinput-mode-seg.active-vi {
-  background-color: var(--vinput-accent-solid);
+  background-color: @vinput_accent_solid;
   color: #ffffff;
   border-color: transparent;
 }
 
 window.vinput-window button.vinput-mode-seg.active-vi:hover {
-  background-color: var(--vinput-accent-solid-hover);
+  background-color: @vinput_accent_solid_hover;
   color: #ffffff;
 }
 
 window.vinput-window button.vinput-mode-seg.active-zh {
-  background-color: var(--vinput-zh-solid);
+  background-color: @vinput_zh_solid;
   color: #ffffff;
   border-color: transparent;
 }
 
 window.vinput-window button.vinput-mode-seg.active-zh:hover {
-  background-color: var(--vinput-zh-solid-hover);
+  background-color: @vinput_zh_solid_hover;
   color: #ffffff;
 }
 
 window.vinput-window button.vinput-mode-seg.active-en {
-  background-color: var(--vinput-seg-active);
-  color: var(--vinput-ink);
-  border-color: var(--vinput-hairline);
+  background-color: @vinput_seg_active;
+  color: @vinput_ink;
+  border-color: @vinput_hairline;
 }
 
 window.vinput-window button.vinput-mode-seg.active-en:hover {
-  background-color: var(--vinput-seg-active);
-  color: var(--vinput-ink);
-  border-color: var(--vinput-hairline);
+  background-color: @vinput_seg_active;
+  color: @vinput_ink;
+  border-color: @vinput_hairline;
 }
 
 button.vinput-mode-seg:disabled {
@@ -308,14 +261,14 @@ window.vinput-window button.vinput-tab-seg {
 }
 
 window.vinput-window button.vinput-tab-seg:hover {
-  color: var(--vinput-ink);
+  color: @vinput_ink;
 }
 
 window.vinput-window button.vinput-tab-seg.active {
-  background-color: var(--vinput-seg-active);
-  color: var(--vinput-ink);
+  background-color: @vinput_seg_active;
+  color: @vinput_ink;
   font-weight: 600;
-  border-color: var(--vinput-hairline);
+  border-color: @vinput_hairline;
 }
 
 window.vinput-window button.vinput-theme-seg {
@@ -325,20 +278,20 @@ window.vinput-window button.vinput-theme-seg {
 }
 
 window.vinput-window button.vinput-theme-seg:hover {
-  background-color: var(--vinput-subtle);
-  color: var(--vinput-ink);
+  background-color: @vinput_subtle;
+  color: @vinput_ink;
 }
 
 window.vinput-window button.vinput-theme-seg.active {
-  background-color: var(--vinput-seg-active);
-  color: var(--vinput-ink);
+  background-color: @vinput_seg_active;
+  color: @vinput_ink;
   font-weight: 600;
-  border-color: var(--vinput-control-border);
+  border-color: @vinput_control_border;
 }
 
 window.vinput-window button.vinput-theme-seg.active:hover {
-  background-color: var(--vinput-seg-active);
-  color: var(--vinput-ink);
+  background-color: @vinput_seg_active;
+  color: @vinput_ink;
 }
 
 .vinput-page-box {
@@ -349,14 +302,14 @@ window.vinput-window preferencesgroup label.heading {
   font-size: 13px;
   font-weight: 600;
   letter-spacing: -0.25px;
-  color: var(--vinput-ink);
+  color: @vinput_ink;
 }
 
 window.vinput-window list.boxed-list,
 window.vinput-window .vinput-inset-card {
-  background-color: var(--vinput-card);
+  background-color: @vinput_card;
   border-radius: 12px;
-  border: 1px solid var(--vinput-hairline);
+  border: 1px solid @vinput_hairline;
   box-shadow: none;
 }
 
@@ -378,7 +331,7 @@ window.vinput-window list.boxed-list > row label.subtitle {
   font-size: 12px;
   font-weight: 400;
   opacity: 1;
-  color: var(--vinput-ink-secondary);
+  color: @vinput_ink_secondary;
 }
 
 window.vinput-window list.boxed-list > row.combo listview.inline,
@@ -389,7 +342,7 @@ window.vinput-window list.boxed-list > row.combo popover listview label {
 }
 
 window.vinput-window list.boxed-list > row:not(:last-child) {
-  border-bottom: 1px solid var(--vinput-hairline);
+  border-bottom: 1px solid @vinput_hairline;
 }
 
 window.vinput-window list.boxed-list > row:last-child {
@@ -397,7 +350,7 @@ window.vinput-window list.boxed-list > row:last-child {
 }
 
 window.vinput-window list.boxed-list > row.activatable:hover {
-  background-color: var(--vinput-hover);
+  background-color: @vinput_hover;
 }
 
 window.vinput-window list.boxed-list > row.vinput-focus-row {
@@ -421,34 +374,34 @@ window.vinput-window list.boxed-list > row.vinput-focus-row {
 }
 
 window.vinput-window .vinput-focus-mode.mode-vi {
-  color: var(--vinput-accent-text);
+  color: @vinput_accent_text;
 }
 
 window.vinput-window .vinput-focus-mode.mode-zh {
-  color: var(--vinput-zh-text);
+  color: @vinput_zh_text;
 }
 
 window.vinput-window .vinput-focus-mode.mode-en {
-  color: var(--vinput-ink);
+  color: @vinput_ink;
 }
 
 window.vinput-window .vinput-focus-mode.mode-off {
-  color: var(--vinput-ink-secondary);
+  color: @vinput_ink_secondary;
 }
 
 window.vinput-window switch {
   border-radius: 999px;
   box-shadow: none;
   border: none;
-  background-color: var(--vinput-switch-bg);
+  background-color: @vinput_switch_bg;
 }
 
 window.vinput-window switch:checked {
-  background-color: var(--vinput-accent);
+  background-color: @vinput_accent;
 }
 
 window.vinput-window switch:checked:hover {
-  background-color: var(--vinput-accent-hover);
+  background-color: @vinput_accent_hover;
 }
 
 window.vinput-window switch > slider {
@@ -463,7 +416,7 @@ window.vinput-window button.vinput-btn-primary {
   padding: 4px 12px;
   font-size: 12px;
   font-weight: 600;
-  background-color: var(--vinput-accent-solid);
+  background-color: @vinput_accent_solid;
   color: #ffffff;
   border: 1px solid transparent;
   box-shadow: none;
@@ -471,7 +424,7 @@ window.vinput-window button.vinput-btn-primary {
 }
 
 window.vinput-window button.vinput-btn-primary:hover {
-  background-color: var(--vinput-accent-solid-hover);
+  background-color: @vinput_accent_solid_hover;
 }
 
 window.vinput-window button.vinput-btn-secondary,
@@ -481,22 +434,22 @@ window.vinput-window menubutton.vinput-btn-secondary > button {
   padding: 4px 11px;
   font-size: 12px;
   font-weight: 600;
-  background-color: var(--vinput-elevated);
-  color: var(--vinput-ink);
-  border: 1px solid var(--vinput-control-border);
+  background-color: @vinput_elevated;
+  color: @vinput_ink;
+  border: 1px solid @vinput_control_border;
   box-shadow: none;
   transition: background-color 120ms ease, border-color 120ms ease;
 }
 
 window.vinput-window button.vinput-btn-secondary:hover,
 window.vinput-window menubutton.vinput-btn-secondary > button:hover {
-  background-color: var(--vinput-hover);
+  background-color: @vinput_hover;
 }
 
 window.vinput-window button.vinput-btn-record.recording {
-  background-color: var(--vinput-record-bg);
-  color: var(--vinput-accent-text);
-  border: 1px solid var(--vinput-accent);
+  background-color: @vinput_record_bg;
+  color: @vinput_accent_text;
+  border: 1px solid @vinput_accent;
 }
 
 window.vinput-window button.vinput-icon-btn {
@@ -505,15 +458,15 @@ window.vinput-window button.vinput-icon-btn {
   min-height: 28px;
   padding: 0;
   background-color: transparent;
-  color: var(--vinput-ink-secondary);
+  color: @vinput_ink_secondary;
   border: 1px solid transparent;
   box-shadow: none;
   transition: background-color 120ms ease;
 }
 
 window.vinput-window button.vinput-icon-btn:hover {
-  background-color: var(--vinput-hover);
-  color: var(--vinput-ink);
+  background-color: @vinput_hover;
+  color: @vinput_ink;
 }
 
 window.vinput-window .vinput-keycap {
@@ -522,16 +475,16 @@ window.vinput-window .vinput-keycap {
   font-weight: 700;
   padding: 3px 7px;
   border-radius: 6px;
-  background-color: var(--vinput-keycap-bg);
-  border: 1px solid var(--vinput-keycap-border);
-  color: var(--vinput-ink);
+  background-color: @vinput_keycap_bg;
+  border: 1px solid @vinput_keycap_border;
+  color: @vinput_ink;
   box-shadow: none;
 }
 
 window.vinput-window .vinput-keycap.recording {
-  background-color: var(--vinput-record-bg);
-  border-color: var(--vinput-record-border);
-  color: var(--vinput-accent-text);
+  background-color: @vinput_record_bg;
+  border-color: @vinput_record_border;
+  color: @vinput_accent_text;
 }
 
 .vinput-keycap-plus {
@@ -550,7 +503,7 @@ window.vinput-window list.boxed-list > row.vinput-advisory-row {
 
 window.vinput-window .vinput-advisory-icon,
 window.vinput-window .vinput-advisory-text {
-  color: var(--vinput-advisory);
+  color: @vinput_advisory;
 }
 
 window.vinput-window button:focus-visible,
@@ -560,7 +513,7 @@ window.vinput-window list.vinput-nav-list > row:focus-visible,
 window.vinput-window list.boxed-list > row:focus-visible,
 window.vinput-window dropdown > button:focus-visible,
 window.vinput-window checkbutton:focus-visible {
-  outline-color: var(--vinput-accent);
+  outline-color: @vinput_accent;
   outline-width: 2px;
   outline-style: solid;
   outline-offset: 2px;
@@ -570,42 +523,42 @@ window.vinput-window entry {
   border-radius: 6px;
   min-height: 30px;
   font-size: 13px;
-  background-color: var(--vinput-elevated);
-  color: var(--vinput-ink);
-  border: 1px solid var(--vinput-control-border);
+  background-color: @vinput_elevated;
+  color: @vinput_ink;
+  border: 1px solid @vinput_control_border;
   box-shadow: none;
   transition: border-color 120ms ease;
 }
 
 window.vinput-window entry.invalid {
-  border-color: var(--vinput-advisory);
+  border-color: @vinput_advisory;
 }
 
 window.vinput-window entry:focus-within,
 window.vinput-window entry:focus-visible,
 window.vinput-window .vinput-sandbox-frame:focus-within {
   outline: none;
-  border-color: var(--vinput-accent);
+  border-color: @vinput_accent;
 }
 
 window.vinput-window entry.invalid:focus-within,
 window.vinput-window entry.invalid:focus-visible {
   outline: none;
-  border-color: var(--vinput-advisory);
+  border-color: @vinput_advisory;
 }
 
 window.vinput-window entry.vinput-search-entry {
   border-radius: 999px;
   min-height: 30px;
-  background-color: var(--vinput-card);
-  border: 1px solid var(--vinput-frame-border);
+  background-color: @vinput_card;
+  border: 1px solid @vinput_frame_border;
   box-shadow: none;
 }
 
 window.vinput-window entry.vinput-search-entry:focus-within,
 window.vinput-window entry.vinput-search-entry:focus-visible {
   outline: none;
-  border-color: var(--vinput-accent);
+  border-color: @vinput_accent;
 }
 
 window.vinput-window entry > text:focus-visible,
@@ -616,8 +569,8 @@ window.vinput-window .vinput-trace-frame textview:focus-visible {
 
 window.vinput-window popover.background > contents,
 window.vinput-window popover.background > arrow {
-  background-color: var(--vinput-popover-bg);
-  border: 1px solid var(--vinput-popover-border);
+  background-color: @vinput_popover_bg;
+  border: 1px solid @vinput_popover_border;
   box-shadow: none;
 }
 
@@ -647,9 +600,9 @@ window.vinput-window .vinput-macro-trigger {
   min-width: 48px;
   padding: 3px 8px;
   border-radius: 6px;
-  background-color: var(--vinput-subtle);
-  border: 1px solid var(--vinput-hairline);
-  color: var(--vinput-ink);
+  background-color: @vinput_subtle;
+  border: 1px solid @vinput_hairline;
+  color: @vinput_ink;
   box-shadow: none;
 }
 
@@ -679,20 +632,20 @@ window.vinput-window .vinput-trace-frame {
 }
 
 window.vinput-window .vinput-sandbox-frame {
-  background-color: var(--vinput-frame-bg);
-  border: 1px solid var(--vinput-frame-border);
+  background-color: @vinput_frame_bg;
+  border: 1px solid @vinput_frame_border;
   transition: border-color 120ms ease;
 }
 
 window.vinput-window .vinput-trace-frame {
-  background-color: var(--vinput-trace-bg);
-  border: 1px solid var(--vinput-hairline);
+  background-color: @vinput_trace_bg;
+  border: 1px solid @vinput_hairline;
 }
 
 window.vinput-window .vinput-sandbox-placeholder {
   font-size: 13px;
   margin: 10px 12px;
-  color: var(--vinput-placeholder);
+  color: @vinput_placeholder;
 }
 
 textview.vinput-sandbox-view,
@@ -724,22 +677,22 @@ textview.vinput-trace-view {
 }
 
 window.vinput-window .vinput-status-tag.ok {
-  background-color: var(--vinput-online-bg);
-  color: var(--vinput-online);
-  border: 1px solid var(--vinput-online-border);
+  background-color: @vinput_online_bg;
+  color: @vinput_online;
+  border: 1px solid @vinput_online_border;
 }
 
 window.vinput-window .vinput-status-tag.muted {
-  background-color: var(--vinput-subtle);
-  color: var(--vinput-ink-secondary);
-  border: 1px solid var(--vinput-hairline);
+  background-color: @vinput_subtle;
+  color: @vinput_ink_secondary;
+  border: 1px solid @vinput_hairline;
 }
 
 window.vinput-window .vinput-picker-row {
   border-radius: 8px;
   padding: 8px 10px;
-  background-color: var(--vinput-picker-bg);
-  border: 1px solid var(--vinput-hairline);
+  background-color: @vinput_picker_bg;
+  border: 1px solid @vinput_hairline;
 }
 
 window.vinput-window button.vinput-picker-assign-btn {
@@ -748,24 +701,24 @@ window.vinput-window button.vinput-picker-assign-btn {
   padding: 2px 9px;
   font-size: 11px;
   font-weight: 600;
-  background-color: var(--vinput-picker-btn-bg);
-  color: var(--vinput-ink);
-  border: 1px solid var(--vinput-frame-border);
+  background-color: @vinput_picker_btn_bg;
+  color: @vinput_ink;
+  border: 1px solid @vinput_frame_border;
   box-shadow: none;
 }
 
 window.vinput-window button.vinput-picker-assign-btn:hover {
-  background-color: var(--vinput-hover-strong);
+  background-color: @vinput_hover_strong;
 }
 
 window.vinput-window button.vinput-picker-assign-btn.matched-profile {
-  background-color: var(--vinput-accent-solid);
+  background-color: @vinput_accent_solid;
   color: #ffffff;
   border-color: transparent;
 }
 
 window.vinput-window button.vinput-picker-assign-btn.matched-profile:hover {
-  background-color: var(--vinput-accent-solid-hover);
+  background-color: @vinput_accent_solid_hover;
 }
 
 window.vinput-window button.vinput-preset-item {
@@ -780,11 +733,11 @@ window.vinput-window button.vinput-preset-item {
 }
 
 window.vinput-window button.vinput-preset-item:hover {
-  background-color: var(--vinput-hover);
+  background-color: @vinput_hover;
 }
 
 window.vinput-window button.vinput-preset-item.active {
-  color: var(--vinput-accent-text);
+  color: @vinput_accent_text;
   font-weight: 600;
 }
 
@@ -795,9 +748,9 @@ window.vinput-window.vinput-candidate-window {
 }
 
 window.vinput-window .vinput-candidate-card {
-  background-color: var(--vinput-card);
+  background-color: @vinput_card;
   border-radius: 12px;
-  border: 1px solid var(--vinput-hairline);
+  border: 1px solid @vinput_hairline;
   padding: 10px 12px;
   box-shadow: none;
 }
@@ -808,29 +761,29 @@ window.vinput-window .vinput-cand-badge {
   font-weight: 700;
   padding: 2px 6px;
   border-radius: 6px;
-  background-color: var(--vinput-accent-tint);
-  color: var(--vinput-cand-badge-ink);
-  border: 1px solid var(--vinput-hairline);
+  background-color: @vinput_accent_tint;
+  color: @vinput_cand_badge_ink;
+  border: 1px solid @vinput_hairline;
 }
 
 window.vinput-window .vinput-cand-badge.badge-zh {
-  background-color: var(--vinput-zh-tint);
-  color: var(--vinput-zh-badge-ink);
-  border-color: var(--vinput-zh-border);
+  background-color: @vinput_zh_tint;
+  color: @vinput_zh_badge_ink;
+  border-color: @vinput_zh_border;
 }
 
 window.vinput-window .vinput-cand-preedit {
   font-family: "JetBrainsMono Nerd Font", "Adwaita Mono", monospace;
   font-size: 13px;
   font-weight: 600;
-  color: var(--vinput-ink);
+  color: @vinput_ink;
 }
 
 window.vinput-window .vinput-cand-page {
   font-size: 11px;
   font-weight: 600;
   font-feature-settings: "tnum";
-  color: var(--vinput-ink-secondary);
+  color: @vinput_ink_secondary;
 }
 
 window.vinput-window button.vinput-cand-item {
@@ -838,24 +791,24 @@ window.vinput-window button.vinput-cand-item {
   min-height: 22px;
   padding: 3px 9px;
   background-color: transparent;
-  color: var(--vinput-ink);
+  color: @vinput_ink;
   border: 1px solid transparent;
   box-shadow: none;
   transition: background-color 100ms ease, color 100ms ease;
 }
 
 window.vinput-window button.vinput-cand-item:hover {
-  background-color: var(--vinput-hover);
+  background-color: @vinput_hover;
 }
 
 window.vinput-window button.vinput-cand-item.selected {
-  background-color: var(--vinput-accent-solid);
+  background-color: @vinput_accent_solid;
   color: #ffffff;
   border-color: transparent;
 }
 
 window.vinput-window button.vinput-cand-item.selected:hover {
-  background-color: var(--vinput-accent-solid-hover);
+  background-color: @vinput_accent_solid_hover;
   color: #ffffff;
 }
 
@@ -863,7 +816,7 @@ window.vinput-window .vinput-cand-index {
   font-family: "JetBrainsMono Nerd Font", "Adwaita Mono", monospace;
   font-size: 11px;
   font-weight: 700;
-  color: var(--vinput-ink-secondary);
+  color: @vinput_ink_secondary;
 }
 
 window.vinput-window button.vinput-cand-item.selected .vinput-cand-index {
@@ -873,7 +826,7 @@ window.vinput-window button.vinput-cand-item.selected .vinput-cand-index {
 window.vinput-window .vinput-cand-text {
   font-size: 15px;
   font-weight: 400;
-  color: var(--vinput-ink);
+  color: @vinput_ink;
 }
 
 window.vinput-window button.vinput-cand-item.selected .vinput-cand-text {

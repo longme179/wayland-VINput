@@ -201,7 +201,7 @@ fn vi_telex_input_engine_matches_direct_telex_engine_identically() {
             let action = engine.handle_key(key);
             apply_trait_action(&action, Some(ch), &mut trait_screen);
 
-            if ch.is_ascii_alphabetic() {
+            if ch.is_ascii_alphabetic() || ch.is_ascii_digit() || ch == '_' {
                 let diff = direct.feed_char(ch);
                 apply_diff(&mut direct_screen, &diff);
             } else if direct.is_composing() {

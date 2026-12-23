@@ -47,6 +47,8 @@ pub struct WordBuffer {
     undone_at: [u8; UNDO_COUNT],
     standalone_w_idx: Option<usize>,
     explicit_undo: bool,
+    tone_undo_char: Option<char>,
+    tone_undo_raw_byte: Option<usize>,
     tone_replaced: bool,
     shape_replaced: bool,
     pending_stop_tone: bool,
@@ -66,6 +68,8 @@ impl Default for WordBuffer {
             undone_at: [UNDO_NONE; UNDO_COUNT],
             standalone_w_idx: None,
             explicit_undo: false,
+            tone_undo_char: None,
+            tone_undo_raw_byte: None,
             tone_replaced: false,
             shape_replaced: false,
             pending_stop_tone: false,
@@ -113,6 +117,8 @@ impl WordBuffer {
             undone_at: [UNDO_NONE; UNDO_COUNT],
             standalone_w_idx: None,
             explicit_undo: false,
+            tone_undo_char: None,
+            tone_undo_raw_byte: None,
             tone_replaced: false,
             shape_replaced: false,
             pending_stop_tone: false,
@@ -131,6 +137,8 @@ impl WordBuffer {
         self.undone_at = [UNDO_NONE; UNDO_COUNT];
         self.standalone_w_idx = None;
         self.explicit_undo = false;
+        self.tone_undo_char = None;
+        self.tone_undo_raw_byte = None;
         self.tone_replaced = false;
         self.shape_replaced = false;
         self.pending_stop_tone = false;
@@ -155,6 +163,87 @@ impl WordBuffer {
 
     pub fn has_explicit_undo(&self) -> bool {
         self.explicit_undo
+    }
+
+    pub fn has_tone_undo(&self) -> bool {
+        self.tone_undo_char.is_some()
+    }
+
+    pub fn lock_without_restoring_raw(&mut self) {
+        self.raw_locked = true;
+        self.raw_origins.clear();
+        self.locked_prefix.clear();
+        self.explicit_undo = false;
+        self.tone_replaced = false;
+        self.shape_replaced = false;
+        self.pending_stop_tone = false;
+        self.tone = Tone::None;
+        self.standalone_w_idx = None;
+        self.last_action = LastAction::None;
+        let skip_byte = self.tone_undo_raw_byte;
+        self.letters.clear();
+        self.rendered.clear();
+        for (byte_idx, ch) in self.raw.char_indices() {
+            if skip_byte == Some(byte_idx) {
+                continue;
+            }
+            let upper = ch.is_ascii_uppercase();
+            let lower = ch.to_ascii_lowercase();
+            self.letters.push(literal_letter(lower, upper));
+            self.rendered.push(ch);
+        }
+    }
+
+    pub fn should_restore_double_tone_raw(&self, restore_double_tone_undo: bool) -> bool {
+        let Some(undo_ch) = self.tone_undo_char else {
+            return false;
+        };
+        if !self.rendered.is_ascii() {
+            return false;
+        }
+        if restore_double_tone_undo {
+            return true;
+        }
+        let mut lower_buf = [0u8; 32];
+        if self.raw.len() > lower_buf.len() || !self.raw.is_ascii() {
+            return false;
+        }
+        for (dst, src) in lower_buf.iter_mut().zip(self.raw.as_bytes()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        let lower_raw = std::str::from_utf8(&lower_buf[..self.raw.len()]).unwrap_or("");
+        if ENGLISH_DOUBLE_TONE_WORDS.binary_search(&lower_raw).is_ok() {
+            return true;
+        }
+        if matches!(undo_ch, 'f' | 's') {
+            let pair = [undo_ch as u8, undo_ch as u8];
+            let bytes = lower_raw.as_bytes();
+            for idx in 1..bytes.len().saturating_sub(2) {
+                if bytes[idx] == pair[0]
+                    && bytes[idx + 1] == pair[1]
+                    && is_ascii_vowel(bytes[idx - 1])
+                    && is_ascii_vowel(bytes[idx + 2])
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn push_taint_char(&mut self, ch: char) {
+        if !self.raw_locked {
+            if !self.is_empty() {
+                self.force_restore_raw();
+            } else {
+                self.raw_locked = true;
+            }
+        }
+        self.tone_undo_char = None;
+        self.tone_undo_raw_byte = None;
+        self.raw.push(ch);
+        self.letters.push(Letter::consonant(ch, false));
+        self.rendered.push(ch);
     }
 
     pub fn has_pending_stop_tone(&self) -> bool {
@@ -230,6 +319,8 @@ impl WordBuffer {
         self.raw_origins.clear();
         self.locked_prefix.clear();
         self.explicit_undo = false;
+        self.tone_undo_char = None;
+        self.tone_undo_raw_byte = None;
         self.tone_replaced = false;
         self.shape_replaced = false;
         self.pending_stop_tone = false;
@@ -280,6 +371,10 @@ impl WordBuffer {
             if *slot != UNDO_NONE && usize::from(*slot) >= removed_idx {
                 *slot = UNDO_NONE;
             }
+        }
+        if !self.is_undone(UNDO_TONE) {
+            self.tone_undo_char = None;
+            self.tone_undo_raw_byte = None;
         }
 
         if self.raw_locked {
@@ -883,7 +978,13 @@ impl WordBuffer {
         }
 
         if self.is_undone(UNDO_TONE) {
-            self.append_literal_with_raw(ch, lower, upper);
+            if self.tone_undo_char == Some(lower) {
+                self.tone_undo_char = None;
+                self.tone_undo_raw_byte = None;
+                self.append_literal(lower, upper);
+            } else {
+                self.append_literal_with_raw(ch, lower, upper);
+            }
             self.last_action = LastAction::None;
             return false;
         }
@@ -898,9 +999,13 @@ impl WordBuffer {
                 RawOrigin::Letter(new_idx),
             );
             self.explicit_undo = prev == LastAction::Tone(new_tone) && !self.tone_replaced;
+            if self.explicit_undo && self.has_only_plain_letters() {
+                self.tone_undo_char = Some(lower);
+                self.tone_undo_raw_byte = Some(self.raw.len());
+            }
             let drop_key =
                 self.explicit_undo && !restore_double_tone_undo && self.has_only_plain_letters();
-            if !drop_key {
+            if !drop_key || self.tone_undo_char.is_some() {
                 self.push_raw(ch, RawOrigin::Letter(new_idx));
             }
             self.last_action = LastAction::None;
@@ -1061,3 +1166,71 @@ fn literal_letter(lower: char, upper: bool) -> Letter {
         Letter::consonant(lower, upper)
     }
 }
+
+fn is_ascii_vowel(b: u8) -> bool {
+    matches!(b, b'a' | b'e' | b'i' | b'o' | b'u' | b'y')
+}
+
+const ENGLISH_DOUBLE_TONE_WORDS: &[&str] = &[
+    "arrange",
+    "array",
+    "arrive",
+    "arrow",
+    "baffle",
+    "bass",
+    "bless",
+    "bliss",
+    "blurr",
+    "borrow",
+    "boss",
+    "buff",
+    "carry",
+    "chess",
+    "class",
+    "cliff",
+    "correct",
+    "cross",
+    "cuff",
+    "current",
+    "diff",
+    "dress",
+    "err",
+    "error",
+    "fuss",
+    "glass",
+    "grass",
+    "gross",
+    "guess",
+    "hiss",
+    "interrupt",
+    "kiss",
+    "less",
+    "loss",
+    "mass",
+    "mess",
+    "mirror",
+    "miss",
+    "muffle",
+    "narrow",
+    "off",
+    "offline",
+    "offset",
+    "pass",
+    "password",
+    "press",
+    "puff",
+    "purr",
+    "ruffle",
+    "shuffle",
+    "sniff",
+    "sorry",
+    "staff",
+    "stiff",
+    "stress",
+    "stuff",
+    "tariff",
+    "terrible",
+    "tomorrow",
+    "toss",
+    "waffle",
+];

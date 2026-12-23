@@ -1308,9 +1308,7 @@ impl UnifiedOverlay {
     }
 
     fn probe_cursor_position(&mut self) -> Option<CursorAnchor> {
-        if self.state.pointer.is_none() {
-            return None;
-        }
+        self.state.pointer.as_ref()?;
         let compositor = self.state.compositor.as_ref()?.clone();
         let layer_shell = self.state.layer_shell.as_ref()?.clone();
         let viewporter = self.state.viewporter.as_ref()?.clone();

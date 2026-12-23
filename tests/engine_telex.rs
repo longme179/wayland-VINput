@@ -21,11 +21,7 @@ fn simulate_type(engine: &mut TelexEngine, input: &str) -> (String, Vec<TextDiff
     let mut screen = String::new();
     let mut diffs = Vec::new();
     for ch in input.chars() {
-        let diff = if ch.is_ascii_alphabetic() {
-            engine.feed_char(ch)
-        } else {
-            engine.feed_boundary(ch)
-        };
+        let diff = engine.feed_char(ch);
         apply_diff(&mut screen, &diff);
         diffs.push(diff);
     }
@@ -313,12 +309,93 @@ fn mid_word_explicit_undo_and_restore_double_key_option() {
 
     let mut engine = TelexEngine::new(MacroTable::new());
     assert!(!engine.restore_double_tone_undo());
-    assert_eq!(simulate_type(&mut engine, "coffee ").0, "cofee ");
+    assert_eq!(simulate_type(&mut engine, "coffee ").0, "coffee ");
+    assert_eq!(simulate_type(&mut engine, "turrn ").0, "turn ");
     engine.set_restore_double_tone_undo(true);
     assert!(engine.restore_double_tone_undo());
     assert_eq!(simulate_type(&mut engine, "coffee ").0, "coffee ");
+    assert_eq!(simulate_type(&mut engine, "turrn ").0, "turrn ");
+    assert_eq!(simulate_type(&mut engine, "pass ").0, "pass ");
     engine.set_restore_double_tone_undo(false);
     assert_eq!(simulate_type(&mut engine, "turrn ").0, "turn ");
+}
+
+#[test]
+fn p25_audit_t1_t2_t4_fixes() {
+    let t1_english_words = [
+        "buffer",
+        "coffee",
+        "office",
+        "offer",
+        "effect",
+        "effort",
+        "different",
+        "password",
+        "issue",
+        "suffix",
+        "diff",
+        "pass",
+        "bass",
+        "chess",
+        "err",
+        "off",
+        "mass",
+        "less",
+        "mess",
+        "boss",
+        "loss",
+        "toss",
+        "miss",
+        "kiss",
+    ];
+    for word in t1_english_words {
+        let input = format!("{word} ");
+        assert_eq!(type_word(&input), input, "T1 default failed for {word:?}");
+        assert_eq!(
+            type_word_with_restore(&input, true),
+            input,
+            "T1 restore=true failed for {word:?}"
+        );
+    }
+
+    assert_eq!(type_word("loook "), "look ");
+    assert_eq!(type_word("turrn "), "turn ");
+    assert_eq!(type_word("thiss "), "this ");
+    assert_eq!(type_word("herre "), "here ");
+
+    let t2_standalone = [
+        ("aa ", "â "),
+        ("Aa ", "Â "),
+        ("aw ", "ă "),
+        ("Aw ", "Ă "),
+        ("dd ", "đ "),
+        ("Dd ", "Đ "),
+        ("ee ", "ê "),
+        ("oo ", "ô "),
+        ("ow ", "ơ "),
+        ("uw ", "ư "),
+        ("aaa ", "aa "),
+        ("aww ", "aw "),
+        ("ddd ", "dd "),
+    ];
+    for (keys, expected) in t2_standalone {
+        assert_eq!(type_word(keys), expected, "T2 failed for {keys:?}");
+    }
+
+    let t4_mixed = [
+        ("test123 ", "test123 "),
+        ("there's ", "there's "),
+        ("don't ", "don't "),
+        ("foo_bar ", "foo_bar "),
+        ("_bar ", "_bar "),
+        ("123test ", "123test "),
+        ("'tooi' ", "'tôi' "),
+        ("tooi, ", "tôi, "),
+        ("tooi. ", "tôi. "),
+    ];
+    for (keys, expected) in t4_mixed {
+        assert_eq!(type_word(keys), expected, "T4 failed for {keys:?}");
+    }
 }
 
 #[test]

@@ -1,6 +1,6 @@
 # VINput design system
 
-This document defines the visual specification for the VINput Settings application (`gui/wayland_vinput_gui.py`), the unified native Wayland overlay (`src/overlay/` inside `wayland-vinput tray`), the optional standalone fallback popup (`gui/wayland_vinput_candidates.py`), and the shared stylesheet (`gui/style.css`), adapted from `VoltAgent/awesome-design-md` (`design-md/apple/DESIGN.md`) for GTK4 and libadwaita 1.9 on Wayland.
+This document defines the visual specification for the VINput Settings application (`gui/wayland_vinput_gui.py`), the unified native Wayland overlay (`src/overlay/` inside `wayland-vinput tray`), and the shared stylesheet (`gui/style.css`), adapted from `VoltAgent/awesome-design-md` (`design-md/apple/DESIGN.md`) for GTK >= 4.14 and libadwaita >= 1.4 on Wayland.
 
 ## Visual theme and atmosphere
 
@@ -48,11 +48,11 @@ Interactive chrome obeys the single Apple blue accent law. Focus rings (`:focus-
 | Semantic ZH solid | `#c9342b` | Active `ZH` HeaderBar segment (`.active-zh`, hover `#dc3e35`), tray icon, and mode pill |
 | Semantic ZH ink | `#ff6961` / `#ff7d75` | Inline `ZH` focus label (`.mode-zh`, `#ff6961`) and candidate card `ZH` badge ink (`#ff7d75`) on `rgba(255, 105, 97, 0.14)` tint |
 
-`gui/style.css` declares all light and dark values as `--vinput-*` custom properties on `window.vinput-window.vinput-light` and `window.vinput-window.vinput-dark` so component rules share one declaration without duplicating theme blocks.
+`gui/style.css` references `@vinput_*` GTK named color tokens (`@define-color`) for GTK >= 4.14 compatibility (Ubuntu 24.04 LTS, Fedora, Arch, Debian 13+), while `gui/ui_common.py` swaps the Light and Dark `@define-color` palette provider dynamically when `Adw.StyleManager::notify::dark` changes so component rules share one declaration without duplicating theme blocks.
 
 ### Focus rings and status cues
 
-- Keyboard focus rings (`:focus-visible`) use `2px solid var(--vinput-accent)` (`#0071e3` light, `#2997ff` dark) instead of the GNOME default `#3584e4`. Text inputs (`entry:focus-within`) set `outline: none;` and highlight their `1px` border with `--vinput-accent` so inputs never display double focus rings.
+- Keyboard focus rings (`:focus-visible`) use `2px solid @vinput_accent` (`#0071e3` light, `#2997ff` dark) instead of the GNOME default `#3584e4`. Text inputs (`entry:focus-within`) set `outline: none;` and highlight their `1px` border with `@vinput_accent` so inputs never display double focus rings.
 - Connection indicator dot is 7px in diameter (`#248a3d` in light mode, `#30d158` in dark mode when the daemon is running; `#8e8e93` when offline).
 - Conflict and validation advisories use muted amber ink (`#b25000` in light mode, `#ffd60a` in dark mode) with no saturated alert box.
 
@@ -107,10 +107,6 @@ Both the transient language mode pill and the Chinese Pinyin candidate popup ren
   3. **Tier 3 (Bottom-center fallback)**: Falls back to bottom-center `zwlr_layer_shell_v1` (`Anchor::Bottom`, `48px` bottom margin, exclusive zone `0`) when pointer probing is unavailable.
 - **Mode indicator pill**: Displays for `1.1s` on language change with an empty click-through input region, hiding immediately on window switch or when a candidate card opens. Fill uses `#0071E3` (Apple blue) for `VI`, `#C9342B` (Apple crimson) for `ZH`, and `#48484A` (graphite) for `EN`, with a subtle `1px` inner highlight rim and white SDF glyphs shared with the tray icon.
 - **Candidate card**: Uses `#ffffff` (`rgba(0, 0, 0, 0.16)` border) in Light mode and `#272729` (`rgba(255, 255, 255, 0.16)` border) in Dark mode, Apple crimson badge tint and ink for `ZH`, and `#0071E3` selected candidate pill with `#ffffff` ink. Pointer input stays enabled for hover feedback and left-click selection.
-
-### Optional standalone fallback popup (`gui/wayland_vinput_candidates.py`)
-
-`wayland-vinput candidate-ui` remains available as an optional standalone GTK4 `Gtk4LayerShell` fallback sharing `gui/style.css` tokens (including `.vinput-cand-badge.badge-zh` crimson styling) and `gui.json` theme sync. It is not required when `wayland-vinput-tray.service` is running.
 
 ### App icon
 

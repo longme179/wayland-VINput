@@ -22,6 +22,10 @@ import config_store
 import ipc_client
 
 
+def _has_gtk_display() -> bool:
+    return bool(os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY"))
+
+
 class TestConfigStore(unittest.TestCase):
     def test_defaults_match_daemon_schema(self) -> None:
         cfg = config_store.DaemonConfig()
@@ -488,6 +492,29 @@ class TestConfigStore(unittest.TestCase):
         self.assertEqual(config_store.parse_niri_windows_json("{invalid"), [])
         self.assertEqual(config_store.parse_niri_windows_json('{"not": "list"}'), [])
 
+    def test_list_windows_prefers_daemon_ipc_list_windows(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            sock_path = Path(tmp) / "windows.sock"
+            with mock.patch.object(
+                config_store,
+                "ipc_send_command",
+                return_value={
+                    "windows": [
+                        {"id": 1, "app_id": "foot", "is_focused": False},
+                        {"id": 2, "app_id": "firefox", "is_focused": True},
+                    ]
+                },
+            ) as mock_send:
+                listed = config_store.list_niri_windows(sock_path)
+            mock_send.assert_called_once_with({"cmd": "list_windows"}, sock_path)
+            self.assertEqual(
+                listed,
+                [
+                    {"app_id": "firefox", "title": "", "is_focused": True},
+                    {"app_id": "foot", "title": "", "is_focused": False},
+                ],
+            )
+
     def test_collect_diagnostics_reports_paths(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             sock = Path(tmp) / "test.sock"
@@ -837,13 +864,17 @@ class TestGuiCssAndWindow(unittest.TestCase):
         provider.load_from_path(str(css_path))
         self.assertEqual(errors, [])
 
+        import ui_common
+
         self.assertNotIn("linear-gradient", css_text)
         self.assertNotIn("radial-gradient", css_text)
+        self.assertNotIn("var(--", css_text)
+        self.assertIn("@define-color", css_text)
         self.assertIsNone(re.search(r"font-weight\s*:\s*500\b", css_text))
         for match in re.finditer(r"box-shadow\s*:\s*([^;]+);", css_text):
             self.assertEqual(match.group(1).strip(), "none")
         self.assertIn(":focus-visible", css_text)
-        self.assertIn("outline-color: var(--vinput-accent);", css_text)
+        self.assertIn("outline-color: @vinput_accent;", css_text)
         self.assertIn("outline: none;", css_text)
         self.assertIn(".active-zh", css_text)
         self.assertIn(".active-en:hover", css_text)
@@ -851,8 +882,23 @@ class TestGuiCssAndWindow(unittest.TestCase):
         self.assertIn(".mode-zh", css_text)
         self.assertIn("#c9342b", css_text)
         self.assertIn("#b52a22", css_text)
-        self.assertIn("#ff7d75", css_text)
-        self.assertIn("#ff6961", css_text)
+        self.assertIn("#ff7d75", ui_common.DARK_PALETTE_CSS)
+        self.assertIn("#ff6961", ui_common.DARK_PALETTE_CSS)
+
+        for palette_css in (ui_common.LIGHT_PALETTE_CSS, ui_common.DARK_PALETTE_CSS):
+            pal_errors: list[str] = []
+            pal_provider = Gtk.CssProvider()
+            pal_provider.connect(
+                "parsing-error",
+                lambda _prov, section, err, errs=pal_errors: errs.append(
+                    f"{section.to_string()}: {err.message}"
+                ),
+            )
+            if hasattr(pal_provider, "load_from_string"):
+                pal_provider.load_from_string(palette_css)
+            else:
+                pal_provider.load_from_data(palette_css.encode("utf-8"))
+            self.assertEqual(pal_errors, [])
 
         svg_path = REPO_ROOT / "packaging" / "wayland-vinput.svg"
         svg_text = svg_path.read_text(encoding="utf-8")
@@ -918,16 +964,17 @@ class TestGuiCssAndWindow(unittest.TestCase):
             )
             self.assertEqual(found_home, stale_svg)
 
-            ui_common.init_adwaita_cleanly()
-            bad_svg = root / "corrupt.svg"
-            bad_svg.write_text("not-an-svg", encoding="utf-8")
-            fallback_img = wayland_vinput_gui._build_brand_logo(28, svg_path=bad_svg)
-            self.assertEqual(fallback_img.get_pixel_size(), 28)
-            self.assertEqual(fallback_img.get_icon_name(), "wayland-vinput")
+            if _has_gtk_display():
+                ui_common.init_adwaita_cleanly()
+                bad_svg = root / "corrupt.svg"
+                bad_svg.write_text("not-an-svg", encoding="utf-8")
+                fallback_img = wayland_vinput_gui._build_brand_logo(28, svg_path=bad_svg)
+                self.assertEqual(fallback_img.get_pixel_size(), 28)
+                self.assertEqual(fallback_img.get_icon_name(), "wayland-vinput")
 
-            good_img = wayland_vinput_gui._build_brand_logo(28, svg_path=xdg_svg)
-            self.assertEqual(good_img.get_pixel_size(), 28)
-            self.assertIsNotNone(good_img.get_paintable())
+                good_img = wayland_vinput_gui._build_brand_logo(28, svg_path=xdg_svg)
+                self.assertEqual(good_img.get_pixel_size(), 28)
+                self.assertIsNotNone(good_img.get_paintable())
 
     def test_shortcut_recorder_state_machine(self) -> None:
         import wayland_vinput_gui
@@ -1075,6 +1122,7 @@ class TestGuiCssAndWindow(unittest.TestCase):
         self.assertEqual(kp_enter_res.kind, "error")
         self.assertTrue(rec.active)
 
+    @unittest.skipUnless(_has_gtk_display(), "requires active Wayland or X11 display")
     def test_gui_builds_all_pages_theme_sync_tabs_and_state(self) -> None:
         import ui_common
         import wayland_vinput_gui
@@ -1268,6 +1316,7 @@ class TestGuiCssAndWindow(unittest.TestCase):
                 finally:
                     win.destroy()
 
+    @unittest.skipUnless(_has_gtk_display(), "requires active Wayland or X11 display")
     def test_gui_appearance_selector_switches_and_persists_theme(self) -> None:
         import gi
 
@@ -1425,6 +1474,7 @@ class TestGuiCssAndWindow(unittest.TestCase):
         finally:
             style_manager.set_color_scheme(Adw.ColorScheme.DEFAULT)
 
+    @unittest.skipUnless(_has_gtk_display(), "requires active Wayland or X11 display")
     def test_gui_recording_lease_lifecycle_and_conflict_advisory(self) -> None:
         import gi
 
@@ -1622,295 +1672,7 @@ class TestGuiCssAndWindow(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     config_store.run_simulate("abc", binary=binary, engine="bogus")
 
-    def test_candidate_payload_parsing_and_popup_window(self) -> None:
-        import gi
-
-        gi.require_version("Gtk", "4.0")
-        gi.require_version("Adw", "1")
-        from gi.repository import Adw
-
-        import wayland_vinput_candidates
-
-        parse = wayland_vinput_candidates.parse_candidate_payload
-        self.assertIsNone(parse({}))
-        self.assertIsNone(parse({"enabled": True, "mode": "telex"}))
-        self.assertIsNone(parse({"candidate": None}))
-        self.assertIsNone(parse({"candidate": {}}))
-        self.assertIsNone(parse({"candidate": {"preedit": "", "candidates": []}}))
-
-        parsed = parse(
-            {
-                "enabled": True,
-                "active_engine": "zh-pinyin",
-                "candidate": {
-                    "engine_id": "zh-pinyin",
-                    "preedit": "ni'hao",
-                    "candidates": ["你好", "拟好", "泥嚎"],
-                    "selected": 1,
-                    "page": 0,
-                    "total_pages": 3,
-                },
-            }
-        )
-        self.assertEqual(
-            parsed,
-            {
-                "engine_id": "zh-pinyin",
-                "badge": "ZH",
-                "preedit": "ni'hao",
-                "candidates": ["你好", "拟好", "泥嚎"],
-                "selected": 1,
-                "page": 0,
-                "total_pages": 3,
-                "page_label": "1 / 3",
-            },
-        )
-
-        bare = parse(
-            {
-                "engine_id": "zh-pinyin",
-                "preedit": "a<b&c",
-                "candidates": [f"c{i}" for i in range(12)],
-                "selected": 99,
-                "page": 5,
-                "total_pages": 2,
-            }
-        )
-        self.assertIsNotNone(bare)
-        assert bare is not None
-        self.assertEqual(len(bare["candidates"]), 9)
-        self.assertEqual(bare["selected"], 8)
-        self.assertEqual(bare["page"], 1)
-        self.assertEqual(bare["page_label"], "2 / 2")
-
-        preedit_only = parse(
-            {
-                "active_engine": "zh-pinyin",
-                "candidate": {
-                    "preedit": "xyz",
-                    "candidates": [],
-                    "selected": True,
-                    "page": False,
-                    "total_pages": 0,
-                },
-            }
-        )
-        self.assertEqual(
-            preedit_only,
-            {
-                "engine_id": "zh-pinyin",
-                "badge": "ZH",
-                "preedit": "xyz",
-                "candidates": [],
-                "selected": 0,
-                "page": 0,
-                "total_pages": 0,
-                "page_label": "",
-            },
-        )
-
-        import ui_common
-
-        ui_common.init_adwaita_cleanly()
-        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
-            cfg_path = Path(tmp) / "config.toml"
-            prefs_path = Path(tmp) / "gui.json"
-            sock_path = Path(tmp) / "cand.sock"
-            received_cmds: list[dict] = []
-            cmd_received = threading.Event()
-            server_ready = threading.Event()
-            stop_server = threading.Event()
-            snapshot = {"enabled": True, "active_engine": "zh-pinyin"}
-
-            def serve() -> None:
-                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv:
-                    srv.bind(str(sock_path))
-                    srv.listen(4)
-                    srv.settimeout(0.1)
-                    server_ready.set()
-                    while not stop_server.is_set():
-                        try:
-                            conn, _ = srv.accept()
-                        except TimeoutError:
-                            continue
-                        with conn:
-                            conn.settimeout(1.0)
-                            conn.sendall((json.dumps(snapshot) + "\n").encode("utf-8"))
-                            buf = bytearray()
-                            try:
-                                cmd = ipc_client._read_json_line(conn, buf)
-                            except OSError:
-                                continue
-                            received_cmds.append(cmd)
-                            conn.sendall((json.dumps(snapshot) + "\n").encode("utf-8"))
-                            cmd_received.set()
-
-            thread = threading.Thread(target=serve, daemon=True)
-            thread.start()
-            self.assertTrue(server_ready.wait(2.0))
-            style_manager = Adw.StyleManager.get_default()
-            try:
-                config_store.save_gui_theme_atomic("dark", prefs_path)
-                win = wayland_vinput_candidates.CandidateWindow(
-                    application=None,
-                    config_path=cfg_path,
-                    socket_path=sock_path,
-                    connect_ipc=False,
-                    use_layer_shell=False,
-                )
-                try:
-                    self.assertTrue(win.has_css_class("vinput-candidate-window"))
-                    self.assertTrue(win.has_css_class("vinput-dark"))
-                    self.assertFalse(win.badge_label.get_use_markup())
-                    self.assertFalse(win.preedit_label.get_use_markup())
-                    self.assertFalse(win.page_label.get_use_markup())
-                    for _btn, idx_lbl, txt_lbl in win._candidate_slots:
-                        self.assertFalse(idx_lbl.get_use_markup())
-                        self.assertFalse(txt_lbl.get_use_markup())
-
-                    win.apply_event(
-                        {
-                            "enabled": True,
-                            "active_engine": "zh-pinyin",
-                            "candidate": {
-                                "engine_id": "zh-pinyin",
-                                "preedit": "ni'hao & <ok>",
-                                "candidates": ["你好", "拟<好>&"],
-                                "selected": 1,
-                                "page": 0,
-                                "total_pages": 2,
-                            },
-                        }
-                    )
-                    self.assertTrue(win.get_visible())
-                    self.assertEqual(win.badge_label.get_label(), "ZH")
-                    self.assertEqual(win.preedit_label.get_label(), "ni'hao & <ok>")
-                    self.assertEqual(win.page_label.get_label(), "1 / 2")
-                    self.assertTrue(win._candidate_slots[0][0].get_visible())
-                    self.assertFalse(
-                        win._candidate_slots[0][0].has_css_class("selected")
-                    )
-                    self.assertTrue(win._candidate_slots[1][0].get_visible())
-                    self.assertTrue(
-                        win._candidate_slots[1][0].has_css_class("selected")
-                    )
-                    self.assertEqual(
-                        win._candidate_slots[1][2].get_label(), "拟<好>&"
-                    )
-                    self.assertFalse(win._candidate_slots[2][0].get_visible())
-
-                    self.assertEqual(win._candidate_clicks[1].get_button(), 1)
-                    win._candidate_clicks[1].emit("pressed", 1, 4.0, 4.0)
-                    self.assertTrue(cmd_received.wait(2.0))
-                    self.assertEqual(
-                        received_cmds,
-                        [{"cmd": "select_candidate", "index": 1}],
-                    )
-
-                    cmd_received.clear()
-                    win._candidate_slots[1][0].emit("clicked")
-                    self.assertFalse(cmd_received.wait(0.15))
-                    self.assertEqual(len(received_cmds), 1)
-
-                    burst = [
-                        {
-                            "enabled": True,
-                            "active_engine": "zh-pinyin",
-                            "candidate": {
-                                "engine_id": "zh-pinyin",
-                                "preedit": "n",
-                                "candidates": ["你"],
-                                "selected": 0,
-                                "page": 0,
-                                "total_pages": 1,
-                            },
-                        },
-                        {
-                            "enabled": True,
-                            "active_engine": "zh-pinyin",
-                            "candidate": {
-                                "engine_id": "zh-pinyin",
-                                "preedit": "ni",
-                                "candidates": ["你", "拟"],
-                                "selected": 0,
-                                "page": 0,
-                                "total_pages": 1,
-                            },
-                        },
-                    ]
-                    from gi.repository import GLib
-
-                    with (
-                        mock.patch.object(
-                            win._watcher,
-                            "drain_events",
-                            return_value=(burst, True),
-                        ),
-                        mock.patch.object(
-                            win, "apply_event", wraps=win.apply_event
-                        ) as mock_apply,
-                    ):
-                        self.assertTrue(win._on_ipc_io(0, GLib.IOCondition.IN))
-                        mock_apply.assert_called_once_with(burst[-1])
-                    self.assertEqual(win.preedit_label.get_label(), "ni")
-
-                    win.apply_event({"enabled": True, "active_engine": "vi-telex"})
-                    self.assertFalse(win.get_visible())
-
-                    config_store.save_gui_theme_atomic("light", prefs_path)
-                    win._apply_theme_from_prefs()
-                    self.assertTrue(win.has_css_class("vinput-light"))
-                    self.assertFalse(win.has_css_class("vinput-dark"))
-                finally:
-                    win.destroy()
-
-                fresh_cfg_path = Path(tmp) / "fresh_profile" / "config.toml"
-                self.assertFalse(fresh_cfg_path.parent.exists())
-                fresh_win = wayland_vinput_candidates.CandidateWindow(
-                    application=None,
-                    config_path=fresh_cfg_path,
-                    socket_path=sock_path,
-                    connect_ipc=False,
-                    use_layer_shell=False,
-                )
-                try:
-                    self.assertTrue(fresh_cfg_path.parent.is_dir())
-                    self.assertIsNotNone(fresh_win._prefs_monitor)
-                finally:
-                    fresh_win.destroy()
-
-                sig_target = (
-                    wayland_vinput_candidates.GLibUnix
-                    if wayland_vinput_candidates.GLibUnix is not None
-                    else GLib
-                )
-                sig_attr = (
-                    "signal_add"
-                    if wayland_vinput_candidates.GLibUnix is not None
-                    else "unix_signal_add"
-                )
-                with (
-                    mock.patch.object(
-                        wayland_vinput_candidates,
-                        "layer_shell_is_supported",
-                        return_value=False,
-                    ),
-                    mock.patch.object(sig_target, sig_attr),
-                    mock.patch.object(
-                        wayland_vinput_candidates,
-                        "CandidateApplication",
-                    ) as mock_app_cls,
-                ):
-                    mock_app_cls.return_value.run.return_value = 0
-                    rc = wayland_vinput_candidates.main(["--windowed"])
-                    self.assertEqual(rc, 0)
-                    mock_app_cls.assert_called_once()
-                    self.assertTrue(mock_app_cls.call_args.kwargs["windowed"])
-            finally:
-                style_manager.set_color_scheme(Adw.ColorScheme.DEFAULT)
-                stop_server.set()
-                thread.join(timeout=2.0)
-
+    @unittest.skipUnless(_has_gtk_display(), "requires active Wayland or X11 display")
     def test_gui_multi_engine_header_switcher_and_input_languages_toggles(self) -> None:
         import gi
 
@@ -2194,6 +1956,7 @@ class TestGuiCssAndWindow(unittest.TestCase):
                 stop_server.set()
                 thread.join(timeout=2.0)
 
+    @unittest.skipUnless(_has_gtk_display(), "requires active Wayland or X11 display")
     def test_p24_window_picker_sandbox_engine_custom_order_external_reload_and_zero_adw_warning(
         self,
     ) -> None:
@@ -2364,6 +2127,7 @@ class TestGuiCssAndWindow(unittest.TestCase):
         app._on_window_destroyed(fake_win)
         self.assertIsNone(app.window)
 
+    @unittest.skipUnless(_has_gtk_display(), "requires active Wayland or X11 display")
     def test_p24_background_subprocesses_do_not_block_main_thread(self) -> None:
         import ui_common
         import wayland_vinput_gui
@@ -2375,7 +2139,7 @@ class TestGuiCssAndWindow(unittest.TestCase):
             started = threading.Event()
             release = threading.Event()
 
-            def slow_windows() -> list[dict]:
+            def slow_windows(_socket_path: object = None) -> list[dict]:
                 started.set()
                 release.wait(2.0)
                 return [{"app_id": "kitty", "title": "Term", "is_focused": True}]
@@ -2417,6 +2181,7 @@ class TestGuiCssAndWindow(unittest.TestCase):
                     )
                 )
 
+    @unittest.skipUnless(_has_gtk_display(), "requires active Wayland or X11 display")
     def test_p24_audit_regressions_lifecycle_config_gen_and_async(self) -> None:
         import gi
 

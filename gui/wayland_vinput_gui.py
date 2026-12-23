@@ -2728,7 +2728,7 @@ class VinputWindow(Adw.ApplicationWindow):
         req_id = self._picker_req_id
 
         def _work() -> None:
-            windows = config_store.list_niri_windows()
+            windows = config_store.list_niri_windows(self.socket_path)
             GLib.idle_add(self._apply_window_picker_results, req_id, windows)
 
         self._spawn_read_task(_work)

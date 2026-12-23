@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use wayland_vinput::cli::{Command, exec_candidate_ui, launch_gui, parse_args, usage};
+use wayland_vinput::cli::{Command, launch_gui, parse_args, usage};
 use wayland_vinput::config::load_config;
 use wayland_vinput::engine::{BackspaceOutcome, TelexEngine, TextDiff};
 use wayland_vinput::engines::zh_pinyin::ZhPinyinEngine;
@@ -110,7 +110,6 @@ fn run(cmd: Command) -> Result<(), String> {
         Command::Reload { socket } => run_ipc_command(socket, &IpcCommand::ReloadConfig),
         Command::Tray { socket } => run_tray(socket.as_deref()).map_err(|err| err.to_string()),
         Command::Gui { socket } => launch_gui(socket.as_deref(), false),
-        Command::CandidateUi { socket } => exec_candidate_ui(socket.as_deref()),
         Command::Watch { socket } => {
             ignore_sigpipe();
             let sock = socket.unwrap_or_else(default_socket_path);
@@ -264,11 +263,7 @@ fn run_simulate_telex(keystrokes: &str, mut engine: TelexEngine) {
             continue;
         }
 
-        let diff = if ch.is_ascii_alphabetic() {
-            engine.feed_char(ch)
-        } else {
-            engine.feed_boundary(ch)
-        };
+        let diff = engine.feed_char(ch);
         apply_diff(&mut screen, &diff);
         println!(
             "key={:?} bs={} text={:?} -> {:?}",

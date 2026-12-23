@@ -263,6 +263,19 @@ pub struct UinputPassthrough {
     pressed_keys: KeyBitset,
 }
 
+fn map_uinput_open_error(err: io::Error) -> io::Error {
+    let hint = match err.kind() {
+        ErrorKind::NotFound => {
+            "/dev/uinput not found; load the kernel module with `sudo modprobe uinput`"
+        }
+        ErrorKind::PermissionDenied => {
+            "permission denied opening /dev/uinput; install packaging/99-wayland-vinput.rules and add your user to the `input` group"
+        }
+        _ => "failed to initialize /dev/uinput virtual keyboard passthrough",
+    };
+    io::Error::new(err.kind(), format!("{hint}: {err}"))
+}
+
 impl UinputPassthrough {
     pub fn create() -> io::Result<Self> {
         let mut keys = AttributeSet::<KeyCode>::new();
@@ -275,11 +288,13 @@ impl UinputPassthrough {
             }
         }
 
-        let device = VirtualDevice::builder()?
+        let device = VirtualDevice::builder()
+            .map_err(map_uinput_open_error)?
             .name(VIRTUAL_DEVICE_NAME)
             .input_id(InputId::new(BusType::BUS_VIRTUAL, 0x5654, 0x0001, 1))
             .with_keys(&keys)?
-            .build()?;
+            .build()
+            .map_err(map_uinput_open_error)?;
 
         Ok(Self {
             device,

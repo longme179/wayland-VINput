@@ -1,7 +1,7 @@
 [Unit]
-Description=EVKey-grade Vietnamese Telex input daemon for Wayland (Niri)
+Description=Standalone Vietnamese and Chinese input daemon for Wayland (wlroots)
 PartOf=graphical-session.target
-After=graphical-session.target niri.service
+After=graphical-session.target
 Wants=graphical-session.target
 
 [Service]

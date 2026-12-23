@@ -341,6 +341,25 @@ impl WindowContext {
         self.overview_open
     }
 
+    pub fn list_windows(&self) -> Vec<NiriWindow> {
+        let mut out: Vec<NiriWindow> = self
+            .windows
+            .iter()
+            .map(|(&id, state)| NiriWindow {
+                id,
+                app_id: state.app_id.clone(),
+                is_focused: self.focused == Some(id),
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            b.is_focused
+                .cmp(&a.is_focused)
+                .then_with(|| a.app_id.cmp(&b.app_id))
+                .then_with(|| a.id.0.cmp(&b.id.0))
+        });
+        out
+    }
+
     pub fn cycle_active_engine(&mut self) -> Option<&str> {
         if self.overview_open {
             return None;

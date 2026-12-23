@@ -1,4 +1,3 @@
-use std::env;
 use std::io::{self, ErrorKind};
 use std::mem::{size_of, zeroed};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
@@ -9,17 +8,18 @@ use std::time::{Duration, Instant};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
 
+use crate::compositor::CompositorBackend;
 use crate::config::{
     BrowserSafeStrategy, DaemonConfig, default_config_path, load_config, update_config_atomic,
 };
-use crate::context::{NiriEvent, NiriIpc, WindowContext};
+use crate::context::{NiriEvent, WindowContext};
 use crate::engines::EngineRegistry;
 use crate::hotkey::{HotkeyOutcome, HotkeyTracker, MODIFIER_CANCEL_KEY, ToggleHotkey};
 use crate::injector::{DeliveryDispatcher, PhysicalModState};
 use crate::input::{DeviceManager, RawKeyEvent, UinputPassthrough, install_panic_ungrab_hook};
 use crate::ipc::{
-    ClientCommand, IpcCommand, IpcErrorReply, IpcServer, IpcStateEvent, default_socket_path,
-    ignore_sigpipe,
+    ClientCommand, IpcCommand, IpcErrorReply, IpcServer, IpcStateEvent, IpcWindowInfo,
+    IpcWindowsReply, default_socket_path, ignore_sigpipe,
 };
 use crate::router::{InputRouter, OutputOp};
 use crate::types::InputMode;
@@ -746,6 +746,23 @@ pub fn handle_ipc_command(
                 send_ipc_state(ctx.ipc_server, client_id, ctx.last_ipc_state);
             }
         }
+        Ok(IpcCommand::ListWindows) => {
+            let reply = IpcWindowsReply {
+                windows: ctx
+                    .context
+                    .list_windows()
+                    .into_iter()
+                    .map(|win| IpcWindowInfo {
+                        id: win.id.0,
+                        app_id: win.app_id,
+                        is_focused: win.is_focused,
+                    })
+                    .collect(),
+            };
+            if let Ok(json) = serde_json::to_string(&reply) {
+                ctx.ipc_server.send_to(client_id, &json);
+            }
+        }
         Err(msg) => {
             send_ipc_error(ctx.ipc_server, client_id, msg);
         }
@@ -881,34 +898,38 @@ fn dispatch_output_ops(
     Ok(summary.unsupported_char)
 }
 
+struct DisconnectFlushCtx<'a> {
+    hotkeys: &'a mut HotkeyTracker,
+    router: &'a mut InputRouter,
+    ops_buf: &'a mut Vec<OutputOp>,
+    uinput: &'a mut UinputPassthrough,
+    dispatcher: &'a mut DeliveryDispatcher,
+    browser_safe_strategy: BrowserSafeStrategy,
+    stats: &'a mut DaemonStats,
+}
+
 fn flush_disconnected_keys(
     disconnected_keys: &mut Vec<u16>,
-    hotkeys: &mut HotkeyTracker,
-    router: &mut InputRouter,
-    ops_buf: &mut Vec<OutputOp>,
-    uinput: &mut UinputPassthrough,
-    dispatcher: &mut DeliveryDispatcher,
-    browser_safe_strategy: BrowserSafeStrategy,
-    stats: &mut DaemonStats,
+    ctx: &mut DisconnectFlushCtx<'_>,
 ) -> io::Result<()> {
     if disconnected_keys.is_empty() {
         return Ok(());
     }
-    ops_buf.clear();
-    release_disconnected_keys(disconnected_keys, hotkeys, router, ops_buf);
-    let phys_mods = PhysicalModState::new(hotkeys.modifiers(), router.caps_lock());
+    ctx.ops_buf.clear();
+    release_disconnected_keys(disconnected_keys, ctx.hotkeys, ctx.router, ctx.ops_buf);
+    let phys_mods = PhysicalModState::new(ctx.hotkeys.modifiers(), ctx.router.caps_lock());
     let _ = dispatch_output_ops(
-        ops_buf,
-        uinput,
-        dispatcher,
-        browser_safe_strategy,
+        ctx.ops_buf,
+        ctx.uinput,
+        ctx.dispatcher,
+        ctx.browser_safe_strategy,
         phys_mods,
-        stats,
+        ctx.stats,
     )?;
     for code in disconnected_keys.drain(..) {
-        if uinput.release_key_if_pressed(code)? {
-            dispatcher.on_uinput_key();
-            stats.uinput_events += 1;
+        if ctx.uinput.release_key_if_pressed(code)? {
+            ctx.dispatcher.on_uinput_key();
+            ctx.stats.uinput_events += 1;
         }
     }
     Ok(())
@@ -947,15 +968,25 @@ pub fn run_daemon(
     .map_err(|err| io::Error::other(err.to_string()))?;
     let signal_fd = SignalFd::new()?;
 
-    let niri_enabled = env::var_os("NIRI_SOCKET").is_some_and(|v| !v.is_empty());
-    let mut niri_ipc = match NiriIpc::connect_from_env() {
+    let compositor_enabled = CompositorBackend::has_configured_env();
+    let mut compositor_ipc = match CompositorBackend::connect_from_env() {
         Ok(ipc) => ipc,
         Err(err) => {
-            eprintln!("warning: failed to connect to NIRI_SOCKET ({err}); will retry");
+            eprintln!("warning: failed to connect to compositor IPC ({err}); will retry");
             None
         }
     };
-    let mut next_niri_retry = if niri_enabled && niri_ipc.is_none() {
+    if let Some(ipc) = compositor_ipc.as_mut()
+        && ipc.has_pending_events()
+    {
+        let mut initial_events = Vec::new();
+        if let Ok(true) = ipc.drain_events(&mut initial_events) {
+            for ev in initial_events {
+                context.apply_event(ev);
+            }
+        }
+    }
+    let mut next_compositor_retry = if compositor_enabled && compositor_ipc.is_none() {
         Some(Instant::now() + NIRI_RECONNECT_INTERVAL)
     } else {
         None
@@ -966,17 +997,17 @@ pub fn run_daemon(
         router.candidate_state(context.active_engine()),
     );
 
+    let compositor_label = compositor_ipc
+        .as_ref()
+        .map(|ipc| ipc.kind().to_string())
+        .unwrap_or_else(|| "none".to_string());
     eprintln!(
-        "daemon active: {} keyboard(s) {:?}, {} pointer(s) {:?}, niri={}, socket={}, vk_upload={}us, mode={:?}, hotkey={} (emergency ungrab: Ctrl+Alt+Shift+Escape)",
+        "daemon active: {} keyboard(s) {:?}, {} pointer(s) {:?}, compositor={}, socket={}, vk_upload={}us, mode={:?}, hotkey={} (emergency ungrab: Ctrl+Alt+Shift+Escape)",
         devices.keyboard_count(),
         devices.keyboard_names(),
         devices.pointer_count(),
         devices.pointer_names(),
-        if niri_ipc.is_some() {
-            "connected"
-        } else {
-            "offline"
-        },
+        compositor_label,
         ipc_server.path().display(),
         upload_dur.as_micros(),
         context.active_mode(),
@@ -1016,18 +1047,33 @@ pub fn run_daemon(
             &mut pending_candidate_flush,
             now,
         );
-        if niri_ipc.is_none() && next_niri_retry.is_some_and(|at| now >= at) {
-            match NiriIpc::connect_from_env() {
-                Ok(Some(ipc)) => {
-                    niri_ipc = Some(ipc);
-                    next_niri_retry = None;
-                    eprintln!("niri IPC reconnected");
+        if compositor_ipc.is_none() && next_compositor_retry.is_some_and(|at| now >= at) {
+            match CompositorBackend::connect_from_env() {
+                Ok(Some(mut ipc)) => {
+                    let kind = ipc.kind();
+                    if ipc.has_pending_events() {
+                        niri_events.clear();
+                        if let Ok(true) = ipc.drain_events(&mut niri_events) {
+                            for ev in niri_events.drain(..) {
+                                context.apply_event(ev);
+                            }
+                            sync_ipc_state(
+                                &mut ipc_server,
+                                &context,
+                                &router,
+                                &mut last_ipc_state,
+                            );
+                        }
+                    }
+                    compositor_ipc = Some(ipc);
+                    next_compositor_retry = None;
+                    eprintln!("compositor IPC ({kind}) reconnected");
                 }
                 Ok(None) => {
-                    next_niri_retry = None;
+                    next_compositor_retry = None;
                 }
                 Err(_) => {
-                    next_niri_retry = Some(now + NIRI_RECONNECT_INTERVAL);
+                    next_compositor_retry = Some(now + NIRI_RECONNECT_INTERVAL);
                 }
             }
         }
@@ -1036,7 +1082,7 @@ pub fn run_daemon(
             Instant::now(),
             &[
                 deadline,
-                next_niri_retry,
+                next_compositor_retry,
                 hotkey_capture.map(HotkeyCaptureLease::expires_at),
                 pending_candidate_flush,
             ],
@@ -1048,15 +1094,15 @@ pub fn run_daemon(
         let signal_ready;
         let hotplug_ready;
         let ipc_accept_ready;
-        let niri_ready;
-        let niri_dead;
+        let compositor_ready;
+        let compositor_dead;
 
         {
             let kb_fds: Vec<BorrowedFd<'_>> = devices.keyboard_fds().collect();
             let ptr_fds: Vec<BorrowedFd<'_>> = devices.pointer_fds().collect();
             let ipc_client_fds: Vec<BorrowedFd<'_>> = ipc_server.client_fds().collect();
-            let has_niri = niri_ipc.is_some();
-            let kb_start = if has_niri { 4 } else { 3 };
+            let has_compositor = compositor_ipc.is_some();
+            let kb_start = if has_compositor { 4 } else { 3 };
             let ptr_start = kb_start + kb_fds.len();
             let ipc_client_start = ptr_start + ptr_fds.len();
 
@@ -1067,7 +1113,7 @@ pub fn run_daemon(
                 ipc_server.listener_fd(),
                 PollFlags::IN,
             ));
-            if let Some(ipc) = niri_ipc.as_ref() {
+            if let Some(ipc) = compositor_ipc.as_ref() {
                 poll_fds.push(PollFd::new(ipc, PollFlags::IN));
             }
             for &fd in &kb_fds {
@@ -1093,13 +1139,13 @@ pub fn run_daemon(
             signal_ready = poll_fds[0].revents().contains(PollFlags::IN);
             hotplug_ready = poll_fds[1].revents().contains(PollFlags::IN);
             ipc_accept_ready = poll_fds[2].revents().contains(PollFlags::IN);
-            if has_niri {
+            if has_compositor {
                 let revents = poll_fds[3].revents();
-                niri_ready = revents.intersects(active_flags);
-                niri_dead = revents.intersects(dead_flags);
+                compositor_ready = revents.intersects(active_flags);
+                compositor_dead = revents.intersects(dead_flags);
             } else {
-                niri_ready = false;
-                niri_dead = false;
+                compositor_ready = false;
+                compositor_dead = false;
             }
 
             for (offset, pfd) in poll_fds[kb_start..ptr_start].iter().enumerate() {
@@ -1180,22 +1226,22 @@ pub fn run_daemon(
             }
         }
 
-        if niri_ready {
+        if compositor_ready {
             niri_events.clear();
-            let mut drop_niri = false;
-            if let Some(ipc) = niri_ipc.as_mut() {
+            let mut drop_compositor = false;
+            if let Some(ipc) = compositor_ipc.as_mut() {
                 match ipc.drain_events(&mut niri_events) {
                     Ok(true) => {
-                        if niri_dead {
-                            drop_niri = true;
+                        if compositor_dead {
+                            drop_compositor = true;
                         }
                     }
                     Ok(false) => {
-                        drop_niri = true;
+                        drop_compositor = true;
                     }
                     Err(err) => {
-                        eprintln!("warning: niri IPC read failed ({err}); reconnecting");
-                        drop_niri = true;
+                        eprintln!("warning: compositor IPC read failed ({err}); reconnecting");
+                        drop_compositor = true;
                     }
                 }
             }
@@ -1216,10 +1262,10 @@ pub fn run_daemon(
             }
             sync_ipc_state(&mut ipc_server, &context, &router, &mut last_ipc_state);
 
-            if drop_niri {
-                niri_ipc = None;
-                if niri_enabled {
-                    next_niri_retry = Some(Instant::now() + NIRI_RECONNECT_INTERVAL);
+            if drop_compositor {
+                compositor_ipc = None;
+                if compositor_enabled {
+                    next_compositor_retry = Some(Instant::now() + NIRI_RECONNECT_INTERVAL);
                 }
             }
         }
@@ -1355,13 +1401,15 @@ pub fn run_daemon(
 
             if let Err(err) = flush_disconnected_keys(
                 &mut disconnected_keys,
-                &mut hotkeys,
-                &mut router,
-                &mut ops_buf,
-                &mut uinput,
-                &mut dispatcher,
-                context.browser_safe_strategy(),
-                &mut stats,
+                &mut DisconnectFlushCtx {
+                    hotkeys: &mut hotkeys,
+                    router: &mut router,
+                    ops_buf: &mut ops_buf,
+                    uinput: &mut uinput,
+                    dispatcher: &mut dispatcher,
+                    browser_safe_strategy: context.browser_safe_strategy(),
+                    stats: &mut stats,
+                },
             ) {
                 loop_err = Some(err);
                 break 'event_loop;
@@ -1406,13 +1454,15 @@ pub fn run_daemon(
                     }
                     if let Err(err) = flush_disconnected_keys(
                         &mut disconnected_keys,
-                        &mut hotkeys,
-                        &mut router,
-                        &mut ops_buf,
-                        &mut uinput,
-                        &mut dispatcher,
-                        context.browser_safe_strategy(),
-                        &mut stats,
+                        &mut DisconnectFlushCtx {
+                            hotkeys: &mut hotkeys,
+                            router: &mut router,
+                            ops_buf: &mut ops_buf,
+                            uinput: &mut uinput,
+                            dispatcher: &mut dispatcher,
+                            browser_safe_strategy: context.browser_safe_strategy(),
+                            stats: &mut stats,
+                        },
                     ) {
                         loop_err = Some(err);
                         break 'event_loop;

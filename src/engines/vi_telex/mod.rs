@@ -46,6 +46,10 @@ impl UndoStack {
         self.entries.pop_back()
     }
 
+    pub fn back(&self) -> Option<&CommittedWord> {
+        self.entries.back()
+    }
+
     pub fn clear(&mut self) {
         self.entries.clear();
     }
@@ -149,8 +153,28 @@ impl TelexEngine {
     }
 
     pub fn feed_char(&mut self, ch: char) -> TextDiff {
+        if is_token_taint_char(ch) {
+            let old = self.active.rendered().to_string();
+            self.active.push_taint_char(ch);
+            return compute_minimal_diff(&old, self.active.rendered());
+        }
         if !ch.is_ascii_alphabetic() {
             return self.feed_boundary(ch);
+        }
+
+        if self.active.is_empty()
+            && self
+                .undo_stack
+                .back()
+                .is_some_and(|last| last.separator == '\'')
+            && let Some(prev) = self.undo_stack.pop()
+        {
+            let mut old = prev.buffer.rendered().to_string();
+            old.push('\'');
+            self.active = prev.buffer;
+            self.active.push_taint_char('\'');
+            self.active.push_taint_char(ch);
+            return compute_minimal_diff(&old, self.active.rendered());
         }
 
         let old = self.active.rendered().to_string();
@@ -163,7 +187,15 @@ impl TelexEngine {
                 validator::is_valid_vi_prefix(self.active.rendered())
             };
             if !valid_prefix {
-                self.active.force_restore_raw();
+                if !self.active.has_tone_undo()
+                    || self
+                        .active
+                        .should_restore_double_tone_raw(self.restore_double_tone_undo)
+                {
+                    self.active.force_restore_raw();
+                } else {
+                    self.active.lock_without_restoring_raw();
+                }
             }
         }
 
@@ -192,11 +224,19 @@ impl TelexEngine {
             return diff;
         }
 
-        let keep_undo = self.active.has_explicit_undo() && self.active.rendered().is_ascii();
-        if !self.active.is_raw_locked()
-            && !keep_undo
-            && self.active.rendered() != self.active.raw()
-            && !validator::is_valid_syllable(self.active.rendered())
+        let restore_double_tone = self
+            .active
+            .should_restore_double_tone_raw(self.restore_double_tone_undo);
+        let keep_undo = self.active.has_explicit_undo()
+            && self.active.rendered().is_ascii()
+            && !restore_double_tone;
+        let valid_vi = is_standalone_vi_letter(self.active.rendered())
+            || validator::is_valid_syllable(self.active.rendered());
+        if restore_double_tone
+            || (!self.active.is_raw_locked()
+                && !keep_undo
+                && self.active.rendered() != self.active.raw()
+                && !valid_vi)
         {
             self.active.force_restore_raw();
         }
@@ -250,11 +290,19 @@ impl TelexEngine {
         }
 
         let old = self.active.rendered().to_string();
-        let keep_undo = self.active.has_explicit_undo() && self.active.rendered().is_ascii();
-        if !self.active.is_raw_locked()
-            && !keep_undo
-            && self.active.rendered() != self.active.raw()
-            && !validator::is_valid_syllable(self.active.rendered())
+        let restore_double_tone = self
+            .active
+            .should_restore_double_tone_raw(self.restore_double_tone_undo);
+        let keep_undo = self.active.has_explicit_undo()
+            && self.active.rendered().is_ascii()
+            && !restore_double_tone;
+        let valid_vi = is_standalone_vi_letter(self.active.rendered())
+            || validator::is_valid_syllable(self.active.rendered());
+        if restore_double_tone
+            || (!self.active.is_raw_locked()
+                && !keep_undo
+                && self.active.rendered() != self.active.raw()
+                && !valid_vi)
         {
             self.active.force_restore_raw();
         }
@@ -281,7 +329,7 @@ impl InputEngine for TelexEngine {
     fn handle_key(&mut self, key: EngineKey) -> EngineAction {
         match key {
             EngineKey::Char(ch) => {
-                if ch.is_ascii_alphabetic() {
+                if ch.is_ascii_alphabetic() || is_token_taint_char(ch) {
                     EngineAction::EmitDiff(self.feed_char(ch))
                 } else if self.is_composing() {
                     EngineAction::EmitDiff(self.feed_boundary(ch))
@@ -357,6 +405,14 @@ impl InputEngine for TelexEngine {
         self.macros = config.macro_table();
         self.restore_double_tone_undo = config.restore_double_tone_undo;
     }
+}
+
+fn is_standalone_vi_letter(word: &str) -> bool {
+    matches!(word, "â" | "Â" | "ă" | "Ă" | "đ" | "Đ")
+}
+
+fn is_token_taint_char(ch: char) -> bool {
+    ch.is_ascii_digit() || ch == '_'
 }
 
 fn is_pop_last_char(old: &str, new: &str) -> bool {
