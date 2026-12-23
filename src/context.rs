@@ -9,6 +9,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::config::{BrowserSafeStrategy, DaemonConfig};
+use crate::engines::EngineRegistry;
 use crate::hotkey::ToggleHotkey;
 use crate::types::{AppProfile, InputMode, WindowId};
 
@@ -128,7 +129,30 @@ pub fn parse_niri_line(line: &str) -> Option<NiriEvent> {
 struct WindowState {
     app_id: String,
     profile: AppProfile,
-    mode: InputMode,
+    active_engine: Option<String>,
+}
+
+fn default_engine_for_profile(config: &DaemonConfig, profile: AppProfile) -> Option<String> {
+    match profile {
+        AppProfile::AutoEn => None,
+        AppProfile::StandardVi | AppProfile::BrowserSafe => {
+            config.default_enabled_engine().map(str::to_string)
+        }
+    }
+}
+
+fn next_cycled_engine(current: Option<&str>, enabled: &[String]) -> Option<String> {
+    if enabled.is_empty() {
+        return None;
+    }
+    match current {
+        None => Some(enabled[0].clone()),
+        Some(active) => match enabled.iter().position(|id| id == active) {
+            Some(idx) if idx + 1 < enabled.len() => Some(enabled[idx + 1].clone()),
+            Some(_) => None,
+            None => Some(enabled[0].clone()),
+        },
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -136,25 +160,25 @@ pub struct WindowContext {
     config: DaemonConfig,
     windows: HashMap<WindowId, WindowState>,
     focused: Option<WindowId>,
-    fallback_mode: InputMode,
+    fallback_engine: Option<String>,
     overview_open: bool,
 }
 
 impl WindowContext {
     pub fn new(config: DaemonConfig) -> Self {
-        let fallback_mode = config.default_profile.default_mode();
+        let fallback_engine = default_engine_for_profile(&config, config.default_profile);
         Self {
             config,
             windows: HashMap::new(),
             focused: None,
-            fallback_mode,
+            fallback_engine,
             overview_open: false,
         }
     }
 
     pub fn apply_event(&mut self, event: NiriEvent) -> ContextDelta {
         let prev_focused = self.focused;
-        let prev_mode = self.active_mode();
+        let prev_engine = self.active_engine().map(str::to_string);
         let mut overview_opened = false;
 
         match event {
@@ -164,9 +188,11 @@ impl WindowContext {
 
                 for win in windows {
                     let profile = self.config.profile_for_app(&win.app_id);
-                    let mode = match self.windows.get(&win.id) {
-                        Some(existing) if existing.app_id == win.app_id => existing.mode,
-                        _ => profile.default_mode(),
+                    let active_engine = match self.windows.get(&win.id) {
+                        Some(existing) if existing.app_id == win.app_id => {
+                            existing.active_engine.clone()
+                        }
+                        _ => default_engine_for_profile(&self.config, profile),
                     };
                     if win.is_focused {
                         next_focused = Some(win.id);
@@ -176,7 +202,7 @@ impl WindowContext {
                         WindowState {
                             app_id: win.app_id,
                             profile,
-                            mode,
+                            active_engine,
                         },
                     );
                 }
@@ -186,9 +212,11 @@ impl WindowContext {
             }
             NiriEvent::WindowOpenedOrChanged(win) => {
                 let profile = self.config.profile_for_app(&win.app_id);
-                let mode = match self.windows.get(&win.id) {
-                    Some(existing) if existing.app_id == win.app_id => existing.mode,
-                    _ => profile.default_mode(),
+                let active_engine = match self.windows.get(&win.id) {
+                    Some(existing) if existing.app_id == win.app_id => {
+                        existing.active_engine.clone()
+                    }
+                    _ => default_engine_for_profile(&self.config, profile),
                 };
                 if win.is_focused {
                     self.focused = Some(win.id);
@@ -200,7 +228,7 @@ impl WindowContext {
                     WindowState {
                         app_id: win.app_id,
                         profile,
-                        mode,
+                        active_engine,
                     },
                 );
             }
@@ -222,18 +250,30 @@ impl WindowContext {
 
         ContextDelta {
             focus_changed: self.focused != prev_focused || overview_opened,
-            mode_changed: self.active_mode() != prev_mode,
+            mode_changed: self.active_engine() != prev_engine.as_deref(),
         }
     }
 
-    pub fn active_mode(&self) -> InputMode {
+    pub fn active_engine(&self) -> Option<&str> {
         if self.overview_open {
-            return InputMode::English;
+            return None;
         }
         self.focused
             .and_then(|id| self.windows.get(&id))
-            .map(|state| state.mode)
-            .unwrap_or(self.fallback_mode)
+            .map(|state| state.active_engine.as_deref())
+            .unwrap_or(self.fallback_engine.as_deref())
+    }
+
+    pub fn enabled_engines(&self) -> &[String] {
+        &self.config.enabled_engines
+    }
+
+    pub fn active_mode(&self) -> InputMode {
+        if self.active_engine().is_some() {
+            InputMode::Vietnamese
+        } else {
+            InputMode::English
+        }
     }
 
     pub fn active_profile(&self) -> AppProfile {
@@ -254,27 +294,84 @@ impl WindowContext {
         self.focused
     }
 
-    pub fn toggle_active_mode(&mut self) -> InputMode {
+    pub fn cycle_active_engine(&mut self) -> Option<&str> {
+        let enabled = &self.config.enabled_engines;
         if let Some(state) = self.focused.and_then(|id| self.windows.get_mut(&id)) {
-            state.mode = state.mode.toggle();
-            state.mode
+            state.active_engine = next_cycled_engine(state.active_engine.as_deref(), enabled);
+            state.active_engine.as_deref()
         } else {
-            self.fallback_mode = self.fallback_mode.toggle();
-            self.fallback_mode
+            self.fallback_engine = next_cycled_engine(self.fallback_engine.as_deref(), enabled);
+            self.fallback_engine.as_deref()
         }
     }
 
-    pub fn set_active_mode(&mut self, mode: InputMode) -> bool {
-        let target = if let Some(state) = self.focused.and_then(|id| self.windows.get_mut(&id)) {
-            &mut state.mode
-        } else {
-            &mut self.fallback_mode
+    pub fn set_active_engine(&mut self, engine: Option<&str>) -> Result<bool, String> {
+        let desired = match engine {
+            None => None,
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if !EngineRegistry::is_known_engine(trimmed) {
+                    return Err(format!("unknown input engine '{trimmed}'"));
+                }
+                if !self.config.enabled_engines.iter().any(|id| id == trimmed) {
+                    return Err(format!("input engine '{trimmed}' is not enabled"));
+                }
+                Some(trimmed.to_string())
+            }
         };
-        if *target == mode {
-            false
+
+        let target = if let Some(state) = self.focused.and_then(|id| self.windows.get_mut(&id)) {
+            &mut state.active_engine
         } else {
-            *target = mode;
-            true
+            &mut self.fallback_engine
+        };
+
+        if *target == desired {
+            Ok(false)
+        } else {
+            *target = desired;
+            Ok(true)
+        }
+    }
+
+    pub fn set_normalized_enabled_engines(&mut self, normalized: Vec<String>) -> bool {
+        if self.config.enabled_engines == normalized {
+            return false;
+        }
+        self.config.enabled_engines = normalized;
+        self.prune_disabled_active_engines();
+        true
+    }
+
+    pub fn set_enabled_engines(&mut self, engines: Vec<String>) -> Result<bool, String> {
+        let normalized = EngineRegistry::normalize_enabled_engines(&engines)?;
+        Ok(self.set_normalized_enabled_engines(normalized))
+    }
+
+    pub fn set_active_mode(&mut self, mode: InputMode) -> bool {
+        let default_engine = self.config.default_enabled_engine().map(str::to_string);
+        let target = if let Some(state) = self.focused.and_then(|id| self.windows.get_mut(&id)) {
+            &mut state.active_engine
+        } else {
+            &mut self.fallback_engine
+        };
+        match mode {
+            InputMode::English => {
+                if target.is_none() {
+                    false
+                } else {
+                    *target = None;
+                    true
+                }
+            }
+            InputMode::Vietnamese => {
+                if target.is_some() {
+                    false
+                } else {
+                    *target = default_engine;
+                    target.is_some()
+                }
+            }
         }
     }
 
@@ -300,15 +397,15 @@ impl WindowContext {
             return false;
         }
         let prev_profile = self.active_profile();
-        let prev_mode = self.active_mode();
+        let prev_engine = self.active_engine().map(str::to_string);
         for state in self.windows.values_mut() {
             let new_profile = self.config.profile_for_app(&state.app_id);
             if new_profile != state.profile {
                 state.profile = new_profile;
-                state.mode = new_profile.default_mode();
+                state.active_engine = default_engine_for_profile(&self.config, new_profile);
             }
         }
-        self.active_profile() != prev_profile || self.active_mode() != prev_mode
+        self.active_profile() != prev_profile || self.active_engine() != prev_engine.as_deref()
     }
 
     pub fn set_restore_double_tone_undo(&mut self, enabled: bool) -> bool {
@@ -333,13 +430,35 @@ impl WindowContext {
         let prev_default = self.config.default_profile;
         self.config = config;
         if self.config.default_profile != prev_default {
-            self.fallback_mode = self.config.default_profile.default_mode();
+            self.fallback_engine =
+                default_engine_for_profile(&self.config, self.config.default_profile);
         }
         for state in self.windows.values_mut() {
             let new_profile = self.config.profile_for_app(&state.app_id);
             if new_profile != state.profile {
                 state.profile = new_profile;
-                state.mode = new_profile.default_mode();
+                state.active_engine = default_engine_for_profile(&self.config, new_profile);
+            }
+        }
+        self.prune_disabled_active_engines();
+    }
+
+    fn prune_disabled_active_engines(&mut self) {
+        let is_enabled = |id: &str| self.config.enabled_engines.iter().any(|e| e == id);
+        if self
+            .fallback_engine
+            .as_deref()
+            .is_some_and(|id| !is_enabled(id))
+        {
+            self.fallback_engine = None;
+        }
+        for state in self.windows.values_mut() {
+            if state
+                .active_engine
+                .as_deref()
+                .is_some_and(|id| !is_enabled(id))
+            {
+                state.active_engine = None;
             }
         }
     }

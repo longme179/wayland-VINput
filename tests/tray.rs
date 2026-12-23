@@ -15,6 +15,7 @@ use ksni::{Category, Tray};
 use rustix::event::{EventfdFlags, eventfd};
 use wayland_vinput::cli::{Command, launch_gui, parse_args, resolve_gui_script};
 use wayland_vinput::config::BrowserSafeStrategy;
+use wayland_vinput::engines::ENGINE_VI_TELEX;
 use wayland_vinput::ipc::{IpcCommand, IpcServer, IpcStateEvent};
 use wayland_vinput::tray::{BadgeKind, TrayState, render_badge_icon, watch_ipc_until_stopped};
 use wayland_vinput::types::AppProfile;
@@ -55,6 +56,9 @@ fn sample_state_with_hotkey(
         restore_double_tone_undo,
         browser_safe_strategy: BrowserSafeStrategy::SpaceBackspace,
         toggle_hotkey: toggle_hotkey.to_string(),
+        active_engine: enabled.then(|| ENGINE_VI_TELEX.to_string()),
+        enabled_engines: vec![ENGINE_VI_TELEX.to_string()],
+        candidate: None,
     }
 }
 

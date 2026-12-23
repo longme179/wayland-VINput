@@ -16,6 +16,7 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use wayland_vinput::cli::{Command, parse_args};
 use wayland_vinput::config::{BrowserSafeStrategy, DaemonConfig, load_config, parse_config_str};
 use wayland_vinput::context::{NiriEvent, NiriWindow, WindowContext};
+use wayland_vinput::engines::{CandidateState, ENGINE_VI_TELEX};
 use wayland_vinput::hotkey::{HotkeyTracker, ToggleHotkey};
 use wayland_vinput::injector::keymap::lookup_char;
 use wayland_vinput::ipc::{
@@ -24,7 +25,7 @@ use wayland_vinput::ipc::{
 use wayland_vinput::loop_runner::{
     DaemonStats, HotkeyCaptureLease, IpcCommandCtx, handle_ipc_command, reconcile_hotkey_capture,
 };
-use wayland_vinput::router::InputRouter;
+use wayland_vinput::router::{InputRouter, OutputOp};
 use wayland_vinput::types::{AppProfile, ModifierMask, WindowId};
 
 static UNIQUE_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -61,6 +62,45 @@ fn wait_for_client_fds(server: &mut IpcServer, initial: &IpcStateEvent, expected
         "expected {expected} accepted client(s), got {}",
         server.client_fds().count()
     );
+}
+
+fn type_router_ascii(router: &mut InputRouter, text: &str) -> String {
+    let mut ops = Vec::new();
+    let mut screen = String::new();
+    for ch in text.chars() {
+        let code = lookup_char(ch)
+            .unwrap_or_else(|| panic!("no evdev mapping for {ch:?}"))
+            .evdev_code;
+        let start = ops.len();
+        router.handle_key_for_engine(
+            code,
+            1,
+            ModifierMask::NONE,
+            Some(ENGINE_VI_TELEX),
+            AppProfile::StandardVi,
+            &mut ops,
+        );
+        router.handle_key_for_engine(
+            code,
+            0,
+            ModifierMask::NONE,
+            Some(ENGINE_VI_TELEX),
+            AppProfile::StandardVi,
+            &mut ops,
+        );
+        for op in &ops[start..] {
+            if let OutputOp::VkDiff {
+                backspaces, text, ..
+            } = op
+            {
+                for _ in 0..*backspaces {
+                    screen.pop();
+                }
+                screen.push_str(text);
+            }
+        }
+    }
+    screen
 }
 
 #[test]
@@ -137,6 +177,9 @@ fn snapshot_on_connect_broadcast_and_broken_pipe_isolation() {
             restore_double_tone_undo: false,
             browser_safe_strategy: BrowserSafeStrategy::SpaceBackspace,
             toggle_hotkey: "ctrl+shift".to_string(),
+            active_engine: Some(ENGINE_VI_TELEX.to_string()),
+            enabled_engines: vec![ENGINE_VI_TELEX.to_string()],
+            candidate: None,
         }
     );
 
@@ -158,7 +201,7 @@ fn snapshot_on_connect_broadcast_and_broken_pipe_isolation() {
     drop(r1);
     thread::sleep(Duration::from_millis(15));
 
-    ctx.toggle_active_mode();
+    assert_eq!(ctx.cycle_active_engine(), None);
     let state2 = IpcStateEvent::from_context(&ctx);
     assert!(!state2.enabled);
     server.broadcast(&state2);
@@ -213,18 +256,18 @@ fn drain_client_commands_parses_all_variants_and_handles_malformed_and_oversized
 
     client
         .write_all(
-            b"gle\"}\n{\"cmd\":\"set_enabled\",\"enabled\":false}\n{\"cmd\":\"set_enabled\",\"enabled\":true}\n{\"cmd\":\"get_state\"}\n{\"cmd\":\"reload_config\"}\n{\"cmd\":\"set_app_profile\",\"app_id\":\"helium\",\"profile\":\"standard-vi\",\"persist\":true}\n{\"cmd\":\"set_app_profile\",\"app_id\":\"kitty\",\"profile\":\"browser-safe\"}\n{\"cmd\":\"set_restore_double_tone_undo\",\"enabled\":true,\"persist\":true}\n{\"cmd\":\"set_restore_double_tone_undo\",\"enabled\":false}\n{\"cmd\":\"set_toggle_hotkey\",\"hotkey\":\"alt+z\",\"persist\":true}\n{\"cmd\":\"set_toggle_hotkey\",\"hotkey\":\"ctrl+space\"}\n{\"cmd\":\"set_hotkey_capture\",\"active\":true}\n{\"cmd\":\"set_hotkey_capture\",\"active\":false}\n{\"cmd\":\"bogus\"}\nnot-json\n\n",
+            b"gle\"}\n{\"cmd\":\"set_enabled\",\"enabled\":false}\n{\"cmd\":\"set_enabled\",\"enabled\":true}\n{\"cmd\":\"get_state\"}\n{\"cmd\":\"reload_config\"}\n{\"cmd\":\"set_app_profile\",\"app_id\":\"helium\",\"profile\":\"standard-vi\",\"persist\":true}\n{\"cmd\":\"set_app_profile\",\"app_id\":\"kitty\",\"profile\":\"browser-safe\"}\n{\"cmd\":\"set_restore_double_tone_undo\",\"enabled\":true,\"persist\":true}\n{\"cmd\":\"set_restore_double_tone_undo\",\"enabled\":false}\n{\"cmd\":\"set_toggle_hotkey\",\"hotkey\":\"alt+z\",\"persist\":true}\n{\"cmd\":\"set_toggle_hotkey\",\"hotkey\":\"ctrl+space\"}\n{\"cmd\":\"set_hotkey_capture\",\"active\":true}\n{\"cmd\":\"set_hotkey_capture\",\"active\":false}\n{\"cmd\":\"set_active_engine\",\"engine\":\"vi-telex\"}\n{\"cmd\":\"set_active_engine\",\"engine\":null}\n{\"cmd\":\"set_enabled_engines\",\"engines\":[\"vi-telex\"],\"persist\":true}\n{\"cmd\":\"set_enabled_engines\",\"engines\":[\"vi-telex\"]}\n{\"cmd\":\"select_candidate\",\"index\":2}\n{\"cmd\":\"bogus\"}\nnot-json\n\n",
         )
         .expect("write command batch");
     client.flush().expect("flush command batch");
 
     let deadline = Instant::now() + Duration::from_secs(2);
-    while cmds.len() < 15 && Instant::now() < deadline {
+    while cmds.len() < 20 && Instant::now() < deadline {
         server.drain_client_commands(fd, false, &mut cmds);
         thread::sleep(Duration::from_millis(5));
     }
 
-    assert_eq!(cmds.len(), 15);
+    assert_eq!(cmds.len(), 20);
     assert_eq!(cmds[0], (fd, Ok(IpcCommand::Toggle)));
     assert_eq!(cmds[1], (fd, Ok(IpcCommand::SetEnabled { enabled: false })));
     assert_eq!(cmds[2], (fd, Ok(IpcCommand::SetEnabled { enabled: true })));
@@ -300,8 +343,45 @@ fn drain_client_commands_parses_all_variants_and_handles_malformed_and_oversized
         cmds[12],
         (fd, Ok(IpcCommand::SetHotkeyCapture { active: false }))
     );
-    assert!(cmds[13].1.is_err());
-    assert!(cmds[14].1.is_err());
+    assert_eq!(
+        cmds[13],
+        (
+            fd,
+            Ok(IpcCommand::SetActiveEngine {
+                engine: Some(ENGINE_VI_TELEX.to_string()),
+            })
+        )
+    );
+    assert_eq!(
+        cmds[14],
+        (fd, Ok(IpcCommand::SetActiveEngine { engine: None }))
+    );
+    assert_eq!(
+        cmds[15],
+        (
+            fd,
+            Ok(IpcCommand::SetEnabledEngines {
+                engines: vec![ENGINE_VI_TELEX.to_string()],
+                persist: true,
+            })
+        )
+    );
+    assert_eq!(
+        cmds[16],
+        (
+            fd,
+            Ok(IpcCommand::SetEnabledEngines {
+                engines: vec![ENGINE_VI_TELEX.to_string()],
+                persist: false,
+            })
+        )
+    );
+    assert_eq!(
+        cmds[17],
+        (fd, Ok(IpcCommand::SelectCandidate { index: 2 }))
+    );
+    assert!(cmds[18].1.is_err());
+    assert!(cmds[19].1.is_err());
 
     let err_reply = IpcErrorReply::new("invalid command");
     let err_json = serde_json::to_string(&err_reply).expect("serialize error reply");
@@ -416,6 +496,7 @@ fn client_helpers_and_cli_binary_end_to_end() {
             for &(fd, dead_hint) in &ready_clients {
                 cmds.clear();
                 server.drain_client_commands(fd, dead_hint, &mut cmds);
+                let mut pending_ops = Vec::new();
                 let mut cmd_ctx = IpcCommandCtx {
                     config_path: Some(cfg_srv.as_path()),
                     context: &mut ctx,
@@ -425,6 +506,7 @@ fn client_helpers_and_cli_binary_end_to_end() {
                     ipc_server: &mut server,
                     last_ipc_state: &mut last_state,
                     stats: &mut stats,
+                    pending_ops: &mut pending_ops,
                 };
                 for (client_fd, cmd_res) in cmds.drain(..) {
                     handle_ipc_command(client_fd, cmd_res, &mut cmd_ctx);
@@ -450,6 +532,9 @@ fn client_helpers_and_cli_binary_end_to_end() {
             restore_double_tone_undo: false,
             browser_safe_strategy: BrowserSafeStrategy::SpaceBackspace,
             toggle_hotkey: "ctrl+shift".to_string(),
+            active_engine: Some(ENGINE_VI_TELEX.to_string()),
+            enabled_engines: vec![ENGINE_VI_TELEX.to_string()],
+            candidate: None,
         }
     );
 
@@ -711,6 +796,7 @@ fn ipc_set_app_profile_and_restore_double_tone_undo_persist_broadcast_and_rollba
             for &(fd, dead_hint) in &ready_clients {
                 cmds.clear();
                 server.drain_client_commands(fd, dead_hint, &mut cmds);
+                let mut pending_ops = Vec::new();
                 let mut cmd_ctx = IpcCommandCtx {
                     config_path: Some(cfg_srv.as_path()),
                     context: &mut ctx,
@@ -720,6 +806,7 @@ fn ipc_set_app_profile_and_restore_double_tone_undo_persist_broadcast_and_rollba
                     ipc_server: &mut server,
                     last_ipc_state: &mut last_state,
                     stats: &mut stats,
+                    pending_ops: &mut pending_ops,
                 };
                 for (client_fd, cmd_res) in cmds.drain(..) {
                     handle_ipc_command(client_fd, cmd_res, &mut cmd_ctx);
@@ -727,7 +814,9 @@ fn ipc_set_app_profile_and_restore_double_tone_undo_persist_broadcast_and_rollba
             }
         }
 
-        (router.is_composing(), router.restore_double_tone_undo())
+        let still_composing = router.is_composing();
+        let typed_coffee = type_router_ascii(&mut router, "coffee ");
+        (still_composing, typed_coffee)
     });
 
     ready_rx
@@ -763,6 +852,9 @@ fn ipc_set_app_profile_and_restore_double_tone_undo_persist_broadcast_and_rollba
             restore_double_tone_undo: false,
             browser_safe_strategy: BrowserSafeStrategy::ShiftLeft,
             toggle_hotkey: "ctrl+shift".to_string(),
+            active_engine: Some(ENGINE_VI_TELEX.to_string()),
+            enabled_engines: vec![ENGINE_VI_TELEX.to_string()],
+            candidate: None,
         }
     );
 
@@ -883,9 +975,9 @@ fn ipc_set_app_profile_and_restore_double_tone_undo_persist_broadcast_and_rollba
 
     watcher.join().expect("watcher thread");
     stop.store(true, Ordering::Relaxed);
-    let (still_composing, router_undo_flag) = server_thread.join().expect("server thread");
+    let (still_composing, typed_coffee) = server_thread.join().expect("server thread");
     assert!(!still_composing, "active profile change must flush router");
-    assert!(!router_undo_flag);
+    assert_eq!(typed_coffee, "cofee ");
 
     let fail_sock = dir.join("fail.sock");
     let fail_cfg_dir = dir.join("unwritable-dir");
@@ -917,6 +1009,7 @@ fn ipc_set_app_profile_and_restore_double_tone_undo_persist_broadcast_and_rollba
         .expect("client fd")
         .as_raw_fd();
     {
+        let mut pending_ops = Vec::new();
         let mut cmd_ctx = IpcCommandCtx {
             config_path: Some(fail_cfg_dir.as_path()),
             context: &mut ctx,
@@ -926,6 +1019,7 @@ fn ipc_set_app_profile_and_restore_double_tone_undo_persist_broadcast_and_rollba
             ipc_server: &mut server,
             last_ipc_state: &mut last_state,
             stats: &mut stats,
+            pending_ops: &mut pending_ops,
         };
         handle_ipc_command(
             fd,
@@ -952,7 +1046,33 @@ fn ipc_set_app_profile_and_restore_double_tone_undo_persist_broadcast_and_rollba
     assert!(!undo_err.ok);
     assert_eq!(ctx.active_profile(), AppProfile::BrowserSafe);
     assert!(!ctx.restore_double_tone_undo());
-    assert!(!router.restore_double_tone_undo());
+    assert_eq!(type_router_ascii(&mut router, "coffee "), "cofee ");
+
+    {
+        let mut pending_ops = Vec::new();
+        let mut cmd_ctx = IpcCommandCtx {
+            config_path: Some(fail_cfg_dir.as_path()),
+            context: &mut ctx,
+            router: &mut router,
+            hotkeys: &mut hotkeys,
+            hotkey_capture: &mut hotkey_capture,
+            ipc_server: &mut server,
+            last_ipc_state: &mut last_state,
+            stats: &mut stats,
+            pending_ops: &mut pending_ops,
+        };
+        handle_ipc_command(
+            fd,
+            Ok(IpcCommand::SetRestoreDoubleToneUndo {
+                enabled: true,
+                persist: false,
+            }),
+            &mut cmd_ctx,
+        );
+    }
+    let synced_state: IpcStateEvent = read_json_line(&mut reader);
+    assert!(synced_state.restore_double_tone_undo);
+    assert_eq!(type_router_ascii(&mut router, "coffee "), "coffee ");
 
     drop(reader);
     drop(server);
@@ -1006,6 +1126,7 @@ fn ipc_set_toggle_hotkey_and_hotkey_capture_sync_persist_rollback_and_disconnect
 
     macro_rules! dispatch {
         ($path:expr, $fd:expr, $cmd:expr) => {{
+            let mut pending_ops = Vec::new();
             let mut cmd_ctx = IpcCommandCtx {
                 config_path: Some($path),
                 context: &mut ctx,
@@ -1015,6 +1136,7 @@ fn ipc_set_toggle_hotkey_and_hotkey_capture_sync_persist_rollback_and_disconnect
                 ipc_server: &mut server,
                 last_ipc_state: &mut last_state,
                 stats: &mut stats,
+                pending_ops: &mut pending_ops,
             };
             handle_ipc_command($fd, Ok($cmd), &mut cmd_ctx);
         }};
@@ -1395,4 +1517,211 @@ fn socket_path_resolution_honors_env_xdg_and_tmp_fallback() {
             "expected tmp fallback socket path in stderr, got: {stderr_tmp}"
         );
     }
+}
+
+#[test]
+fn ipc_engine_commands_and_backward_compatible_state_serialization() {
+    let legacy_json = r#"{"enabled":true,"mode":"telex","profile":"standard-vi","app_id":"helium","window_id":1,"restore_double_tone_undo":false,"browser_safe_strategy":"space-backspace","toggle_hotkey":"ctrl+shift"}"#;
+    let parsed_legacy: IpcStateEvent =
+        serde_json::from_str(legacy_json).expect("deserialize legacy IpcStateEvent");
+    assert!(parsed_legacy.enabled);
+    assert_eq!(parsed_legacy.mode, "telex");
+    assert_eq!(parsed_legacy.active_engine, None);
+    assert_eq!(
+        parsed_legacy.enabled_engines,
+        vec![ENGINE_VI_TELEX.to_string()]
+    );
+    assert_eq!(parsed_legacy.candidate, None);
+
+    let dir = unique_temp_path("engine-ipc", "dir");
+    fs::create_dir_all(&dir).expect("create temp dir");
+    let sock_path = dir.join("daemon.sock");
+    let cfg_path = dir.join("config.toml");
+    fs::write(&cfg_path, "default_profile = \"standard-vi\"\n").expect("write config");
+
+    let cfg = load_config(Some(&cfg_path)).expect("load config");
+    let mut router = InputRouter::from_config(&cfg);
+    let mut ctx = WindowContext::new(cfg);
+    let mut hotkeys = HotkeyTracker::with_toggle(ctx.toggle_hotkey());
+    let mut hotkey_capture: Option<HotkeyCaptureLease> = None;
+    let mut stats = DaemonStats::default();
+    let mut last_state = IpcStateEvent::from_context(&ctx);
+    let serialized_state = serde_json::to_string(&last_state).expect("serialize state");
+    assert!(
+        !serialized_state.contains("\"candidate\""),
+        "candidate field must be omitted when None: {serialized_state}"
+    );
+
+    let with_cand = IpcStateEvent::from_context_with_candidate(
+        &ctx,
+        Some(CandidateState {
+            engine_id: "demo".to_string(),
+            preedit: "ni".to_string(),
+            candidates: vec!["你".to_string()],
+            selected: 0,
+            page: 0,
+            total_pages: 1,
+        }),
+    );
+    let serialized_cand = serde_json::to_string(&with_cand).expect("serialize candidate state");
+    assert!(serialized_cand.contains("\"candidate\""));
+    assert_eq!(
+        serde_json::from_str::<IpcStateEvent>(&serialized_cand)
+            .expect("round-trip candidate state"),
+        with_cand
+    );
+
+    let mut server = IpcServer::bind(sock_path.clone()).expect("bind server");
+    let client = UnixStream::connect(&sock_path).expect("connect client");
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("read timeout");
+    wait_for_client_fds(&mut server, &last_state, 1);
+    let mut reader = BufReader::new(client);
+    assert_eq!(read_json_line::<IpcStateEvent>(&mut reader), last_state);
+
+    let fd = server
+        .client_fds()
+        .next()
+        .expect("client fd")
+        .as_raw_fd();
+
+    let mut pending_ops = Vec::new();
+    let key_a = lookup_char('a').expect("key a").evdev_code;
+    router.handle_key_for_engine(
+        key_a,
+        1,
+        ModifierMask::NONE,
+        ctx.active_engine(),
+        ctx.active_profile(),
+        &mut pending_ops,
+    );
+    router.handle_key_for_engine(
+        key_a,
+        0,
+        ModifierMask::NONE,
+        ctx.active_engine(),
+        ctx.active_profile(),
+        &mut pending_ops,
+    );
+    pending_ops.clear();
+    assert!(router.is_composing());
+
+    {
+        let mut cmd_ctx = IpcCommandCtx {
+            config_path: Some(cfg_path.as_path()),
+            context: &mut ctx,
+            router: &mut router,
+            hotkeys: &mut hotkeys,
+            hotkey_capture: &mut hotkey_capture,
+            ipc_server: &mut server,
+            last_ipc_state: &mut last_state,
+            stats: &mut stats,
+            pending_ops: &mut pending_ops,
+        };
+        handle_ipc_command(
+            fd,
+            Ok(IpcCommand::SetActiveEngine { engine: None }),
+            &mut cmd_ctx,
+        );
+        assert!(
+            !cmd_ctx.router.is_composing(),
+            "switching active engine must flush composing buffer"
+        );
+        handle_ipc_command(
+            fd,
+            Ok(IpcCommand::SetActiveEngine {
+                engine: Some(ENGINE_VI_TELEX.to_string()),
+            }),
+            &mut cmd_ctx,
+        );
+        handle_ipc_command(
+            fd,
+            Ok(IpcCommand::SetActiveEngine {
+                engine: Some("nonexistent".to_string()),
+            }),
+            &mut cmd_ctx,
+        );
+        handle_ipc_command(
+            fd,
+            Ok(IpcCommand::SetEnabledEngines {
+                engines: vec![ENGINE_VI_TELEX.to_string()],
+                persist: true,
+            }),
+            &mut cmd_ctx,
+        );
+        handle_ipc_command(
+            fd,
+            Ok(IpcCommand::SetEnabledEngines {
+                engines: vec![],
+                persist: true,
+            }),
+            &mut cmd_ctx,
+        );
+        handle_ipc_command(
+            fd,
+            Ok(IpcCommand::SelectCandidate { index: 0 }),
+            &mut cmd_ctx,
+        );
+    }
+
+    let unwritable_dir = dir.join("unwritable-engines-cfg");
+    fs::create_dir_all(&unwritable_dir).expect("create unwritable dir");
+    {
+        let mut cmd_ctx = IpcCommandCtx {
+            config_path: Some(unwritable_dir.as_path()),
+            context: &mut ctx,
+            router: &mut router,
+            hotkeys: &mut hotkeys,
+            hotkey_capture: &mut hotkey_capture,
+            ipc_server: &mut server,
+            last_ipc_state: &mut last_state,
+            stats: &mut stats,
+            pending_ops: &mut pending_ops,
+        };
+        handle_ipc_command(
+            fd,
+            Ok(IpcCommand::SetEnabledEngines {
+                engines: vec![ENGINE_VI_TELEX.to_string()],
+                persist: true,
+            }),
+            &mut cmd_ctx,
+        );
+    }
+
+    let off_reply: IpcStateEvent = read_json_line(&mut reader);
+    assert!(!off_reply.enabled);
+    assert_eq!(off_reply.active_engine, None);
+    assert_eq!(off_reply.mode, "telex");
+
+    let on_reply: IpcStateEvent = read_json_line(&mut reader);
+    assert!(on_reply.enabled);
+    assert_eq!(on_reply.active_engine.as_deref(), Some(ENGINE_VI_TELEX));
+    assert_eq!(on_reply.mode, "telex");
+
+    let unknown_err: IpcErrorReply = read_json_line(&mut reader);
+    assert!(!unknown_err.ok);
+
+    let enabled_ok: IpcStateEvent = read_json_line(&mut reader);
+    assert_eq!(enabled_ok.enabled_engines, vec![ENGINE_VI_TELEX.to_string()]);
+    assert_eq!(
+        load_config(Some(&cfg_path))
+            .expect("reload persisted config")
+            .enabled_engines,
+        vec![ENGINE_VI_TELEX.to_string()]
+    );
+
+    let empty_engines_err: IpcErrorReply = read_json_line(&mut reader);
+    assert!(!empty_engines_err.ok);
+
+    let no_cand_err: IpcErrorReply = read_json_line(&mut reader);
+    assert!(!no_cand_err.ok);
+    assert!(pending_ops.is_empty());
+
+    let io_err: IpcErrorReply = read_json_line(&mut reader);
+    assert!(!io_err.ok);
+
+    drop(reader);
+    drop(server);
+    let _ = fs::remove_dir_all(&dir);
 }

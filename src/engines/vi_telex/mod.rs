@@ -6,48 +6,22 @@ use std::collections::{HashMap, VecDeque};
 
 use buffer::WordBuffer;
 
+use crate::config::DaemonConfig;
+use crate::engines::{
+    DeliveryKind, ENGINE_VI_TELEX, EngineAction, EngineDescriptor, EngineKey, EngineTapKey,
+    InputEngine,
+};
+pub use crate::engines::{TextDiff, compute_minimal_diff};
+
+pub const DESCRIPTOR: EngineDescriptor = EngineDescriptor {
+    id: ENGINE_VI_TELEX,
+    short_badge: "VI",
+    display_name: "Vietnamese (Telex)",
+    delivery: DeliveryKind::StaticXkb,
+    uses_candidates: false,
+};
+
 pub const UNDO_MAX_DEPTH: usize = 5;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TextDiff {
-    pub backspaces: usize,
-    pub text: String,
-}
-
-impl TextDiff {
-    pub fn empty() -> Self {
-        Self {
-            backspaces: 0,
-            text: String::new(),
-        }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.backspaces == 0 && self.text.is_empty()
-    }
-}
-
-pub fn compute_minimal_diff(old: &str, new: &str) -> TextDiff {
-    let mut old_chars = old.chars();
-    let mut new_chars = new.chars();
-    let mut common_bytes_new = 0usize;
-
-    loop {
-        match (old_chars.clone().next(), new_chars.clone().next()) {
-            (Some(o), Some(n)) if o == n => {
-                old_chars.next();
-                new_chars.next();
-                common_bytes_new += n.len_utf8();
-            }
-            _ => break,
-        }
-    }
-
-    TextDiff {
-        backspaces: old_chars.count(),
-        text: new[common_bytes_new..].to_string(),
-    }
-}
 
 #[derive(Debug, Clone)]
 pub struct CommittedWord {
@@ -98,6 +72,10 @@ impl MacroTable {
     pub fn insert(&mut self, trigger: impl Into<String>, replacement: impl Into<String>) {
         let key = trigger.into().to_ascii_lowercase();
         self.entries.insert(key, replacement.into());
+    }
+
+    pub fn entries(&self) -> &HashMap<String, String> {
+        &self.entries
     }
 
     pub fn expand(&self, raw_word: &str) -> Option<String> {
@@ -268,6 +246,83 @@ impl TelexEngine {
 
     pub fn current_text(&self) -> &str {
         self.active.rendered()
+    }
+}
+
+impl InputEngine for TelexEngine {
+    fn descriptor(&self) -> EngineDescriptor {
+        DESCRIPTOR
+    }
+
+    fn handle_key(&mut self, key: EngineKey) -> EngineAction {
+        match key {
+            EngineKey::Char(ch) => {
+                if ch.is_ascii_alphabetic() {
+                    EngineAction::EmitDiff(self.feed_char(ch))
+                } else if self.is_composing() {
+                    EngineAction::EmitDiff(self.feed_boundary(ch))
+                } else {
+                    self.flush();
+                    EngineAction::PassThrough
+                }
+            }
+            EngineKey::Backspace => match self.feed_backspace() {
+                BackspaceOutcome::PassThrough | BackspaceOutcome::RestoredPreviousWord => {
+                    EngineAction::PassThrough
+                }
+                BackspaceOutcome::EmitDiff(diff) => EngineAction::EmitDiff(diff),
+            },
+            EngineKey::Space => {
+                if self.is_composing() {
+                    EngineAction::EmitDiff(self.feed_boundary(' '))
+                } else {
+                    self.flush();
+                    EngineAction::PassThrough
+                }
+            }
+            EngineKey::Enter { shift } | EngineKey::Tab { shift } => {
+                let (separator, tap_key) = if matches!(key, EngineKey::Enter { .. }) {
+                    ('\n', EngineTapKey::Enter)
+                } else {
+                    ('\t', EngineTapKey::Tab)
+                };
+                if !self.is_composing() {
+                    self.flush();
+                    EngineAction::PassThrough
+                } else if shift {
+                    EngineAction::EmitDiffAndKeyTap {
+                        diff: self.commit_boundary(separator),
+                        key: tap_key,
+                        shift: true,
+                    }
+                } else {
+                    EngineAction::EmitDiff(self.feed_boundary(separator))
+                }
+            }
+            EngineKey::Escape
+            | EngineKey::Up
+            | EngineKey::Down
+            | EngineKey::Left
+            | EngineKey::Right
+            | EngineKey::PageUp
+            | EngineKey::PageDown => {
+                self.flush();
+                EngineAction::PassThrough
+            }
+        }
+    }
+
+    fn flush(&mut self) {
+        TelexEngine::flush(self);
+    }
+
+    fn is_composing(&self) -> bool {
+        TelexEngine::is_composing(self)
+    }
+
+    fn reload_settings(&mut self, config: &DaemonConfig) {
+        self.macros = config.macro_table();
+        self.restore_double_tone_undo = config.restore_double_tone_undo;
     }
 }
 

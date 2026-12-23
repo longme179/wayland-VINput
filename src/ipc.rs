@@ -11,8 +11,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::BrowserSafeStrategy;
 use crate::context::WindowContext;
+use crate::engines::{CandidateState, ENGINE_VI_TELEX};
 use crate::hotkey::ToggleHotkey;
-use crate::types::{AppProfile, InputMode};
+use crate::types::AppProfile;
 
 const MAX_CLIENTS: usize = 32;
 const MAX_LINE_BYTES: usize = 8192;
@@ -44,6 +45,10 @@ fn default_toggle_hotkey() -> String {
     ToggleHotkey::DEFAULT.to_string()
 }
 
+fn default_enabled_engines() -> Vec<String> {
+    vec![ENGINE_VI_TELEX.to_string()]
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IpcStateEvent {
     pub enabled: bool,
@@ -55,19 +60,40 @@ pub struct IpcStateEvent {
     pub browser_safe_strategy: BrowserSafeStrategy,
     #[serde(default = "default_toggle_hotkey")]
     pub toggle_hotkey: String,
+    #[serde(default)]
+    pub active_engine: Option<String>,
+    #[serde(default = "default_enabled_engines")]
+    pub enabled_engines: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate: Option<CandidateState>,
 }
 
 impl IpcStateEvent {
     pub fn from_context(ctx: &WindowContext) -> Self {
+        Self::from_context_with_candidate(ctx, None)
+    }
+
+    pub fn from_context_with_candidate(
+        ctx: &WindowContext,
+        candidate: Option<CandidateState>,
+    ) -> Self {
+        let active_engine = ctx.active_engine().map(str::to_string);
+        let mode = match active_engine.as_deref() {
+            None | Some(ENGINE_VI_TELEX) => "telex".to_string(),
+            Some(other) => other.to_string(),
+        };
         Self {
-            enabled: ctx.active_mode() == InputMode::Vietnamese,
-            mode: "telex".to_string(),
+            enabled: active_engine.is_some(),
+            mode,
             profile: ctx.active_profile(),
             app_id: ctx.active_app_id().to_string(),
             window_id: ctx.active_window_id().map(|w| w.0),
             restore_double_tone_undo: ctx.restore_double_tone_undo(),
             browser_safe_strategy: ctx.browser_safe_strategy(),
             toggle_hotkey: ctx.toggle_hotkey().to_string(),
+            active_engine,
+            enabled_engines: ctx.enabled_engines().to_vec(),
+            candidate,
         }
     }
 }
@@ -78,6 +104,17 @@ pub enum IpcCommand {
     Toggle,
     SetEnabled {
         enabled: bool,
+    },
+    SetActiveEngine {
+        engine: Option<String>,
+    },
+    SetEnabledEngines {
+        engines: Vec<String>,
+        #[serde(default)]
+        persist: bool,
+    },
+    SelectCandidate {
+        index: usize,
     },
     GetState,
     ReloadConfig,

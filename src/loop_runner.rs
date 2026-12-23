@@ -9,8 +9,11 @@ use std::time::{Duration, Instant};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
 
-use crate::config::{DaemonConfig, default_config_path, load_config, save_config_atomic};
+use crate::config::{
+    BrowserSafeStrategy, DaemonConfig, default_config_path, load_config, save_config_atomic,
+};
 use crate::context::{NiriEvent, NiriIpc, WindowContext};
+use crate::engines::EngineRegistry;
 use crate::hotkey::{HotkeyOutcome, HotkeyTracker, ToggleHotkey};
 use crate::injector::virtual_kb::{InjectorError, VirtualKeyboard};
 use crate::input::{DeviceManager, RawKeyEvent, UinputPassthrough, install_panic_ungrab_hook};
@@ -357,9 +360,11 @@ pub fn reconcile_hotkey_capture(
 fn sync_ipc_state(
     ipc_server: &mut IpcServer,
     context: &WindowContext,
+    router: &InputRouter,
     last_state: &mut IpcStateEvent,
 ) -> bool {
-    let current = IpcStateEvent::from_context(context);
+    let candidate = router.candidate_state(context.active_engine());
+    let current = IpcStateEvent::from_context_with_candidate(context, candidate);
     if current != *last_state {
         *last_state = current;
         ipc_server.broadcast(last_state);
@@ -400,6 +405,7 @@ pub struct IpcCommandCtx<'a> {
     pub ipc_server: &'a mut IpcServer,
     pub last_ipc_state: &'a mut IpcStateEvent,
     pub stats: &'a mut DaemonStats,
+    pub pending_ops: &'a mut Vec<OutputOp>,
 }
 
 fn persist_config_update(
@@ -437,16 +443,16 @@ pub fn handle_ipc_command(
             send_ipc_state(ctx.ipc_server, fd, ctx.last_ipc_state);
         }
         Ok(IpcCommand::Toggle) => {
-            let new_mode = ctx.context.toggle_active_mode();
+            let new_engine = ctx.context.cycle_active_engine().map(str::to_string);
             ctx.router.flush();
             ctx.stats.toggles += 1;
-            if !sync_ipc_state(ctx.ipc_server, ctx.context, ctx.last_ipc_state) {
+            if !sync_ipc_state(ctx.ipc_server, ctx.context, ctx.router, ctx.last_ipc_state) {
                 send_ipc_state(ctx.ipc_server, fd, ctx.last_ipc_state);
             }
             eprintln!(
                 "ipc toggle (#{}): {:?} (app={:?})",
                 ctx.stats.toggles,
-                new_mode,
+                new_engine.as_deref().unwrap_or("en"),
                 ctx.context.active_app_id()
             );
         }
@@ -459,20 +465,74 @@ pub fn handle_ipc_command(
             if ctx.context.set_active_mode(mode) {
                 ctx.router.flush();
             }
-            if !sync_ipc_state(ctx.ipc_server, ctx.context, ctx.last_ipc_state) {
+            if !sync_ipc_state(ctx.ipc_server, ctx.context, ctx.router, ctx.last_ipc_state) {
+                send_ipc_state(ctx.ipc_server, fd, ctx.last_ipc_state);
+            }
+        }
+        Ok(IpcCommand::SetActiveEngine { engine }) => {
+            match ctx.context.set_active_engine(engine.as_deref()) {
+                Ok(changed) => {
+                    if changed {
+                        ctx.router.flush();
+                    }
+                    if !sync_ipc_state(ctx.ipc_server, ctx.context, ctx.router, ctx.last_ipc_state)
+                    {
+                        send_ipc_state(ctx.ipc_server, fd, ctx.last_ipc_state);
+                    }
+                }
+                Err(msg) => {
+                    send_ipc_error(ctx.ipc_server, fd, msg);
+                }
+            }
+        }
+        Ok(IpcCommand::SetEnabledEngines { engines, persist }) => {
+            let normalized = match EngineRegistry::normalize_enabled_engines(&engines) {
+                Ok(list) => list,
+                Err(msg) => {
+                    send_ipc_error(ctx.ipc_server, fd, msg);
+                    return;
+                }
+            };
+            if persist
+                && !persist_config_update(fd, ctx, "enabled_engines", |cfg| {
+                    cfg.enabled_engines = normalized.clone();
+                })
+            {
+                return;
+            }
+            if ctx.context.set_normalized_enabled_engines(normalized) {
+                ctx.router.reload_from_config(ctx.context.config());
+            }
+            if !sync_ipc_state(ctx.ipc_server, ctx.context, ctx.router, ctx.last_ipc_state) {
+                send_ipc_state(ctx.ipc_server, fd, ctx.last_ipc_state);
+            }
+        }
+        Ok(IpcCommand::SelectCandidate { index }) => {
+            if !ctx.router.select_candidate(
+                ctx.context.active_engine(),
+                index,
+                ctx.context.active_profile(),
+                ctx.pending_ops,
+            ) {
+                send_ipc_error(
+                    ctx.ipc_server,
+                    fd,
+                    format!("no candidate available at index {index}"),
+                );
+                return;
+            }
+            if !sync_ipc_state(ctx.ipc_server, ctx.context, ctx.router, ctx.last_ipc_state) {
                 send_ipc_state(ctx.ipc_server, fd, ctx.last_ipc_state);
             }
         }
         Ok(IpcCommand::ReloadConfig) => match load_config(ctx.config_path) {
             Ok(new_cfg) => {
-                let new_macros = new_cfg.macro_table();
-                let restore_double_tone_undo = new_cfg.restore_double_tone_undo;
                 let toggle_hotkey = new_cfg.toggle_hotkey;
                 ctx.context.reload_config(new_cfg);
-                ctx.router.reload_config(new_macros, restore_double_tone_undo);
+                ctx.router.reload_from_config(ctx.context.config());
                 ctx.hotkeys.set_toggle_hotkey(toggle_hotkey);
                 ctx.stats.config_reloads += 1;
-                if !sync_ipc_state(ctx.ipc_server, ctx.context, ctx.last_ipc_state) {
+                if !sync_ipc_state(ctx.ipc_server, ctx.context, ctx.router, ctx.last_ipc_state) {
                     send_ipc_state(ctx.ipc_server, fd, ctx.last_ipc_state);
                 }
                 eprintln!("ipc reloaded config (#{})", ctx.stats.config_reloads);
@@ -503,7 +563,7 @@ pub fn handle_ipc_command(
             if ctx.context.set_app_profile(trimmed, profile) {
                 ctx.router.flush();
             }
-            if !sync_ipc_state(ctx.ipc_server, ctx.context, ctx.last_ipc_state) {
+            if !sync_ipc_state(ctx.ipc_server, ctx.context, ctx.router, ctx.last_ipc_state) {
                 send_ipc_state(ctx.ipc_server, fd, ctx.last_ipc_state);
             }
         }
@@ -516,8 +576,8 @@ pub fn handle_ipc_command(
                 return;
             }
             ctx.context.set_restore_double_tone_undo(enabled);
-            ctx.router.set_restore_double_tone_undo(enabled);
-            if !sync_ipc_state(ctx.ipc_server, ctx.context, ctx.last_ipc_state) {
+            ctx.router.sync_settings(ctx.context.config());
+            if !sync_ipc_state(ctx.ipc_server, ctx.context, ctx.router, ctx.last_ipc_state) {
                 send_ipc_state(ctx.ipc_server, fd, ctx.last_ipc_state);
             }
         }
@@ -538,7 +598,7 @@ pub fn handle_ipc_command(
             }
             ctx.context.set_toggle_hotkey(parsed);
             ctx.hotkeys.set_toggle_hotkey(parsed);
-            if !sync_ipc_state(ctx.ipc_server, ctx.context, ctx.last_ipc_state) {
+            if !sync_ipc_state(ctx.ipc_server, ctx.context, ctx.router, ctx.last_ipc_state) {
                 send_ipc_state(ctx.ipc_server, fd, ctx.last_ipc_state);
             }
         }
@@ -558,6 +618,71 @@ pub fn handle_ipc_command(
     }
 }
 
+fn ensure_vk_keymap_synced(
+    vk: &mut VirtualKeyboard,
+    vk_keymap_synced: &mut bool,
+) -> io::Result<()> {
+    if !*vk_keymap_synced {
+        vk.sync_keymap()
+            .map_err(|err| io::Error::other(err.to_string()))?;
+        *vk_keymap_synced = true;
+    }
+    Ok(())
+}
+
+fn dispatch_output_ops(
+    ops: &mut Vec<OutputOp>,
+    uinput: &mut UinputPassthrough,
+    vk: &mut VirtualKeyboard,
+    vk_keymap_synced: &mut bool,
+    browser_safe_strategy: BrowserSafeStrategy,
+    stats: &mut DaemonStats,
+) -> io::Result<Option<char>> {
+    let mut unsupported_char: Option<char> = None;
+    for op in ops.drain(..) {
+        match op {
+            OutputOp::UinputKey { code, value } => {
+                uinput.emit_key(code, value)?;
+                stats.uinput_events += 1;
+            }
+            OutputOp::VkDiff {
+                backspaces,
+                text,
+                browser_safe,
+            } => {
+                ensure_vk_keymap_synced(vk, vk_keymap_synced)?;
+                let res = if browser_safe && backspaces > 0 {
+                    vk.emit_browser_safe_diff(backspaces, &text, browser_safe_strategy)
+                } else {
+                    vk.emit_diff(backspaces, &text)
+                };
+                match res {
+                    Ok(()) => stats.vk_diffs += 1,
+                    Err(InjectorError::UnsupportedChar(ch)) => {
+                        unsupported_char = Some(ch);
+                    }
+                    Err(err) => {
+                        return Err(io::Error::other(err.to_string()));
+                    }
+                }
+            }
+            OutputOp::VkKeyTap { evdev_code, shift } => {
+                ensure_vk_keymap_synced(vk, vk_keymap_synced)?;
+                vk.emit_key_tap(evdev_code, shift)
+                    .map_err(|err| io::Error::other(err.to_string()))?;
+                stats.vk_taps += 1;
+            }
+            OutputOp::UnicodeCommit(text) => {
+                eprintln!(
+                    "warning: unicode commit ({} chars) ignored without unicode virtual keyboard",
+                    text.chars().count()
+                );
+            }
+        }
+    }
+    Ok(unsupported_char)
+}
+
 pub fn run_daemon(
     config_path: Option<&Path>,
     socket_path: Option<&Path>,
@@ -573,10 +698,8 @@ pub fn run_daemon(
         .unwrap_or_else(default_socket_path);
     let mut ipc_server = IpcServer::bind(sock_path)?;
 
-    let macros = config.macro_table();
-    let restore_double_tone_undo = config.restore_double_tone_undo;
+    let mut router = InputRouter::from_config(&config);
     let mut context = WindowContext::new(config);
-    let mut router = InputRouter::with_options(macros, restore_double_tone_undo);
 
     let mut uinput = UinputPassthrough::create()?;
     let (mut vk, upload_dur) =
@@ -598,7 +721,10 @@ pub fn run_daemon(
         None
     };
 
-    let mut last_ipc_state = IpcStateEvent::from_context(&context);
+    let mut last_ipc_state = IpcStateEvent::from_context_with_candidate(
+        &context,
+        router.candidate_state(context.active_engine()),
+    );
 
     eprintln!(
         "daemon active: {} keyboard(s) {:?}, {} pointer(s) {:?}, niri={}, socket={}, vk_upload={}us, mode={:?}, hotkey={} (emergency ungrab: Ctrl+Alt+Shift+Escape)",
@@ -753,14 +879,12 @@ pub fn run_daemon(
             match signal_fd.drain_signal() {
                 Ok(Some(libc::SIGHUP)) => match load_config(config_path) {
                     Ok(new_cfg) => {
-                        let new_macros = new_cfg.macro_table();
-                        let restore_double_tone_undo = new_cfg.restore_double_tone_undo;
                         let toggle_hotkey = new_cfg.toggle_hotkey;
                         context.reload_config(new_cfg);
-                        router.reload_config(new_macros, restore_double_tone_undo);
+                        router.reload_from_config(context.config());
                         hotkeys.set_toggle_hotkey(toggle_hotkey);
                         stats.config_reloads += 1;
-                        sync_ipc_state(&mut ipc_server, &context, &mut last_ipc_state);
+                        sync_ipc_state(&mut ipc_server, &context, &router, &mut last_ipc_state);
                         eprintln!("reloaded config (#{})", stats.config_reloads);
                     }
                     Err(err) => {
@@ -809,7 +933,7 @@ pub fn run_daemon(
                     router.flush();
                 }
             }
-            sync_ipc_state(&mut ipc_server, &context, &mut last_ipc_state);
+            sync_ipc_state(&mut ipc_server, &context, &router, &mut last_ipc_state);
 
             if drop_niri {
                 niri_ipc = None;
@@ -826,18 +950,44 @@ pub fn run_daemon(
         for &(fd, dead_hint) in &ready_ipc_clients {
             ipc_cmds.clear();
             ipc_server.drain_client_commands(fd, dead_hint, &mut ipc_cmds);
-            let mut cmd_ctx = IpcCommandCtx {
-                config_path,
-                context: &mut context,
-                router: &mut router,
-                hotkeys: &mut hotkeys,
-                hotkey_capture: &mut hotkey_capture,
-                ipc_server: &mut ipc_server,
-                last_ipc_state: &mut last_ipc_state,
-                stats: &mut stats,
-            };
             for (client_fd, cmd_res) in ipc_cmds.drain(..) {
-                handle_ipc_command(client_fd, cmd_res, &mut cmd_ctx);
+                ops_buf.clear();
+                {
+                    let mut cmd_ctx = IpcCommandCtx {
+                        config_path,
+                        context: &mut context,
+                        router: &mut router,
+                        hotkeys: &mut hotkeys,
+                        hotkey_capture: &mut hotkey_capture,
+                        ipc_server: &mut ipc_server,
+                        last_ipc_state: &mut last_ipc_state,
+                        stats: &mut stats,
+                        pending_ops: &mut ops_buf,
+                    };
+                    handle_ipc_command(client_fd, cmd_res, &mut cmd_ctx);
+                }
+                if !ops_buf.is_empty() {
+                    match dispatch_output_ops(
+                        &mut ops_buf,
+                        &mut uinput,
+                        &mut vk,
+                        &mut vk_keymap_synced,
+                        context.browser_safe_strategy(),
+                        &mut stats,
+                    ) {
+                        Ok(Some(ch)) => {
+                            eprintln!(
+                                "warning: character '{ch}' (U+{:04X}) has no keymap entry",
+                                ch as u32
+                            );
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            loop_err = Some(err);
+                            break 'event_loop;
+                        }
+                    }
+                }
             }
         }
 
@@ -862,9 +1012,9 @@ pub fn run_daemon(
                     }
                     HotkeyOutcome::ToggleLanguage { swallow } => {
                         stats.toggles += 1;
-                        let new_mode = context.toggle_active_mode();
+                        let new_engine = context.cycle_active_engine().map(str::to_string);
                         router.flush();
-                        sync_ipc_state(&mut ipc_server, &context, &mut last_ipc_state);
+                        sync_ipc_state(&mut ipc_server, &context, &router, &mut last_ipc_state);
                         if !swallow {
                             if let Err(err) = uinput.emit_key(ev.code, ev.value) {
                                 loop_err = Some(err);
@@ -875,7 +1025,7 @@ pub fn run_daemon(
                         eprintln!(
                             "toggle (#{}): {:?} (app={:?}, hotkey={})",
                             stats.toggles,
-                            new_mode,
+                            new_engine.as_deref().unwrap_or("en"),
                             context.active_app_id(),
                             hotkeys.toggle_hotkey(),
                         );
@@ -883,73 +1033,41 @@ pub fn run_daemon(
                     HotkeyOutcome::SwallowKey => {}
                     HotkeyOutcome::None => {
                         let start = collect_stats.then(Instant::now);
+                        let active_engine = context.active_engine();
                         ops_buf.clear();
-                        router.handle_key(
+                        router.handle_key_for_engine(
                             ev.code,
                             ev.value,
                             hotkeys.modifiers(),
-                            context.active_mode(),
+                            active_engine,
                             context.active_profile(),
                             &mut ops_buf,
                         );
 
-                        let mut unsupported_char: Option<char> = None;
-                        for op in ops_buf.drain(..) {
-                            match op {
-                                OutputOp::UinputKey { code, value } => {
-                                    if let Err(err) = uinput.emit_key(code, value) {
-                                        loop_err = Some(err);
-                                        break 'event_loop;
-                                    }
-                                    stats.uinput_events += 1;
-                                }
-                                OutputOp::VkDiff {
-                                    backspaces,
-                                    text,
-                                    browser_safe,
-                                } => {
-                                    if !vk_keymap_synced {
-                                        if let Err(err) = vk.sync_keymap() {
-                                            loop_err = Some(io::Error::other(err.to_string()));
-                                            break 'event_loop;
-                                        }
-                                        vk_keymap_synced = true;
-                                    }
-                                    let res = if browser_safe && backspaces > 0 {
-                                        vk.emit_browser_safe_diff(
-                                            backspaces,
-                                            &text,
-                                            context.browser_safe_strategy(),
-                                        )
-                                    } else {
-                                        vk.emit_diff(backspaces, &text)
-                                    };
-                                    match res {
-                                        Ok(()) => stats.vk_diffs += 1,
-                                        Err(InjectorError::UnsupportedChar(ch)) => {
-                                            unsupported_char = Some(ch);
-                                        }
-                                        Err(err) => {
-                                            loop_err = Some(io::Error::other(err.to_string()));
-                                            break 'event_loop;
-                                        }
-                                    }
-                                }
-                                OutputOp::VkKeyTap { evdev_code, shift } => {
-                                    if !vk_keymap_synced {
-                                        if let Err(err) = vk.sync_keymap() {
-                                            loop_err = Some(io::Error::other(err.to_string()));
-                                            break 'event_loop;
-                                        }
-                                        vk_keymap_synced = true;
-                                    }
-                                    if let Err(err) = vk.emit_key_tap(evdev_code, shift) {
-                                        loop_err = Some(io::Error::other(err.to_string()));
-                                        break 'event_loop;
-                                    }
-                                    stats.vk_taps += 1;
-                                }
+                        let unsupported_char = match dispatch_output_ops(
+                            &mut ops_buf,
+                            &mut uinput,
+                            &mut vk,
+                            &mut vk_keymap_synced,
+                            context.browser_safe_strategy(),
+                            &mut stats,
+                        ) {
+                            Ok(ch) => ch,
+                            Err(err) => {
+                                loop_err = Some(err);
+                                break 'event_loop;
                             }
+                        };
+
+                        if router.uses_candidates(active_engine)
+                            || last_ipc_state.candidate.is_some()
+                        {
+                            sync_ipc_state(
+                                &mut ipc_server,
+                                &context,
+                                &router,
+                                &mut last_ipc_state,
+                            );
                         }
 
                         if let Some(t0) = start {
@@ -971,6 +1089,9 @@ pub fn run_daemon(
             if flushes > 0 {
                 hotkeys.on_pointer_activity();
                 router.flush();
+                if last_ipc_state.candidate.is_some() {
+                    sync_ipc_state(&mut ipc_server, &context, &router, &mut last_ipc_state);
+                }
                 stats.pointer_flushes += flushes as u64;
             }
         }

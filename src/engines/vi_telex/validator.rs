@@ -7,7 +7,7 @@ static SYLLABLES: OnceLock<Vec<&'static str>> = OnceLock::new();
 fn syllable_dict() -> &'static [&'static str] {
     SYLLABLES
         .get_or_init(|| {
-            include_str!("../../data/vi_syllables.txt")
+            include_str!("../../../data/vi_syllables.txt")
                 .lines()
                 .filter(|line| !line.is_empty())
                 .collect()

@@ -15,6 +15,7 @@ use wayland_vinput::config::{
 };
 use wayland_vinput::context::{ContextDelta, NiriEvent, NiriIpc, NiriWindow, WindowContext};
 use wayland_vinput::engine::MacroTable;
+use wayland_vinput::engines::ENGINE_VI_TELEX;
 use wayland_vinput::hotkey::ToggleHotkey;
 use wayland_vinput::injector::keymap::{
     EVDEV_BACKSPACE, EVDEV_CAPSLOCK, EVDEV_ENTER, EVDEV_ESC, EVDEV_LEFT, EVDEV_LEFTALT,
@@ -62,6 +63,7 @@ fn apply_vk_ops(ops: &[OutputOp], screen: &mut String) {
                     screen.push(ch);
                 }
             }
+            OutputOp::UnicodeCommit(text) => screen.push_str(text),
             OutputOp::UinputKey { .. } => {}
         }
     }
@@ -276,6 +278,8 @@ fn serialize_config_round_trips_deterministically_and_includes_all_sections() {
         "browser_safe_strategy",
         "restore_double_tone_undo",
         "toggle_hotkey = \"ctrl+shift\"",
+        "enabled_engines",
+        "\"vi-telex\"",
         "[profiles]",
         "auto_en",
         "browser_safe",
@@ -297,6 +301,7 @@ fn serialize_config_round_trips_deterministically_and_includes_all_sections() {
         browser_safe_strategy: BrowserSafeStrategy::ShiftLeft,
         restore_double_tone_undo: true,
         toggle_hotkey: ToggleHotkey::parse("ctrl+space").expect("ctrl+space"),
+        enabled_engines: vec![ENGINE_VI_TELEX.to_string()],
         auto_en_apps: vec!["kitty".to_string(), "steam_app_*".to_string()],
         browser_safe_apps: vec!["helium".to_string()],
         standard_vi_apps: vec!["org.telegram.desktop".to_string()],
@@ -411,7 +416,7 @@ fn daemon_config_and_window_context_set_app_profile_updates_lists_and_open_windo
     assert!(!ctx.set_app_profile("   ", AppProfile::AutoEn));
     assert!(!ctx.set_app_profile("helium", AppProfile::BrowserSafe));
 
-    assert_eq!(ctx.toggle_active_mode(), InputMode::English);
+    assert_eq!(ctx.cycle_active_engine(), None);
     assert!(!ctx.set_app_profile("helium", AppProfile::BrowserSafe));
     assert_eq!(ctx.active_mode(), InputMode::English);
 
@@ -607,7 +612,7 @@ fn window_context_tracks_per_window_modes_profiles_overview_and_reload() {
     assert_eq!(ctx.active_profile(), AppProfile::AutoEn);
     assert_eq!(ctx.active_mode(), InputMode::English);
 
-    assert_eq!(ctx.toggle_active_mode(), InputMode::Vietnamese);
+    assert_eq!(ctx.cycle_active_engine(), Some(ENGINE_VI_TELEX));
     assert!(!ctx.set_active_mode(InputMode::Vietnamese));
     assert_eq!(ctx.active_mode(), InputMode::Vietnamese);
 
@@ -623,7 +628,7 @@ fn window_context_tracks_per_window_modes_profiles_overview_and_reload() {
     assert_eq!(ctx.active_profile(), AppProfile::BrowserSafe);
     assert_eq!(ctx.active_mode(), InputMode::Vietnamese);
 
-    assert_eq!(ctx.toggle_active_mode(), InputMode::English);
+    assert_eq!(ctx.cycle_active_engine(), None);
 
     let delta = ctx.apply_event(NiriEvent::WindowFocusChanged(Some(WindowId(3))));
     assert_eq!(
@@ -921,9 +926,11 @@ fn router_handles_shift_capslock_macros_backspace_navigation_and_mid_hold_switch
     );
     assert_eq!(macro_screen, "không ");
 
-    let mut reloaded_macros = MacroTable::new();
-    reloaded_macros.insert("dc", "được");
-    router.reload_macros(reloaded_macros);
+    let mut reloaded_cfg = DaemonConfig::default();
+    reloaded_cfg
+        .macros
+        .insert("dc".to_string(), "được".to_string());
+    router.reload_from_config(&reloaded_cfg);
     let (_, reloaded_macro_screen) = type_ascii_with_router(
         &mut router,
         "dc ",
@@ -1558,8 +1565,11 @@ fn router_shift_enter_and_shift_tab_preserve_shift_and_order() {
 
 #[test]
 fn router_restore_double_tone_undo_config_and_reload() {
-    let mut router = InputRouter::with_options(MacroTable::new(), true);
-    assert!(router.restore_double_tone_undo());
+    let mut cfg = DaemonConfig {
+        restore_double_tone_undo: true,
+        ..DaemonConfig::default()
+    };
+    let mut router = InputRouter::from_config(&cfg);
 
     let (_, coffee_true) = type_ascii_with_router(
         &mut router,
@@ -1577,10 +1587,16 @@ fn router_restore_double_tone_undo_config_and_reload() {
     );
     assert_eq!(loook_true, "look ");
 
-    let mut macros = MacroTable::new();
-    macros.insert("ko", "không");
-    router.reload_macros(macros);
-    assert!(router.restore_double_tone_undo());
+    let _ = type_ascii_with_router(
+        &mut router,
+        "a",
+        InputMode::Vietnamese,
+        AppProfile::StandardVi,
+    );
+    assert!(router.is_composing());
+    cfg.macros.insert("ko".to_string(), "không".to_string());
+    router.reload_from_config(&cfg);
+    assert!(!router.is_composing());
     let (_, buffer_after_macro_reload) = type_ascii_with_router(
         &mut router,
         "buffer ",
@@ -1588,9 +1604,17 @@ fn router_restore_double_tone_undo_config_and_reload() {
         AppProfile::StandardVi,
     );
     assert_eq!(buffer_after_macro_reload, "buffer ");
+    let (_, ko_after_macro_reload) = type_ascii_with_router(
+        &mut router,
+        "ko ",
+        InputMode::Vietnamese,
+        AppProfile::StandardVi,
+    );
+    assert_eq!(ko_after_macro_reload, "không ");
 
-    router.reload_config(MacroTable::new(), false);
-    assert!(!router.restore_double_tone_undo());
+    cfg.macros.clear();
+    cfg.restore_double_tone_undo = false;
+    router.reload_from_config(&cfg);
     let (_, turrn_false) = type_ascii_with_router(
         &mut router,
         "turrn ",
@@ -1599,8 +1623,17 @@ fn router_restore_double_tone_undo_config_and_reload() {
     );
     assert_eq!(turrn_false, "turn ");
 
-    router.set_restore_double_tone_undo(true);
-    assert!(router.restore_double_tone_undo());
+    let _ = type_ascii_with_router(
+        &mut router,
+        "a",
+        InputMode::Vietnamese,
+        AppProfile::StandardVi,
+    );
+    assert!(router.is_composing());
+    cfg.restore_double_tone_undo = true;
+    router.sync_settings(&cfg);
+    assert!(router.is_composing());
+    router.flush();
     let (_, office_true) = type_ascii_with_router(
         &mut router,
         "office ",
@@ -1671,4 +1704,171 @@ fn cli_daemon_and_no_args_parse_and_validate() {
     let help_text = String::from_utf8(help.stdout).expect("UTF-8 help");
     assert!(help_text.contains("daemon"));
     assert!(help_text.contains("--config"));
+}
+
+#[test]
+fn enabled_engines_config_validation_context_cycling_and_router_dispatch() {
+    let defaults = DaemonConfig::default();
+    assert_eq!(defaults.enabled_engines, vec![ENGINE_VI_TELEX.to_string()]);
+    assert_eq!(defaults.default_enabled_engine(), Some(ENGINE_VI_TELEX));
+
+    assert!(matches!(
+        parse_config_str("enabled_engines = []\n"),
+        Err(ConfigError::InvalidValue(_))
+    ));
+    assert!(matches!(
+        parse_config_str("enabled_engines = [\"unknown-engine\"]\n"),
+        Err(ConfigError::InvalidValue(_))
+    ));
+    assert!(matches!(
+        parse_config_str("enabled_engines = [\"\"]\n"),
+        Err(ConfigError::InvalidValue(_))
+    ));
+
+    let deduped = parse_config_str("enabled_engines = [\"vi-telex\", \"vi-telex\"]\n")
+        .expect("deduplicated enabled_engines");
+    assert_eq!(deduped.enabled_engines, vec![ENGINE_VI_TELEX.to_string()]);
+
+    let mut cfg = DaemonConfig::default();
+    assert_eq!(
+        cfg.set_enabled_engines(vec![ENGINE_VI_TELEX.to_string()]),
+        Ok(false)
+    );
+    assert!(cfg.set_enabled_engines(vec![]).is_err());
+    assert!(cfg.set_enabled_engines(vec!["bogus".to_string()]).is_err());
+
+    let mut ctx = WindowContext::new(DaemonConfig::default());
+    assert_eq!(ctx.active_engine(), Some(ENGINE_VI_TELEX));
+    assert_eq!(ctx.enabled_engines(), &[ENGINE_VI_TELEX.to_string()]);
+    assert_eq!(ctx.cycle_active_engine(), None);
+    assert_eq!(ctx.active_engine(), None);
+    assert_eq!(ctx.active_mode(), InputMode::English);
+    assert_eq!(ctx.cycle_active_engine(), Some(ENGINE_VI_TELEX));
+    assert_eq!(ctx.active_engine(), Some(ENGINE_VI_TELEX));
+    assert_eq!(ctx.active_mode(), InputMode::Vietnamese);
+
+    assert_eq!(ctx.set_active_engine(Some(ENGINE_VI_TELEX)), Ok(false));
+    assert_eq!(ctx.set_active_engine(None), Ok(true));
+    assert_eq!(ctx.active_engine(), None);
+    assert_eq!(ctx.set_active_engine(Some(ENGINE_VI_TELEX)), Ok(true));
+    assert_eq!(ctx.active_engine(), Some(ENGINE_VI_TELEX));
+    assert!(ctx.set_active_engine(Some("unknown-engine")).is_err());
+    assert_eq!(
+        ctx.set_enabled_engines(vec![ENGINE_VI_TELEX.to_string()]),
+        Ok(false)
+    );
+    assert!(ctx.set_enabled_engines(vec![]).is_err());
+    assert!(!ctx.set_normalized_enabled_engines(vec![ENGINE_VI_TELEX.to_string()]));
+
+    let mut router = InputRouter::from_config(ctx.config());
+    assert!(!router.uses_candidates(Some(ENGINE_VI_TELEX)));
+    assert!(!router.uses_candidates(None));
+    assert_eq!(router.candidate_state(Some(ENGINE_VI_TELEX)), None);
+    assert!(!router.is_composing_engine(Some(ENGINE_VI_TELEX)));
+
+    let mut ops = Vec::new();
+    let (key_a, _) = char_to_key('a');
+    router.handle_key_for_engine(
+        key_a,
+        1,
+        ModifierMask::NONE,
+        Some(ENGINE_VI_TELEX),
+        AppProfile::StandardVi,
+        &mut ops,
+    );
+    router.handle_key_for_engine(
+        key_a,
+        0,
+        ModifierMask::NONE,
+        Some(ENGINE_VI_TELEX),
+        AppProfile::StandardVi,
+        &mut ops,
+    );
+    assert!(router.is_composing_engine(Some(ENGINE_VI_TELEX)));
+    assert!(!router.is_composing_engine(None));
+    assert!(!router.select_candidate(Some(ENGINE_VI_TELEX), 0, AppProfile::StandardVi, &mut ops));
+
+    for nav_code in [103u16, 104, 106, 108, 109] {
+        ops.clear();
+        router.handle_key_for_engine(
+            key_a,
+            1,
+            ModifierMask::NONE,
+            Some(ENGINE_VI_TELEX),
+            AppProfile::StandardVi,
+            &mut ops,
+        );
+        router.handle_key_for_engine(
+            key_a,
+            0,
+            ModifierMask::NONE,
+            Some(ENGINE_VI_TELEX),
+            AppProfile::StandardVi,
+            &mut ops,
+        );
+        assert!(router.is_composing_engine(Some(ENGINE_VI_TELEX)));
+
+        ops.clear();
+        router.handle_key_for_engine(
+            nav_code,
+            1,
+            ModifierMask::NONE,
+            Some(ENGINE_VI_TELEX),
+            AppProfile::StandardVi,
+            &mut ops,
+        );
+        router.handle_key_for_engine(
+            nav_code,
+            0,
+            ModifierMask::NONE,
+            Some(ENGINE_VI_TELEX),
+            AppProfile::StandardVi,
+            &mut ops,
+        );
+        assert!(!router.is_composing_engine(Some(ENGINE_VI_TELEX)));
+        assert_eq!(
+            ops,
+            vec![
+                OutputOp::UinputKey {
+                    code: nav_code,
+                    value: 1,
+                },
+                OutputOp::UinputKey {
+                    code: nav_code,
+                    value: 0,
+                },
+            ]
+        );
+    }
+
+    ops.clear();
+    router.handle_key_for_engine(
+        key_a,
+        1,
+        ModifierMask::NONE,
+        Some("unloaded-engine"),
+        AppProfile::StandardVi,
+        &mut ops,
+    );
+    router.handle_key_for_engine(
+        key_a,
+        0,
+        ModifierMask::NONE,
+        Some("unloaded-engine"),
+        AppProfile::StandardVi,
+        &mut ops,
+    );
+    assert_eq!(
+        ops,
+        vec![
+            OutputOp::UinputKey {
+                code: key_a,
+                value: 1,
+            },
+            OutputOp::UinputKey {
+                code: key_a,
+                value: 0,
+            },
+        ]
+    );
 }

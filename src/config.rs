@@ -9,7 +9,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::engine::MacroTable;
+use crate::engines::vi_telex::MacroTable;
+use crate::engines::{ENGINE_VI_TELEX, EngineRegistry};
 use crate::hotkey::ToggleHotkey;
 use crate::types::AppProfile;
 
@@ -60,6 +61,7 @@ pub struct DaemonConfig {
     pub browser_safe_strategy: BrowserSafeStrategy,
     pub restore_double_tone_undo: bool,
     pub toggle_hotkey: ToggleHotkey,
+    pub enabled_engines: Vec<String>,
     pub auto_en_apps: Vec<String>,
     pub browser_safe_apps: Vec<String>,
     pub standard_vi_apps: Vec<String>,
@@ -73,6 +75,7 @@ impl Default for DaemonConfig {
             browser_safe_strategy: BrowserSafeStrategy::SpaceBackspace,
             restore_double_tone_undo: false,
             toggle_hotkey: ToggleHotkey::default(),
+            enabled_engines: vec![ENGINE_VI_TELEX.to_string()],
             auto_en_apps: DEFAULT_AUTO_EN_APPS
                 .iter()
                 .map(|s| (*s).to_string())
@@ -109,6 +112,19 @@ impl DaemonConfig {
         table
     }
 
+    pub fn default_enabled_engine(&self) -> Option<&str> {
+        self.enabled_engines.first().map(String::as_str)
+    }
+
+    pub fn set_enabled_engines(&mut self, engines: Vec<String>) -> Result<bool, String> {
+        let normalized = EngineRegistry::normalize_enabled_engines(&engines)?;
+        if self.enabled_engines == normalized {
+            return Ok(false);
+        }
+        self.enabled_engines = normalized;
+        Ok(true)
+    }
+
     pub fn set_app_profile(&mut self, app_id: &str, profile: AppProfile) -> bool {
         let trimmed = app_id.trim();
         if trimmed.is_empty() {
@@ -135,6 +151,7 @@ pub enum ConfigError {
     Io(io::Error),
     Parse(toml::de::Error),
     Serialize(toml::ser::Error),
+    InvalidValue(String),
 }
 
 impl fmt::Display for ConfigError {
@@ -143,6 +160,7 @@ impl fmt::Display for ConfigError {
             Self::Io(err) => write!(f, "config file I/O error: {err}"),
             Self::Parse(err) => write!(f, "failed to parse config TOML: {err}"),
             Self::Serialize(err) => write!(f, "failed to serialize config TOML: {err}"),
+            Self::InvalidValue(msg) => write!(f, "invalid config value: {msg}"),
         }
     }
 }
@@ -153,6 +171,7 @@ impl std::error::Error for ConfigError {
             Self::Io(err) => Some(err),
             Self::Parse(err) => Some(err),
             Self::Serialize(err) => Some(err),
+            Self::InvalidValue(_) => None,
         }
     }
 }
@@ -163,6 +182,7 @@ struct RawConfig {
     browser_safe_strategy: Option<BrowserSafeStrategy>,
     restore_double_tone_undo: Option<bool>,
     toggle_hotkey: Option<ToggleHotkey>,
+    enabled_engines: Option<Vec<String>>,
     profiles: Option<RawProfiles>,
     macros: Option<HashMap<String, String>>,
 }
@@ -180,6 +200,7 @@ struct SerializableConfig<'a> {
     browser_safe_strategy: BrowserSafeStrategy,
     restore_double_tone_undo: bool,
     toggle_hotkey: ToggleHotkey,
+    enabled_engines: &'a [String],
     profiles: SerializableProfiles<'a>,
     macros: BTreeMap<&'a str, &'a str>,
 }
@@ -215,6 +236,7 @@ pub fn serialize_config(cfg: &DaemonConfig) -> Result<String, ConfigError> {
         browser_safe_strategy: cfg.browser_safe_strategy,
         restore_double_tone_undo: cfg.restore_double_tone_undo,
         toggle_hotkey: cfg.toggle_hotkey,
+        enabled_engines: &cfg.enabled_engines,
         profiles: SerializableProfiles {
             auto_en: &cfg.auto_en_apps,
             browser_safe: &cfg.browser_safe_apps,
@@ -283,6 +305,10 @@ pub fn parse_config_str(raw: &str) -> Result<DaemonConfig, ConfigError> {
     }
     if let Some(hotkey) = parsed.toggle_hotkey {
         cfg.toggle_hotkey = hotkey;
+    }
+    if let Some(engines) = parsed.enabled_engines {
+        cfg.enabled_engines = EngineRegistry::normalize_enabled_engines(&engines)
+            .map_err(ConfigError::InvalidValue)?;
     }
     if let Some(profiles) = parsed.profiles {
         if let Some(auto_en) = profiles.auto_en {
