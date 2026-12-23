@@ -6,6 +6,8 @@ browser_safe_strategy = "space-backspace"
 
 restore_double_tone_undo = false
 
+toggle_hotkey = "ctrl+shift"
+
 [profiles]
 auto_en = [
 	"kitty",

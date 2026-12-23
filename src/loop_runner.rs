@@ -9,9 +9,9 @@ use std::time::{Duration, Instant};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
 
-use crate::config::{default_config_path, load_config, save_config_atomic};
+use crate::config::{DaemonConfig, default_config_path, load_config, save_config_atomic};
 use crate::context::{NiriEvent, NiriIpc, WindowContext};
-use crate::hotkey::{HotkeyOutcome, HotkeyTracker};
+use crate::hotkey::{HotkeyOutcome, HotkeyTracker, ToggleHotkey};
 use crate::injector::virtual_kb::{InjectorError, VirtualKeyboard};
 use crate::input::{DeviceManager, RawKeyEvent, UinputPassthrough, install_panic_ungrab_hook};
 use crate::ipc::{
@@ -21,6 +21,7 @@ use crate::router::{InputRouter, OutputOp};
 use crate::types::InputMode;
 
 const NIRI_RECONNECT_INTERVAL: Duration = Duration::from_secs(1);
+const HOTKEY_CAPTURE_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub struct SignalFd {
     fd: OwnedFd,
@@ -233,14 +234,21 @@ pub fn run_passthrough(collect_stats: bool, duration: Option<Duration>) -> io::R
                         eprintln!("emergency ungrab triggered (Ctrl+Alt+Shift+Escape)");
                         break 'event_loop;
                     }
-                    HotkeyOutcome::ToggleLanguage => {
+                    HotkeyOutcome::ToggleLanguage { swallow } => {
                         stats.toggles += 1;
-                        eprintln!("hotkey: Ctrl+Shift language toggle (#{})", stats.toggles);
-                        if let Err(err) = uinput.emit_key(ev.code, ev.value) {
+                        eprintln!(
+                            "hotkey: {} language toggle (#{})",
+                            hotkeys.toggle_hotkey().display_label(),
+                            stats.toggles
+                        );
+                        if !swallow
+                            && let Err(err) = uinput.emit_key(ev.code, ev.value)
+                        {
                             loop_err = Some(err);
                             break 'event_loop;
                         }
                     }
+                    HotkeyOutcome::SwallowKey => {}
                     HotkeyOutcome::None => {
                         if let Err(err) = uinput.emit_key(ev.code, ev.value) {
                             loop_err = Some(err);
@@ -292,22 +300,58 @@ pub struct DaemonStats {
     pub latencies_ns: Vec<u128>,
 }
 
-fn compute_poll_timeout(
-    now: Instant,
-    deadline: Option<Instant>,
-    retry_at: Option<Instant>,
-) -> Option<Timespec> {
-    let target = match (deadline, retry_at) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    }?;
+fn compute_poll_timeout(now: Instant, deadlines: &[Option<Instant>]) -> Option<Timespec> {
+    let target = deadlines.iter().copied().flatten().min()?;
     let rem = target.saturating_duration_since(now);
     Some(Timespec::try_from(rem).unwrap_or(Timespec {
         tv_sec: 0,
         tv_nsec: 0,
     }))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HotkeyCaptureLease {
+    holder_fd: RawFd,
+    expires_at: Instant,
+}
+
+impl HotkeyCaptureLease {
+    pub fn acquire(holder_fd: RawFd, now: Instant) -> Self {
+        Self {
+            holder_fd,
+            expires_at: now + HOTKEY_CAPTURE_TIMEOUT,
+        }
+    }
+
+    pub const fn holder_fd(self) -> RawFd {
+        self.holder_fd
+    }
+
+    pub const fn expires_at(self) -> Instant {
+        self.expires_at
+    }
+
+    pub const fn is_held_by(self, fd: RawFd) -> bool {
+        self.holder_fd == fd
+    }
+
+    pub fn is_expired_or_disconnected(self, now: Instant, ipc_server: &IpcServer) -> bool {
+        now >= self.expires_at || !ipc_server.has_client(self.holder_fd)
+    }
+}
+
+pub fn reconcile_hotkey_capture(
+    ipc_server: &IpcServer,
+    hotkeys: &mut HotkeyTracker,
+    hotkey_capture: &mut Option<HotkeyCaptureLease>,
+    now: Instant,
+) {
+    if let Some(lease) = *hotkey_capture
+        && lease.is_expired_or_disconnected(now, ipc_server)
+    {
+        *hotkey_capture = None;
+        hotkeys.set_capture_suspended(false);
+    }
 }
 
 fn sync_ipc_state(
@@ -351,9 +395,36 @@ pub struct IpcCommandCtx<'a> {
     pub config_path: Option<&'a Path>,
     pub context: &'a mut WindowContext,
     pub router: &'a mut InputRouter,
+    pub hotkeys: &'a mut HotkeyTracker,
+    pub hotkey_capture: &'a mut Option<HotkeyCaptureLease>,
     pub ipc_server: &'a mut IpcServer,
     pub last_ipc_state: &'a mut IpcStateEvent,
     pub stats: &'a mut DaemonStats,
+}
+
+fn persist_config_update(
+    fd: RawFd,
+    ctx: &mut IpcCommandCtx<'_>,
+    label: &str,
+    mutate: impl FnOnce(&mut DaemonConfig),
+) -> bool {
+    let target_path = match resolve_persist_config_path(ctx.config_path) {
+        Ok(path) => path,
+        Err(msg) => {
+            eprintln!("warning: ipc failed to persist {label}: {msg}");
+            send_ipc_error(ctx.ipc_server, fd, msg);
+            return false;
+        }
+    };
+    let mut updated_cfg = ctx.context.config().clone();
+    mutate(&mut updated_cfg);
+    if let Err(err) = save_config_atomic(&target_path, &updated_cfg) {
+        let msg = err.to_string();
+        eprintln!("warning: ipc failed to persist {label}: {msg}");
+        send_ipc_error(ctx.ipc_server, fd, msg);
+        return false;
+    }
+    true
 }
 
 pub fn handle_ipc_command(
@@ -396,8 +467,10 @@ pub fn handle_ipc_command(
             Ok(new_cfg) => {
                 let new_macros = new_cfg.macro_table();
                 let restore_double_tone_undo = new_cfg.restore_double_tone_undo;
+                let toggle_hotkey = new_cfg.toggle_hotkey;
                 ctx.context.reload_config(new_cfg);
                 ctx.router.reload_config(new_macros, restore_double_tone_undo);
+                ctx.hotkeys.set_toggle_hotkey(toggle_hotkey);
                 ctx.stats.config_reloads += 1;
                 if !sync_ipc_state(ctx.ipc_server, ctx.context, ctx.last_ipc_state) {
                     send_ipc_state(ctx.ipc_server, fd, ctx.last_ipc_state);
@@ -420,23 +493,12 @@ pub fn handle_ipc_command(
                 send_ipc_error(ctx.ipc_server, fd, "app_id must not be empty".to_string());
                 return;
             }
-            if persist {
-                let target_path = match resolve_persist_config_path(ctx.config_path) {
-                    Ok(path) => path,
-                    Err(msg) => {
-                        eprintln!("warning: ipc failed to persist app profile: {msg}");
-                        send_ipc_error(ctx.ipc_server, fd, msg);
-                        return;
-                    }
-                };
-                let mut updated_cfg = ctx.context.config().clone();
-                updated_cfg.set_app_profile(trimmed, profile);
-                if let Err(err) = save_config_atomic(&target_path, &updated_cfg) {
-                    let msg = err.to_string();
-                    eprintln!("warning: ipc failed to persist app profile: {msg}");
-                    send_ipc_error(ctx.ipc_server, fd, msg);
-                    return;
-                }
+            if persist
+                && !persist_config_update(fd, ctx, "app profile", |cfg| {
+                    cfg.set_app_profile(trimmed, profile);
+                })
+            {
+                return;
             }
             if ctx.context.set_app_profile(trimmed, profile) {
                 ctx.router.flush();
@@ -446,29 +508,49 @@ pub fn handle_ipc_command(
             }
         }
         Ok(IpcCommand::SetRestoreDoubleToneUndo { enabled, persist }) => {
-            if persist {
-                let target_path = match resolve_persist_config_path(ctx.config_path) {
-                    Ok(path) => path,
-                    Err(msg) => {
-                        eprintln!("warning: ipc failed to persist restore_double_tone_undo: {msg}");
-                        send_ipc_error(ctx.ipc_server, fd, msg);
-                        return;
-                    }
-                };
-                let mut updated_cfg = ctx.context.config().clone();
-                updated_cfg.restore_double_tone_undo = enabled;
-                if let Err(err) = save_config_atomic(&target_path, &updated_cfg) {
-                    let msg = err.to_string();
-                    eprintln!("warning: ipc failed to persist restore_double_tone_undo: {msg}");
-                    send_ipc_error(ctx.ipc_server, fd, msg);
-                    return;
-                }
+            if persist
+                && !persist_config_update(fd, ctx, "restore_double_tone_undo", |cfg| {
+                    cfg.restore_double_tone_undo = enabled;
+                })
+            {
+                return;
             }
             ctx.context.set_restore_double_tone_undo(enabled);
             ctx.router.set_restore_double_tone_undo(enabled);
             if !sync_ipc_state(ctx.ipc_server, ctx.context, ctx.last_ipc_state) {
                 send_ipc_state(ctx.ipc_server, fd, ctx.last_ipc_state);
             }
+        }
+        Ok(IpcCommand::SetToggleHotkey { hotkey, persist }) => {
+            let parsed = match ToggleHotkey::parse(&hotkey) {
+                Ok(parsed) => parsed,
+                Err(msg) => {
+                    send_ipc_error(ctx.ipc_server, fd, msg);
+                    return;
+                }
+            };
+            if persist
+                && !persist_config_update(fd, ctx, "toggle_hotkey", |cfg| {
+                    cfg.toggle_hotkey = parsed;
+                })
+            {
+                return;
+            }
+            ctx.context.set_toggle_hotkey(parsed);
+            ctx.hotkeys.set_toggle_hotkey(parsed);
+            if !sync_ipc_state(ctx.ipc_server, ctx.context, ctx.last_ipc_state) {
+                send_ipc_state(ctx.ipc_server, fd, ctx.last_ipc_state);
+            }
+        }
+        Ok(IpcCommand::SetHotkeyCapture { active }) => {
+            if active {
+                *ctx.hotkey_capture = Some(HotkeyCaptureLease::acquire(fd, Instant::now()));
+                ctx.hotkeys.set_capture_suspended(true);
+            } else if ctx.hotkey_capture.is_some_and(|lease| lease.is_held_by(fd)) {
+                *ctx.hotkey_capture = None;
+                ctx.hotkeys.set_capture_suspended(false);
+            }
+            send_ipc_state(ctx.ipc_server, fd, ctx.last_ipc_state);
         }
         Err(msg) => {
             send_ipc_error(ctx.ipc_server, fd, msg);
@@ -519,7 +601,7 @@ pub fn run_daemon(
     let mut last_ipc_state = IpcStateEvent::from_context(&context);
 
     eprintln!(
-        "daemon active: {} keyboard(s) {:?}, {} pointer(s) {:?}, niri={}, socket={}, vk_upload={}us, mode={:?} (emergency ungrab: Ctrl+Alt+Shift+Escape)",
+        "daemon active: {} keyboard(s) {:?}, {} pointer(s) {:?}, niri={}, socket={}, vk_upload={}us, mode={:?}, hotkey={} (emergency ungrab: Ctrl+Alt+Shift+Escape)",
         devices.keyboard_count(),
         devices.keyboard_names(),
         devices.pointer_count(),
@@ -532,9 +614,11 @@ pub fn run_daemon(
         ipc_server.path().display(),
         upload_dur.as_micros(),
         context.active_mode(),
+        context.toggle_hotkey(),
     );
 
-    let mut hotkeys = HotkeyTracker::new();
+    let mut hotkeys = HotkeyTracker::with_toggle(context.toggle_hotkey());
+    let mut hotkey_capture: Option<HotkeyCaptureLease> = None;
     let mut stats = DaemonStats::default();
     let mut vk_keymap_synced = false;
     let deadline = duration.map(|d| Instant::now() + d);
@@ -556,6 +640,7 @@ pub fn run_daemon(
         if deadline.is_some_and(|end| now >= end) {
             break;
         }
+        reconcile_hotkey_capture(&ipc_server, &mut hotkeys, &mut hotkey_capture, now);
         if niri_ipc.is_none() && next_niri_retry.is_some_and(|at| now >= at) {
             match NiriIpc::connect_from_env() {
                 Ok(Some(ipc)) => {
@@ -572,7 +657,14 @@ pub fn run_daemon(
             }
         }
 
-        let timeout = compute_poll_timeout(Instant::now(), deadline, next_niri_retry);
+        let timeout = compute_poll_timeout(
+            Instant::now(),
+            &[
+                deadline,
+                next_niri_retry,
+                hotkey_capture.map(HotkeyCaptureLease::expires_at),
+            ],
+        );
 
         ready_kbs.clear();
         ready_ptrs.clear();
@@ -663,8 +755,10 @@ pub fn run_daemon(
                     Ok(new_cfg) => {
                         let new_macros = new_cfg.macro_table();
                         let restore_double_tone_undo = new_cfg.restore_double_tone_undo;
+                        let toggle_hotkey = new_cfg.toggle_hotkey;
                         context.reload_config(new_cfg);
                         router.reload_config(new_macros, restore_double_tone_undo);
+                        hotkeys.set_toggle_hotkey(toggle_hotkey);
                         stats.config_reloads += 1;
                         sync_ipc_state(&mut ipc_server, &context, &mut last_ipc_state);
                         eprintln!("reloaded config (#{})", stats.config_reloads);
@@ -736,6 +830,8 @@ pub fn run_daemon(
                 config_path,
                 context: &mut context,
                 router: &mut router,
+                hotkeys: &mut hotkeys,
+                hotkey_capture: &mut hotkey_capture,
                 ipc_server: &mut ipc_server,
                 last_ipc_state: &mut last_ipc_state,
                 stats: &mut stats,
@@ -744,6 +840,13 @@ pub fn run_daemon(
                 handle_ipc_command(client_fd, cmd_res, &mut cmd_ctx);
             }
         }
+
+        reconcile_hotkey_capture(
+            &ipc_server,
+            &mut hotkeys,
+            &mut hotkey_capture,
+            Instant::now(),
+        );
 
         for &(fd, dead_hint) in &ready_kbs {
             key_buf.clear();
@@ -757,23 +860,27 @@ pub fn run_daemon(
                         eprintln!("emergency ungrab triggered (Ctrl+Alt+Shift+Escape)");
                         break 'event_loop;
                     }
-                    HotkeyOutcome::ToggleLanguage => {
+                    HotkeyOutcome::ToggleLanguage { swallow } => {
                         stats.toggles += 1;
                         let new_mode = context.toggle_active_mode();
                         router.flush();
                         sync_ipc_state(&mut ipc_server, &context, &mut last_ipc_state);
-                        if let Err(err) = uinput.emit_key(ev.code, ev.value) {
-                            loop_err = Some(err);
-                            break 'event_loop;
+                        if !swallow {
+                            if let Err(err) = uinput.emit_key(ev.code, ev.value) {
+                                loop_err = Some(err);
+                                break 'event_loop;
+                            }
+                            stats.uinput_events += 1;
                         }
-                        stats.uinput_events += 1;
                         eprintln!(
-                            "toggle (#{}): {:?} (app={:?})",
+                            "toggle (#{}): {:?} (app={:?}, hotkey={})",
                             stats.toggles,
                             new_mode,
-                            context.active_app_id()
+                            context.active_app_id(),
+                            hotkeys.toggle_hotkey(),
                         );
                     }
+                    HotkeyOutcome::SwallowKey => {}
                     HotkeyOutcome::None => {
                         let start = collect_stats.then(Instant::now);
                         ops_buf.clear();

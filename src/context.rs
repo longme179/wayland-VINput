@@ -9,6 +9,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::config::{BrowserSafeStrategy, DaemonConfig};
+use crate::hotkey::ToggleHotkey;
 use crate::types::{AppProfile, InputMode, WindowId};
 
 const MAX_LINE_BUFFER_BYTES: usize = 1024 * 1024;
@@ -285,6 +286,10 @@ impl WindowContext {
         self.config.restore_double_tone_undo
     }
 
+    pub fn toggle_hotkey(&self) -> ToggleHotkey {
+        self.config.toggle_hotkey
+    }
+
     pub fn config(&self) -> &DaemonConfig {
         &self.config
     }
@@ -311,6 +316,15 @@ impl WindowContext {
             false
         } else {
             self.config.restore_double_tone_undo = enabled;
+            true
+        }
+    }
+
+    pub fn set_toggle_hotkey(&mut self, hotkey: ToggleHotkey) -> bool {
+        if self.config.toggle_hotkey == hotkey {
+            false
+        } else {
+            self.config.toggle_hotkey = hotkey;
             true
         }
     }

@@ -1,7 +1,8 @@
 use std::process::Command as ProcessCommand;
 
+use evdev::KeyCode;
 use wayland_vinput::cli::{Command, parse_args};
-use wayland_vinput::hotkey::{HotkeyOutcome, HotkeyTracker};
+use wayland_vinput::hotkey::{HotkeyOutcome, HotkeyTracker, ToggleHotkey};
 use wayland_vinput::input::{
     DeviceCapabilities, DeviceRole, IGNORED_DEVICE_NAMES, KeyBitset, VIRTUAL_DEVICE_NAME,
     classify_device, install_panic_ungrab_hook, is_pointer_flush_event,
@@ -14,18 +15,22 @@ const EV_KEY: u16 = 1;
 const EV_REL: u16 = 2;
 const EV_ABS: u16 = 3;
 
-const KEY_ESC: u16 = 1;
-const KEY_TAB: u16 = 15;
-const KEY_LEFTCTRL: u16 = 29;
-const KEY_A: u16 = 30;
-const KEY_LEFTSHIFT: u16 = 42;
-const KEY_C: u16 = 46;
-const KEY_RIGHTSHIFT: u16 = 54;
-const KEY_LEFTALT: u16 = 56;
-const KEY_RIGHTCTRL: u16 = 97;
-const KEY_RIGHTALT: u16 = 100;
-const KEY_LEFTMETA: u16 = 125;
-const KEY_RIGHTMETA: u16 = 126;
+const KEY_ESC: u16 = KeyCode::KEY_ESC.code();
+const KEY_TAB: u16 = KeyCode::KEY_TAB.code();
+const KEY_LEFTCTRL: u16 = KeyCode::KEY_LEFTCTRL.code();
+const KEY_A: u16 = KeyCode::KEY_A.code();
+const KEY_GRAVE: u16 = KeyCode::KEY_GRAVE.code();
+const KEY_LEFTSHIFT: u16 = KeyCode::KEY_LEFTSHIFT.code();
+const KEY_Z: u16 = KeyCode::KEY_Z.code();
+const KEY_C: u16 = KeyCode::KEY_C.code();
+const KEY_RIGHTSHIFT: u16 = KeyCode::KEY_RIGHTSHIFT.code();
+const KEY_LEFTALT: u16 = KeyCode::KEY_LEFTALT.code();
+const KEY_SPACE: u16 = KeyCode::KEY_SPACE.code();
+const KEY_F12: u16 = KeyCode::KEY_F12.code();
+const KEY_RIGHTCTRL: u16 = KeyCode::KEY_RIGHTCTRL.code();
+const KEY_RIGHTALT: u16 = KeyCode::KEY_RIGHTALT.code();
+const KEY_LEFTMETA: u16 = KeyCode::KEY_LEFTMETA.code();
+const KEY_RIGHTMETA: u16 = KeyCode::KEY_RIGHTMETA.code();
 
 const BTN_LEFT: u16 = 0x110;
 const BTN_RIGHT: u16 = 0x111;
@@ -310,7 +315,7 @@ fn ctrl_shift_clean_taps_toggle_in_all_orders_and_sides() {
                 HotkeyOutcome::None,
                 HotkeyOutcome::None,
                 HotkeyOutcome::None,
-                HotkeyOutcome::ToggleLanguage,
+                HotkeyOutcome::ToggleLanguage { swallow: false },
             ],
             "failed on sequence {seq:?}"
         );
@@ -410,7 +415,7 @@ fn poisoned_ctrl_shift_chords_never_toggle() {
     assert_eq!(tracker.on_key(KEY_LEFTSHIFT, 0), HotkeyOutcome::None);
     assert_eq!(
         tracker.on_key(KEY_LEFTCTRL, 0),
-        HotkeyOutcome::ToggleLanguage
+        HotkeyOutcome::ToggleLanguage { swallow: false }
     );
 }
 
@@ -436,7 +441,7 @@ fn key_repeat_while_holding_ctrl_shift_still_toggles_cleanly() {
     assert_eq!(tracker.on_key(KEY_LEFTSHIFT, 0), HotkeyOutcome::None);
     assert_eq!(
         tracker.on_key(KEY_LEFTCTRL, 0),
-        HotkeyOutcome::ToggleLanguage
+        HotkeyOutcome::ToggleLanguage { swallow: false }
     );
 }
 
@@ -578,4 +583,421 @@ fn cli_passthrough_args_parse_and_validate() {
 fn signal_fd_initializes_and_drains_empty_without_blocking() {
     let sfd = SignalFd::new().expect("failed to initialize SignalFd");
     assert_eq!(sfd.drain_signal().expect("drain_signal failed"), None);
+}
+
+#[test]
+fn toggle_hotkey_parse_display_keycaps_and_serde_round_trips() {
+    let default_hotkey = ToggleHotkey::default();
+    assert_eq!(default_hotkey, ToggleHotkey::DEFAULT);
+    assert_eq!(default_hotkey.to_string(), "ctrl+shift");
+    assert_eq!(default_hotkey.keycap_labels(), vec!["Ctrl", "Shift"]);
+    assert_eq!(default_hotkey.display_label(), "Ctrl+Shift");
+    assert!(default_hotkey.is_modifier_chord());
+    assert!(!default_hotkey.is_key_chord());
+    assert_eq!(
+        default_hotkey.modifiers(),
+        ModifierMask::CTRL.with(ModifierMask::SHIFT)
+    );
+    assert_eq!(default_hotkey.key_code(), None);
+    assert_eq!(ToggleHotkey::parse("ctrl+shift"), Ok(default_hotkey));
+
+    let cases: Vec<(&str, ToggleHotkey, &str, &[&str], &str)> = vec![
+        (
+            "ctrl+shift",
+            ToggleHotkey::modifier_chord(ModifierMask::CTRL.with(ModifierMask::SHIFT)).unwrap(),
+            "ctrl+shift",
+            &["Ctrl", "Shift"],
+            "Ctrl+Shift",
+        ),
+        (
+            "Shift+Control",
+            ToggleHotkey::modifier_chord(ModifierMask::CTRL.with(ModifierMask::SHIFT)).unwrap(),
+            "ctrl+shift",
+            &["Ctrl", "Shift"],
+            "Ctrl+Shift",
+        ),
+        (
+            "alt+shift",
+            ToggleHotkey::modifier_chord(ModifierMask::ALT.with(ModifierMask::SHIFT)).unwrap(),
+            "alt+shift",
+            &["Alt", "Shift"],
+            "Alt+Shift",
+        ),
+        (
+            "ctrl+alt",
+            ToggleHotkey::modifier_chord(ModifierMask::CTRL.with(ModifierMask::ALT)).unwrap(),
+            "ctrl+alt",
+            &["Ctrl", "Alt"],
+            "Ctrl+Alt",
+        ),
+        (
+            "super+shift",
+            ToggleHotkey::modifier_chord(ModifierMask::SUPER.with(ModifierMask::SHIFT)).unwrap(),
+            "shift+super",
+            &["Shift", "Super"],
+            "Shift+Super",
+        ),
+        (
+            "shift+alt+ctrl",
+            ToggleHotkey::modifier_chord(
+                ModifierMask::CTRL
+                    .with(ModifierMask::ALT)
+                    .with(ModifierMask::SHIFT),
+            )
+            .unwrap(),
+            "ctrl+alt+shift",
+            &["Ctrl", "Alt", "Shift"],
+            "Ctrl+Alt+Shift",
+        ),
+        (
+            " Alt + Z ",
+            ToggleHotkey::key_chord(ModifierMask::ALT, KEY_Z).unwrap(),
+            "alt+z",
+            &["Alt", "Z"],
+            "Alt+Z",
+        ),
+        (
+            "ctrl+space",
+            ToggleHotkey::key_chord(ModifierMask::CTRL, KEY_SPACE).unwrap(),
+            "ctrl+space",
+            &["Ctrl", "Space"],
+            "Ctrl+Space",
+        ),
+        (
+            "shift+ctrl+space",
+            ToggleHotkey::key_chord(ModifierMask::CTRL.with(ModifierMask::SHIFT), KEY_SPACE)
+                .unwrap(),
+            "ctrl+shift+space",
+            &["Ctrl", "Shift", "Space"],
+            "Ctrl+Shift+Space",
+        ),
+        (
+            "Alt+`",
+            ToggleHotkey::key_chord(ModifierMask::ALT, KEY_GRAVE).unwrap(),
+            "alt+grave",
+            &["Alt", "`"],
+            "Alt+`",
+        ),
+        (
+            "Meta+Space",
+            ToggleHotkey::key_chord(ModifierMask::SUPER, KEY_SPACE).unwrap(),
+            "super+space",
+            &["Super", "Space"],
+            "Super+Space",
+        ),
+        (
+            "f12",
+            ToggleHotkey::key_chord(ModifierMask::NONE, KEY_F12).unwrap(),
+            "f12",
+            &["F12"],
+            "F12",
+        ),
+        (
+            "pause",
+            ToggleHotkey::key_chord(ModifierMask::NONE, KeyCode::KEY_PAUSE.code()).unwrap(),
+            "pause",
+            &["Pause"],
+            "Pause",
+        ),
+        (
+            "scrolllock",
+            ToggleHotkey::key_chord(ModifierMask::NONE, KeyCode::KEY_SCROLLLOCK.code()).unwrap(),
+            "scrolllock",
+            &["ScrollLock"],
+            "ScrollLock",
+        ),
+        (
+            "insert",
+            ToggleHotkey::key_chord(ModifierMask::NONE, KeyCode::KEY_INSERT.code()).unwrap(),
+            "insert",
+            &["Insert"],
+            "Insert",
+        ),
+        (
+            "capslock",
+            ToggleHotkey::key_chord(ModifierMask::NONE, KeyCode::KEY_CAPSLOCK.code()).unwrap(),
+            "capslock",
+            &["CapsLock"],
+            "CapsLock",
+        ),
+        (
+            "Win+Return",
+            ToggleHotkey::key_chord(ModifierMask::SUPER, KeyCode::KEY_ENTER.code()).unwrap(),
+            "super+enter",
+            &["Super", "Enter"],
+            "Super+Enter",
+        ),
+        (
+            "Mod+Escape",
+            ToggleHotkey::key_chord(ModifierMask::SUPER, KEY_ESC).unwrap(),
+            "super+esc",
+            &["Super", "Esc"],
+            "Super+Esc",
+        ),
+    ];
+
+    for (raw, expected, canonical, expected_keycaps, expected_display) in cases {
+        let parsed = ToggleHotkey::parse(raw)
+            .unwrap_or_else(|err| panic!("expected {raw:?} to parse, got error: {err}"));
+        assert_eq!(parsed, expected, "parsed mismatch for {raw:?}");
+        assert_eq!(parsed.to_string(), canonical, "canonical mismatch for {raw:?}");
+        assert_eq!(
+            parsed.keycap_labels(),
+            expected_keycaps
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect::<Vec<_>>(),
+            "keycaps mismatch for {raw:?}"
+        );
+        assert_eq!(parsed.display_label(), expected_display);
+        assert_eq!(parsed.is_key_chord(), parsed.key_code().is_some());
+        assert_eq!(parsed.is_modifier_chord(), parsed.key_code().is_none());
+
+        let json = serde_json::to_string(&parsed).expect("serialize ToggleHotkey");
+        assert_eq!(json, format!("\"{canonical}\""));
+        let reparsed: ToggleHotkey =
+            serde_json::from_str(&json).expect("deserialize ToggleHotkey");
+        assert_eq!(reparsed, parsed);
+    }
+
+    for f_num in 1..=12 {
+        let raw = format!("f{f_num}");
+        let parsed = ToggleHotkey::parse(&raw).expect("standalone function key");
+        assert_eq!(parsed.to_string(), raw);
+        assert_eq!(parsed.display_label(), format!("F{f_num}"));
+        assert!(parsed.is_key_chord());
+        assert!(parsed.modifiers().is_empty());
+    }
+}
+
+#[test]
+fn toggle_hotkey_parse_rejects_invalid_and_unsafe_inputs() {
+    assert!(ToggleHotkey::modifier_chord(ModifierMask::NONE).is_err());
+    assert!(ToggleHotkey::modifier_chord(ModifierMask::CTRL).is_err());
+    assert!(ToggleHotkey::modifier_chord(ModifierMask(0xff)).is_err());
+    assert!(ToggleHotkey::key_chord(ModifierMask::NONE, KEY_Z).is_err());
+    assert!(ToggleHotkey::key_chord(ModifierMask::ALT, 9999).is_err());
+    assert!(ToggleHotkey::key_chord(ModifierMask(0x80), KEY_Z).is_err());
+    assert!(
+        ToggleHotkey::key_chord(
+            ModifierMask::CTRL
+                .with(ModifierMask::ALT)
+                .with(ModifierMask::SHIFT),
+            KEY_ESC,
+        )
+        .is_err()
+    );
+
+    let invalid_cases = [
+        "",
+        "   ",
+        "+",
+        "ctrl+",
+        "+z",
+        "ctrl++z",
+        "ctrl+ +z",
+        "ctrl",
+        "shift",
+        "alt",
+        "super",
+        "control",
+        "meta",
+        "z",
+        "a",
+        "0",
+        "space",
+        "enter",
+        "tab",
+        "backspace",
+        "esc",
+        "escape",
+        "grave",
+        "`",
+        "up",
+        "delete",
+        "home",
+        "ctrl+ctrl+z",
+        "control+ctrl+shift",
+        "super+meta",
+        "ctrl+a+b",
+        "alt+z+space",
+        "f1+f2",
+        "ctrl+bogus",
+        "hyper+z",
+        "ctrl+alt+shift+esc",
+        "Shift+Control+Alt+Escape",
+    ];
+
+    for raw in invalid_cases {
+        assert!(
+            ToggleHotkey::parse(raw).is_err(),
+            "expected {raw:?} to be rejected"
+        );
+        let json = serde_json::to_string(raw).expect("encode json string");
+        assert!(
+            serde_json::from_str::<ToggleHotkey>(&json).is_err(),
+            "expected serde to reject {raw:?}"
+        );
+    }
+}
+
+#[test]
+fn key_chord_toggles_and_swallows_press_repeat_and_release() {
+    let alt_z = ToggleHotkey::parse("alt+z").expect("parse alt+z");
+    let mut tracker = HotkeyTracker::with_toggle(alt_z);
+    assert_eq!(tracker.toggle_hotkey(), alt_z);
+
+    assert_eq!(tracker.on_key(KEY_LEFTALT, 1), HotkeyOutcome::None);
+    assert_eq!(
+        tracker.on_key(KEY_Z, 1),
+        HotkeyOutcome::ToggleLanguage { swallow: true }
+    );
+    assert_eq!(tracker.on_key(KEY_Z, 2), HotkeyOutcome::SwallowKey);
+    assert_eq!(tracker.on_key(KEY_Z, 0), HotkeyOutcome::SwallowKey);
+    assert_eq!(tracker.on_key(KEY_LEFTALT, 0), HotkeyOutcome::None);
+
+    assert_eq!(tracker.on_key(KEY_RIGHTALT, 1), HotkeyOutcome::None);
+    assert_eq!(
+        tracker.on_key(KEY_Z, 1),
+        HotkeyOutcome::ToggleLanguage { swallow: true }
+    );
+    assert_eq!(tracker.on_key(KEY_RIGHTALT, 0), HotkeyOutcome::None);
+    assert_eq!(tracker.on_key(KEY_Z, 2), HotkeyOutcome::SwallowKey);
+    assert_eq!(tracker.on_key(KEY_Z, 0), HotkeyOutcome::SwallowKey);
+
+    assert_eq!(tracker.on_key(KEY_Z, 1), HotkeyOutcome::None);
+    assert_eq!(tracker.on_key(KEY_Z, 0), HotkeyOutcome::None);
+
+    assert_eq!(tracker.on_key(KEY_LEFTCTRL, 1), HotkeyOutcome::None);
+    assert_eq!(tracker.on_key(KEY_LEFTALT, 1), HotkeyOutcome::None);
+    assert_eq!(tracker.on_key(KEY_Z, 1), HotkeyOutcome::None);
+    assert_eq!(tracker.on_key(KEY_Z, 2), HotkeyOutcome::None);
+    assert_eq!(tracker.on_key(KEY_Z, 0), HotkeyOutcome::None);
+    assert_eq!(tracker.on_key(KEY_LEFTALT, 0), HotkeyOutcome::None);
+    assert_eq!(tracker.on_key(KEY_LEFTCTRL, 0), HotkeyOutcome::None);
+
+    let ctrl_space = ToggleHotkey::parse("ctrl+space").expect("parse ctrl+space");
+    tracker.set_toggle_hotkey(ctrl_space);
+    assert_eq!(tracker.on_key(KEY_LEFTCTRL, 1), HotkeyOutcome::None);
+    assert_eq!(
+        tracker.on_key(KEY_SPACE, 1),
+        HotkeyOutcome::ToggleLanguage { swallow: true }
+    );
+    assert_eq!(tracker.on_key(KEY_SPACE, 2), HotkeyOutcome::SwallowKey);
+    assert_eq!(tracker.on_key(KEY_SPACE, 0), HotkeyOutcome::SwallowKey);
+    assert_eq!(tracker.on_key(KEY_LEFTCTRL, 0), HotkeyOutcome::None);
+}
+
+#[test]
+fn standalone_function_key_chord_requires_exact_empty_modifiers_and_swallows() {
+    let f12 = ToggleHotkey::parse("f12").expect("parse f12");
+    let mut tracker = HotkeyTracker::with_toggle(f12);
+
+    assert_eq!(tracker.on_key(KEY_LEFTSHIFT, 1), HotkeyOutcome::None);
+    assert_eq!(tracker.on_key(KEY_F12, 1), HotkeyOutcome::None);
+    assert_eq!(tracker.on_key(KEY_F12, 2), HotkeyOutcome::None);
+    assert_eq!(tracker.on_key(KEY_F12, 0), HotkeyOutcome::None);
+    assert_eq!(tracker.on_key(KEY_LEFTSHIFT, 0), HotkeyOutcome::None);
+
+    assert_eq!(
+        tracker.on_key(KEY_F12, 1),
+        HotkeyOutcome::ToggleLanguage { swallow: true }
+    );
+    assert_eq!(tracker.on_key(KEY_F12, 2), HotkeyOutcome::SwallowKey);
+    assert_eq!(tracker.on_key(KEY_F12, 0), HotkeyOutcome::SwallowKey);
+}
+
+#[test]
+fn generalized_modifier_chords_support_alt_shift_and_three_mod_chords_with_poisoning() {
+    let alt_shift = ToggleHotkey::parse("alt+shift").expect("parse alt+shift");
+    let mut tracker = HotkeyTracker::with_toggle(alt_shift);
+
+    assert_eq!(tracker.on_key(KEY_LEFTALT, 1), HotkeyOutcome::None);
+    assert_eq!(tracker.on_key(KEY_LEFTSHIFT, 1), HotkeyOutcome::None);
+    assert_eq!(tracker.on_key(KEY_LEFTSHIFT, 0), HotkeyOutcome::None);
+    assert_eq!(
+        tracker.on_key(KEY_LEFTALT, 0),
+        HotkeyOutcome::ToggleLanguage { swallow: false }
+    );
+
+    assert_eq!(tracker.on_key(KEY_RIGHTSHIFT, 1), HotkeyOutcome::None);
+    assert_eq!(tracker.on_key(KEY_RIGHTALT, 1), HotkeyOutcome::None);
+    assert_eq!(tracker.on_key(KEY_RIGHTALT, 0), HotkeyOutcome::None);
+    assert_eq!(
+        tracker.on_key(KEY_RIGHTSHIFT, 0),
+        HotkeyOutcome::ToggleLanguage { swallow: false }
+    );
+
+    assert_eq!(tracker.on_key(KEY_LEFTALT, 1), HotkeyOutcome::None);
+    assert_eq!(tracker.on_key(KEY_LEFTSHIFT, 1), HotkeyOutcome::None);
+    assert_eq!(tracker.on_key(KEY_A, 1), HotkeyOutcome::None);
+    assert_eq!(tracker.on_key(KEY_A, 0), HotkeyOutcome::None);
+    assert_eq!(tracker.on_key(KEY_LEFTSHIFT, 0), HotkeyOutcome::None);
+    assert_eq!(tracker.on_key(KEY_LEFTALT, 0), HotkeyOutcome::None);
+
+    assert_eq!(tracker.on_key(KEY_LEFTALT, 1), HotkeyOutcome::None);
+    assert_eq!(tracker.on_key(KEY_LEFTSHIFT, 1), HotkeyOutcome::None);
+    tracker.on_pointer_activity();
+    assert_eq!(tracker.on_key(KEY_LEFTSHIFT, 0), HotkeyOutcome::None);
+    assert_eq!(tracker.on_key(KEY_LEFTALT, 0), HotkeyOutcome::None);
+
+    let three_mod = ToggleHotkey::parse("ctrl+alt+shift").expect("parse ctrl+alt+shift");
+    tracker.set_toggle_hotkey(three_mod);
+
+    assert_eq!(tracker.on_key(KEY_LEFTCTRL, 1), HotkeyOutcome::None);
+    assert_eq!(tracker.on_key(KEY_LEFTALT, 1), HotkeyOutcome::None);
+    assert_eq!(tracker.on_key(KEY_LEFTALT, 0), HotkeyOutcome::None);
+    assert_eq!(tracker.on_key(KEY_LEFTCTRL, 0), HotkeyOutcome::None);
+
+    assert_eq!(tracker.on_key(KEY_LEFTCTRL, 1), HotkeyOutcome::None);
+    assert_eq!(tracker.on_key(KEY_LEFTALT, 1), HotkeyOutcome::None);
+    assert_eq!(tracker.on_key(KEY_LEFTSHIFT, 1), HotkeyOutcome::None);
+    assert_eq!(tracker.on_key(KEY_LEFTALT, 0), HotkeyOutcome::None);
+    assert_eq!(tracker.on_key(KEY_LEFTSHIFT, 0), HotkeyOutcome::None);
+    assert_eq!(
+        tracker.on_key(KEY_LEFTCTRL, 0),
+        HotkeyOutcome::ToggleLanguage { swallow: false }
+    );
+}
+
+#[test]
+fn capture_suspended_suppresses_toggles_but_preserves_emergency_release_and_swallowed_keyup() {
+    let mut tracker = HotkeyTracker::new();
+    assert!(!tracker.is_capture_suspended());
+
+    tracker.set_capture_suspended(true);
+    assert!(tracker.is_capture_suspended());
+    assert_eq!(tracker.on_key(KEY_LEFTCTRL, 1), HotkeyOutcome::None);
+    assert_eq!(tracker.on_key(KEY_LEFTSHIFT, 1), HotkeyOutcome::None);
+    assert_eq!(tracker.on_key(KEY_LEFTSHIFT, 0), HotkeyOutcome::None);
+    assert_eq!(tracker.on_key(KEY_LEFTCTRL, 0), HotkeyOutcome::None);
+
+    assert_eq!(tracker.on_key(KEY_LEFTCTRL, 1), HotkeyOutcome::None);
+    assert_eq!(tracker.on_key(KEY_LEFTALT, 1), HotkeyOutcome::None);
+    assert_eq!(tracker.on_key(KEY_LEFTSHIFT, 1), HotkeyOutcome::None);
+    assert_eq!(
+        tracker.on_key(KEY_ESC, 1),
+        HotkeyOutcome::EmergencyRelease
+    );
+    tracker.reset();
+    assert!(tracker.is_capture_suspended());
+    assert_eq!(tracker.toggle_hotkey(), ToggleHotkey::default());
+
+    let alt_z = ToggleHotkey::parse("alt+z").expect("parse alt+z");
+    tracker.set_toggle_hotkey(alt_z);
+    assert_eq!(tracker.on_key(KEY_LEFTALT, 1), HotkeyOutcome::None);
+    assert_eq!(tracker.on_key(KEY_Z, 1), HotkeyOutcome::None);
+    assert_eq!(tracker.on_key(KEY_Z, 0), HotkeyOutcome::None);
+    assert_eq!(tracker.on_key(KEY_LEFTALT, 0), HotkeyOutcome::None);
+
+    tracker.set_capture_suspended(false);
+    assert!(!tracker.is_capture_suspended());
+    assert_eq!(tracker.on_key(KEY_LEFTALT, 1), HotkeyOutcome::None);
+    assert_eq!(
+        tracker.on_key(KEY_Z, 1),
+        HotkeyOutcome::ToggleLanguage { swallow: true }
+    );
+    tracker.set_capture_suspended(true);
+    assert_eq!(tracker.on_key(KEY_Z, 0), HotkeyOutcome::SwallowKey);
+    assert_eq!(tracker.on_key(KEY_LEFTALT, 0), HotkeyOutcome::None);
 }

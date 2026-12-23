@@ -36,9 +36,12 @@ fn domain_types_behave_as_defined() {
         .with(ModifierMask::SHIFT)
         .with(ModifierMask::CTRL);
     assert!(!mods.is_empty());
+    assert_eq!(mods.count(), 2);
     assert!(mods.contains(ModifierMask::SHIFT));
     assert!(mods.contains(ModifierMask::CTRL));
     assert!(!mods.contains(ModifierMask::ALT));
+    assert!(mods.intersects(ModifierMask::CTRL.with(ModifierMask::ALT)));
+    assert!(!mods.intersects(ModifierMask::ALT.with(ModifierMask::SUPER)));
     assert!(mods.has_non_shift());
     assert_eq!(mods.xkb_mods_depressed(), (1 << 0) | (1 << 2));
 

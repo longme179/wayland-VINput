@@ -36,6 +36,16 @@ fn sample_state(
     app_id: &str,
     restore_double_tone_undo: bool,
 ) -> IpcStateEvent {
+    sample_state_with_hotkey(enabled, profile, app_id, restore_double_tone_undo, "ctrl+shift")
+}
+
+fn sample_state_with_hotkey(
+    enabled: bool,
+    profile: AppProfile,
+    app_id: &str,
+    restore_double_tone_undo: bool,
+    toggle_hotkey: &str,
+) -> IpcStateEvent {
     IpcStateEvent {
         enabled,
         mode: "telex".to_string(),
@@ -44,6 +54,7 @@ fn sample_state(
         window_id: if app_id.is_empty() { None } else { Some(42) },
         restore_double_tone_undo,
         browser_safe_strategy: BrowserSafeStrategy::SpaceBackspace,
+        toggle_hotkey: toggle_hotkey.to_string(),
     }
 }
 
@@ -134,10 +145,14 @@ fn render_badge_icon_produces_valid_distinct_argb32_badges() {
         assert_ne!(en.data, off.data);
 
         let vi_fill = pixel_argb(&vi, mid, size as usize / 6);
-        assert_eq!(vi_fill, [255, 225, 29, 72]);
+        assert_eq!(vi_fill, [255, 0, 113, 227]);
+        assert!(vi_fill[3] > vi_fill[1]);
 
         let en_fill = pixel_argb(&en, mid, size as usize / 6);
-        assert_eq!(en_fill, [255, 71, 85, 105]);
+        assert_eq!(en_fill, [255, 72, 72, 74]);
+
+        let off_fill = pixel_argb(&off, mid, size as usize / 6);
+        assert_eq!(off_fill, [255, 44, 44, 46]);
 
         let has_bright_vi_glyph = vi
             .data
@@ -150,7 +165,7 @@ fn render_badge_icon_produces_valid_distinct_argb32_badges() {
         let has_off_glyph = off
             .data
             .chunks_exact(4)
-            .any(|px| px[0] == 255 && px[1] >= 195 && px[2] >= 205 && px[3] >= 215);
+            .any(|px| px[0] == 255 && px[1] >= 170 && px[2] >= 170 && px[3] >= 174);
         assert!(has_bright_vi_glyph);
         assert!(has_bright_en_glyph);
         assert!(has_off_glyph);
@@ -244,48 +259,58 @@ fn tray_state_metadata_and_menu_structure_reflect_offline_and_online_profiles() 
 
     let profile_cases = [
         (
-            sample_state(true, AppProfile::StandardVi, "org.telegram.desktop", false),
+            sample_state_with_hotkey(
+                true,
+                AppProfile::StandardVi,
+                "org.telegram.desktop",
+                false,
+                "ctrl+shift",
+            ),
             BadgeKind::Vietnamese,
             "VINput · VI",
             "VINput · Vietnamese (Telex)",
-            "org.telegram.desktop · Standard VI",
+            "org.telegram.desktop · Standard VI · Ctrl+Shift",
             "Window: org.telegram.desktop (Standard VI)",
+            "Vietnamese (Telex)  [Ctrl+Shift]",
             "Profile: org.telegram.desktop",
             true,
             0usize,
             true,
         ),
         (
-            sample_state(true, AppProfile::BrowserSafe, "helium", true),
+            sample_state_with_hotkey(true, AppProfile::BrowserSafe, "helium", true, "alt+z"),
             BadgeKind::Vietnamese,
             "VINput · VI",
             "VINput · Vietnamese (Telex)",
-            "helium · Browser-Safe",
+            "helium · Browser-Safe · Alt+Z",
             "Window: helium (Browser-Safe)",
+            "Vietnamese (Telex)  [Alt+Z]",
             "Profile: helium",
             true,
             1usize,
             false,
         ),
         (
-            sample_state(false, AppProfile::AutoEn, "kitty", false),
+            sample_state_with_hotkey(false, AppProfile::AutoEn, "kitty", false, "ctrl+space"),
             BadgeKind::English,
             "VINput · EN",
             "VINput · English",
-            "kitty · Auto-EN",
+            "kitty · Auto-EN · Ctrl+Space",
             "Window: kitty (Auto-EN)",
+            "Vietnamese (Telex)  [Ctrl+Space]",
             "Profile: kitty",
             true,
             2usize,
             true,
         ),
         (
-            sample_state(false, AppProfile::StandardVi, "", true),
+            sample_state_with_hotkey(false, AppProfile::StandardVi, "", true, "alt+grave"),
             BadgeKind::English,
             "VINput · EN",
             "VINput · English",
-            "Standard VI",
+            "Standard VI · Alt+`",
             "VINput (Standard VI)",
+            "Vietnamese (Telex)  [Alt+`]",
             "App Profile",
             false,
             0usize,
@@ -300,6 +325,7 @@ fn tray_state_metadata_and_menu_structure_reflect_offline_and_online_profiles() 
         expected_tip_title,
         expected_tip_desc,
         expected_header,
+        expected_toggle_label,
         expected_submenu_label,
         expected_submenu_enabled,
         expected_radio,
@@ -326,6 +352,7 @@ fn tray_state_metadata_and_menu_structure_reflect_offline_and_online_profiles() 
         }
         match &menu[1] {
             MenuItem::Checkmark(item) => {
+                assert_eq!(item.label, expected_toggle_label);
                 assert_eq!(item.checked, expected_vi_checked);
                 assert!(item.enabled);
             }
@@ -370,6 +397,19 @@ fn tray_state_metadata_and_menu_structure_reflect_offline_and_online_profiles() 
     tray.mark_offline();
     assert_eq!(tray.badge_kind(), BadgeKind::Offline);
     assert!(tray.active_state().is_none());
+
+    tray.apply_state(sample_state_with_hotkey(
+        true,
+        AppProfile::StandardVi,
+        "helium",
+        false,
+        "",
+    ));
+    assert_eq!(tray.tool_tip().description, "helium · Standard VI");
+    match &tray.menu()[1] {
+        MenuItem::Checkmark(item) => assert_eq!(item.label, "Vietnamese (Telex)"),
+        other => panic!("expected toggle checkmark, got {other:?}"),
+    }
 }
 
 #[test]

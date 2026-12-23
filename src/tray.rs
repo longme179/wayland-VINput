@@ -16,6 +16,7 @@ use rustix::event::{EventfdFlags, PollFd, PollFlags, Timespec, eventfd, poll};
 use rustix::io::Errno;
 
 use crate::cli::launch_gui;
+use crate::hotkey::ToggleHotkey;
 use crate::ipc::{
     IpcCommand, IpcErrorReply, IpcStateEvent, default_socket_path, ignore_sigpipe, send_command,
 };
@@ -110,6 +111,16 @@ fn profile_short_label(profile: AppProfile) -> &'static str {
     }
 }
 
+fn format_hotkey_label(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    ToggleHotkey::parse(trimmed)
+        .map(|hotkey| hotkey.display_label())
+        .unwrap_or_else(|_| trimmed.to_string())
+}
+
 fn profile_to_radio_index(profile: AppProfile) -> usize {
     match profile {
         AppProfile::StandardVi => 0,
@@ -194,10 +205,16 @@ impl ksni::Tray for TrayState {
             BadgeKind::Offline => "VINput · Daemon Offline".into(),
         };
         let description = match self.active_state() {
-            Some(state) if !state.app_id.is_empty() => {
-                format!("{} · {}", state.app_id, profile_short_label(state.profile))
+            Some(state) => {
+                let profile = profile_short_label(state.profile);
+                let hotkey = format_hotkey_label(&state.toggle_hotkey);
+                match (!state.app_id.is_empty(), !hotkey.is_empty()) {
+                    (true, true) => format!("{} · {} · {}", state.app_id, profile, hotkey),
+                    (true, false) => format!("{} · {}", state.app_id, profile),
+                    (false, true) => format!("{profile} · {hotkey}"),
+                    (false, false) => profile.to_string(),
+                }
             }
-            Some(state) => profile_short_label(state.profile).to_string(),
             None => "Waiting for wayland-vinput daemon".to_string(),
         };
         ToolTip {
@@ -238,6 +255,17 @@ impl ksni::Tray for TrayState {
 
         let selected_profile = active.map_or(0, |s| profile_to_radio_index(s.profile));
         let strict_undo_checked = active.is_some_and(|s| !s.restore_double_tone_undo);
+        let toggle_label = match active {
+            Some(state) => {
+                let hotkey = format_hotkey_label(&state.toggle_hotkey);
+                if hotkey.is_empty() {
+                    "Vietnamese (Telex)".to_string()
+                } else {
+                    format!("Vietnamese (Telex)  [{hotkey}]")
+                }
+            }
+            None => "Vietnamese (Telex)".to_string(),
+        };
 
         vec![
             StandardItem {
@@ -247,7 +275,7 @@ impl ksni::Tray for TrayState {
             }
             .into(),
             CheckmarkItem {
-                label: "Vietnamese (Telex)".into(),
+                label: toggle_label,
                 checked: enabled,
                 enabled: online,
                 activate: Box::new(|this: &mut Self| {
@@ -455,23 +483,23 @@ pub fn render_badge_icon(kind: BadgeKind, size: i32) -> Icon {
 
     let (fill_rgb, rim_rgb, glyph_rgb, rim_width_px, rim_strength) = match kind {
         BadgeKind::Vietnamese => (
-            [225.0, 29.0, 72.0],
+            [0.0, 113.0, 227.0],
             [255.0, 255.0, 255.0],
             [255.0, 255.0, 255.0],
             1.6,
             0.22,
         ),
         BadgeKind::English => (
-            [71.0, 85.0, 105.0],
+            [72.0, 72.0, 74.0],
             [255.0, 255.0, 255.0],
             [255.0, 255.0, 255.0],
             1.6,
             0.16,
         ),
         BadgeKind::Offline => (
-            [30.0, 41.0, 59.0],
-            [100.0, 116.0, 139.0],
-            [203.0, 213.0, 225.0],
+            [44.0, 44.0, 46.0],
+            [99.0, 99.0, 102.0],
+            [174.0, 174.0, 178.0],
             2.2,
             1.0,
         ),

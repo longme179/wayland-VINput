@@ -15,6 +15,7 @@ use wayland_vinput::config::{
 };
 use wayland_vinput::context::{ContextDelta, NiriEvent, NiriIpc, NiriWindow, WindowContext};
 use wayland_vinput::engine::MacroTable;
+use wayland_vinput::hotkey::ToggleHotkey;
 use wayland_vinput::injector::keymap::{
     EVDEV_BACKSPACE, EVDEV_CAPSLOCK, EVDEV_ENTER, EVDEV_ESC, EVDEV_LEFT, EVDEV_LEFTALT,
     EVDEV_LEFTCTRL, EVDEV_LEFTMETA, EVDEV_LEFTSHIFT, EVDEV_SPACE, EVDEV_TAB, lookup_char,
@@ -134,6 +135,7 @@ fn config_defaults_and_full_toml_parsing_behave_as_specified() {
         BrowserSafeStrategy::SpaceBackspace
     );
     assert!(!defaults.restore_double_tone_undo);
+    assert_eq!(defaults.toggle_hotkey, ToggleHotkey::default());
     assert_eq!(defaults.profile_for_app("kitty"), AppProfile::AutoEn);
     assert_eq!(defaults.profile_for_app("Kitty"), AppProfile::AutoEn);
     assert_eq!(
@@ -166,6 +168,7 @@ fn config_defaults_and_full_toml_parsing_behave_as_specified() {
 default_profile = "auto-en"
 browser_safe_strategy = "shift-left"
 restore_double_tone_undo = true
+toggle_hotkey = "Alt+Z"
 
 [profiles]
 auto_en = ["kitty", "steam_app_*", "overlap"]
@@ -180,6 +183,10 @@ dc = "được"
     assert_eq!(parsed.default_profile, AppProfile::AutoEn);
     assert_eq!(parsed.browser_safe_strategy, BrowserSafeStrategy::ShiftLeft);
     assert!(parsed.restore_double_tone_undo);
+    assert_eq!(
+        parsed.toggle_hotkey,
+        ToggleHotkey::parse("alt+z").expect("alt+z")
+    );
     assert_eq!(parsed.profile_for_app("prio_vi"), AppProfile::StandardVi);
     assert_eq!(parsed.profile_for_app("PRIO_VI"), AppProfile::StandardVi);
     assert_eq!(parsed.profile_for_app("overlap"), AppProfile::BrowserSafe);
@@ -195,6 +202,7 @@ dc = "được"
 
     let partial = parse_config_str("[macros]\nvn = \"Việt Nam\"\n").expect("partial TOML");
     assert_eq!(partial.default_profile, defaults.default_profile);
+    assert_eq!(partial.toggle_hotkey, ToggleHotkey::default());
     assert_eq!(partial.auto_en_apps, defaults.auto_en_apps);
     assert_eq!(partial.browser_safe_apps, defaults.browser_safe_apps);
     assert_eq!(partial.macros.get("vn").map(String::as_str), Some("Việt Nam"));
@@ -216,6 +224,22 @@ fn config_errors_distinguish_parse_and_io_failures() {
     ));
     assert!(matches!(
         parse_config_str("restore_double_tone_undo = \"yes\""),
+        Err(ConfigError::Parse(_))
+    ));
+    assert!(matches!(
+        parse_config_str("toggle_hotkey = \"ctrl\""),
+        Err(ConfigError::Parse(_))
+    ));
+    assert!(matches!(
+        parse_config_str("toggle_hotkey = \"z\""),
+        Err(ConfigError::Parse(_))
+    ));
+    assert!(matches!(
+        parse_config_str("toggle_hotkey = \"ctrl+alt+shift+esc\""),
+        Err(ConfigError::Parse(_))
+    ));
+    assert!(matches!(
+        parse_config_str("toggle_hotkey = 42"),
         Err(ConfigError::Parse(_))
     ));
 
@@ -251,6 +275,7 @@ fn serialize_config_round_trips_deterministically_and_includes_all_sections() {
         "default_profile",
         "browser_safe_strategy",
         "restore_double_tone_undo",
+        "toggle_hotkey = \"ctrl+shift\"",
         "[profiles]",
         "auto_en",
         "browser_safe",
@@ -271,6 +296,7 @@ fn serialize_config_round_trips_deterministically_and_includes_all_sections() {
         default_profile: AppProfile::AutoEn,
         browser_safe_strategy: BrowserSafeStrategy::ShiftLeft,
         restore_double_tone_undo: true,
+        toggle_hotkey: ToggleHotkey::parse("ctrl+space").expect("ctrl+space"),
         auto_en_apps: vec!["kitty".to_string(), "steam_app_*".to_string()],
         browser_safe_apps: vec!["helium".to_string()],
         standard_vi_apps: vec!["org.telegram.desktop".to_string()],
@@ -413,6 +439,14 @@ fn daemon_config_and_window_context_set_app_profile_updates_lists_and_open_windo
     assert!(!ctx.set_restore_double_tone_undo(true));
     assert!(ctx.set_restore_double_tone_undo(false));
     assert!(!ctx.restore_double_tone_undo());
+
+    let alt_z = ToggleHotkey::parse("alt+z").expect("alt+z");
+    assert_eq!(ctx.toggle_hotkey(), ToggleHotkey::default());
+    assert!(ctx.set_toggle_hotkey(alt_z));
+    assert_eq!(ctx.toggle_hotkey(), alt_z);
+    assert!(!ctx.set_toggle_hotkey(alt_z));
+    assert!(ctx.set_toggle_hotkey(ToggleHotkey::default()));
+    assert_eq!(ctx.toggle_hotkey(), ToggleHotkey::default());
 }
 
 #[test]

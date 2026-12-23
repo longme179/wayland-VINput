@@ -10,6 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::engine::MacroTable;
+use crate::hotkey::ToggleHotkey;
 use crate::types::AppProfile;
 
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -58,6 +59,7 @@ pub struct DaemonConfig {
     pub default_profile: AppProfile,
     pub browser_safe_strategy: BrowserSafeStrategy,
     pub restore_double_tone_undo: bool,
+    pub toggle_hotkey: ToggleHotkey,
     pub auto_en_apps: Vec<String>,
     pub browser_safe_apps: Vec<String>,
     pub standard_vi_apps: Vec<String>,
@@ -70,6 +72,7 @@ impl Default for DaemonConfig {
             default_profile: AppProfile::StandardVi,
             browser_safe_strategy: BrowserSafeStrategy::SpaceBackspace,
             restore_double_tone_undo: false,
+            toggle_hotkey: ToggleHotkey::default(),
             auto_en_apps: DEFAULT_AUTO_EN_APPS
                 .iter()
                 .map(|s| (*s).to_string())
@@ -159,6 +162,7 @@ struct RawConfig {
     default_profile: Option<AppProfile>,
     browser_safe_strategy: Option<BrowserSafeStrategy>,
     restore_double_tone_undo: Option<bool>,
+    toggle_hotkey: Option<ToggleHotkey>,
     profiles: Option<RawProfiles>,
     macros: Option<HashMap<String, String>>,
 }
@@ -175,6 +179,7 @@ struct SerializableConfig<'a> {
     default_profile: AppProfile,
     browser_safe_strategy: BrowserSafeStrategy,
     restore_double_tone_undo: bool,
+    toggle_hotkey: ToggleHotkey,
     profiles: SerializableProfiles<'a>,
     macros: BTreeMap<&'a str, &'a str>,
 }
@@ -209,6 +214,7 @@ pub fn serialize_config(cfg: &DaemonConfig) -> Result<String, ConfigError> {
         default_profile: cfg.default_profile,
         browser_safe_strategy: cfg.browser_safe_strategy,
         restore_double_tone_undo: cfg.restore_double_tone_undo,
+        toggle_hotkey: cfg.toggle_hotkey,
         profiles: SerializableProfiles {
             auto_en: &cfg.auto_en_apps,
             browser_safe: &cfg.browser_safe_apps,
@@ -274,6 +280,9 @@ pub fn parse_config_str(raw: &str) -> Result<DaemonConfig, ConfigError> {
     }
     if let Some(restore) = parsed.restore_double_tone_undo {
         cfg.restore_double_tone_undo = restore;
+    }
+    if let Some(hotkey) = parsed.toggle_hotkey {
+        cfg.toggle_hotkey = hotkey;
     }
     if let Some(profiles) = parsed.profiles {
         if let Some(auto_en) = profiles.auto_en {

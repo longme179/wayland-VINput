@@ -16,11 +16,14 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use wayland_vinput::cli::{Command, parse_args};
 use wayland_vinput::config::{BrowserSafeStrategy, DaemonConfig, load_config, parse_config_str};
 use wayland_vinput::context::{NiriEvent, NiriWindow, WindowContext};
+use wayland_vinput::hotkey::{HotkeyTracker, ToggleHotkey};
 use wayland_vinput::injector::keymap::lookup_char;
 use wayland_vinput::ipc::{
     IpcCommand, IpcErrorReply, IpcServer, IpcStateEvent, fetch_status, send_command, watch_events,
 };
-use wayland_vinput::loop_runner::{DaemonStats, IpcCommandCtx, handle_ipc_command};
+use wayland_vinput::loop_runner::{
+    DaemonStats, HotkeyCaptureLease, IpcCommandCtx, handle_ipc_command, reconcile_hotkey_capture,
+};
 use wayland_vinput::router::InputRouter;
 use wayland_vinput::types::{AppProfile, ModifierMask, WindowId};
 
@@ -133,6 +136,7 @@ fn snapshot_on_connect_broadcast_and_broken_pipe_isolation() {
             window_id: Some(12),
             restore_double_tone_undo: false,
             browser_safe_strategy: BrowserSafeStrategy::SpaceBackspace,
+            toggle_hotkey: "ctrl+shift".to_string(),
         }
     );
 
@@ -209,18 +213,18 @@ fn drain_client_commands_parses_all_variants_and_handles_malformed_and_oversized
 
     client
         .write_all(
-            b"gle\"}\n{\"cmd\":\"set_enabled\",\"enabled\":false}\n{\"cmd\":\"set_enabled\",\"enabled\":true}\n{\"cmd\":\"get_state\"}\n{\"cmd\":\"reload_config\"}\n{\"cmd\":\"set_app_profile\",\"app_id\":\"helium\",\"profile\":\"standard-vi\",\"persist\":true}\n{\"cmd\":\"set_app_profile\",\"app_id\":\"kitty\",\"profile\":\"browser-safe\"}\n{\"cmd\":\"set_restore_double_tone_undo\",\"enabled\":true,\"persist\":true}\n{\"cmd\":\"set_restore_double_tone_undo\",\"enabled\":false}\n{\"cmd\":\"bogus\"}\nnot-json\n\n",
+            b"gle\"}\n{\"cmd\":\"set_enabled\",\"enabled\":false}\n{\"cmd\":\"set_enabled\",\"enabled\":true}\n{\"cmd\":\"get_state\"}\n{\"cmd\":\"reload_config\"}\n{\"cmd\":\"set_app_profile\",\"app_id\":\"helium\",\"profile\":\"standard-vi\",\"persist\":true}\n{\"cmd\":\"set_app_profile\",\"app_id\":\"kitty\",\"profile\":\"browser-safe\"}\n{\"cmd\":\"set_restore_double_tone_undo\",\"enabled\":true,\"persist\":true}\n{\"cmd\":\"set_restore_double_tone_undo\",\"enabled\":false}\n{\"cmd\":\"set_toggle_hotkey\",\"hotkey\":\"alt+z\",\"persist\":true}\n{\"cmd\":\"set_toggle_hotkey\",\"hotkey\":\"ctrl+space\"}\n{\"cmd\":\"set_hotkey_capture\",\"active\":true}\n{\"cmd\":\"set_hotkey_capture\",\"active\":false}\n{\"cmd\":\"bogus\"}\nnot-json\n\n",
         )
         .expect("write command batch");
     client.flush().expect("flush command batch");
 
     let deadline = Instant::now() + Duration::from_secs(2);
-    while cmds.len() < 11 && Instant::now() < deadline {
+    while cmds.len() < 15 && Instant::now() < deadline {
         server.drain_client_commands(fd, false, &mut cmds);
         thread::sleep(Duration::from_millis(5));
     }
 
-    assert_eq!(cmds.len(), 11);
+    assert_eq!(cmds.len(), 15);
     assert_eq!(cmds[0], (fd, Ok(IpcCommand::Toggle)));
     assert_eq!(cmds[1], (fd, Ok(IpcCommand::SetEnabled { enabled: false })));
     assert_eq!(cmds[2], (fd, Ok(IpcCommand::SetEnabled { enabled: true })));
@@ -268,8 +272,36 @@ fn drain_client_commands_parses_all_variants_and_handles_malformed_and_oversized
             })
         )
     );
-    assert!(cmds[9].1.is_err());
-    assert!(cmds[10].1.is_err());
+    assert_eq!(
+        cmds[9],
+        (
+            fd,
+            Ok(IpcCommand::SetToggleHotkey {
+                hotkey: "alt+z".to_string(),
+                persist: true,
+            })
+        )
+    );
+    assert_eq!(
+        cmds[10],
+        (
+            fd,
+            Ok(IpcCommand::SetToggleHotkey {
+                hotkey: "ctrl+space".to_string(),
+                persist: false,
+            })
+        )
+    );
+    assert_eq!(
+        cmds[11],
+        (fd, Ok(IpcCommand::SetHotkeyCapture { active: true }))
+    );
+    assert_eq!(
+        cmds[12],
+        (fd, Ok(IpcCommand::SetHotkeyCapture { active: false }))
+    );
+    assert!(cmds[13].1.is_err());
+    assert!(cmds[14].1.is_err());
 
     let err_reply = IpcErrorReply::new("invalid command");
     let err_json = serde_json::to_string(&err_reply).expect("serialize error reply");
@@ -326,6 +358,8 @@ fn client_helpers_and_cli_binary_end_to_end() {
         let cfg = load_config(Some(&cfg_srv)).expect("load temp config");
         let macros = cfg.macro_table();
         let restore_double_tone_undo = cfg.restore_double_tone_undo;
+        let mut hotkeys = HotkeyTracker::with_toggle(cfg.toggle_hotkey);
+        let mut hotkey_capture: Option<HotkeyCaptureLease> = None;
         let mut ctx = WindowContext::new(cfg);
         let mut router = InputRouter::with_options(macros, restore_double_tone_undo);
         let mut stats = DaemonStats::default();
@@ -386,6 +420,8 @@ fn client_helpers_and_cli_binary_end_to_end() {
                     config_path: Some(cfg_srv.as_path()),
                     context: &mut ctx,
                     router: &mut router,
+                    hotkeys: &mut hotkeys,
+                    hotkey_capture: &mut hotkey_capture,
                     ipc_server: &mut server,
                     last_ipc_state: &mut last_state,
                     stats: &mut stats,
@@ -413,6 +449,7 @@ fn client_helpers_and_cli_binary_end_to_end() {
             window_id: Some(7),
             restore_double_tone_undo: false,
             browser_safe_strategy: BrowserSafeStrategy::SpaceBackspace,
+            toggle_hotkey: "ctrl+shift".to_string(),
         }
     );
 
@@ -595,6 +632,8 @@ fn ipc_set_app_profile_and_restore_double_tone_undo_persist_broadcast_and_rollba
         let cfg = load_config(Some(&cfg_srv)).expect("load initial config");
         let macros = cfg.macro_table();
         let restore_double_tone_undo = cfg.restore_double_tone_undo;
+        let mut hotkeys = HotkeyTracker::with_toggle(cfg.toggle_hotkey);
+        let mut hotkey_capture: Option<HotkeyCaptureLease> = None;
         let mut ctx = WindowContext::new(cfg);
         let mut router = InputRouter::with_options(macros, restore_double_tone_undo);
         let mut stats = DaemonStats::default();
@@ -676,6 +715,8 @@ fn ipc_set_app_profile_and_restore_double_tone_undo_persist_broadcast_and_rollba
                     config_path: Some(cfg_srv.as_path()),
                     context: &mut ctx,
                     router: &mut router,
+                    hotkeys: &mut hotkeys,
+                    hotkey_capture: &mut hotkey_capture,
                     ipc_server: &mut server,
                     last_ipc_state: &mut last_state,
                     stats: &mut stats,
@@ -721,6 +762,7 @@ fn ipc_set_app_profile_and_restore_double_tone_undo_persist_broadcast_and_rollba
             window_id: Some(42),
             restore_double_tone_undo: false,
             browser_safe_strategy: BrowserSafeStrategy::ShiftLeft,
+            toggle_hotkey: "ctrl+shift".to_string(),
         }
     );
 
@@ -855,6 +897,8 @@ fn ipc_set_app_profile_and_restore_double_tone_undo_persist_broadcast_and_rollba
         is_focused: true,
     }));
     let mut router = InputRouter::with_options(ctx.config().macro_table(), false);
+    let mut hotkeys = HotkeyTracker::with_toggle(ctx.toggle_hotkey());
+    let mut hotkey_capture: Option<HotkeyCaptureLease> = None;
     let mut stats = DaemonStats::default();
     let mut last_state = IpcStateEvent::from_context(&ctx);
     let mut server = IpcServer::bind(fail_sock.clone()).expect("bind fail server");
@@ -877,6 +921,8 @@ fn ipc_set_app_profile_and_restore_double_tone_undo_persist_broadcast_and_rollba
             config_path: Some(fail_cfg_dir.as_path()),
             context: &mut ctx,
             router: &mut router,
+            hotkeys: &mut hotkeys,
+            hotkey_capture: &mut hotkey_capture,
             ipc_server: &mut server,
             last_ipc_state: &mut last_state,
             stats: &mut stats,
@@ -909,6 +955,280 @@ fn ipc_set_app_profile_and_restore_double_tone_undo_persist_broadcast_and_rollba
     assert!(!router.restore_double_tone_undo());
 
     drop(reader);
+    drop(server);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ipc_set_toggle_hotkey_and_hotkey_capture_sync_persist_rollback_and_disconnect() {
+    let dir = unique_temp_path("hotkey-ipc", "dir");
+    fs::create_dir_all(&dir).expect("create temp dir");
+    let sock_path = dir.join("daemon.sock");
+    let cfg_path = dir.join("config.toml");
+    fs::write(
+        &cfg_path,
+        "default_profile = \"standard-vi\"\ntoggle_hotkey = \"ctrl+shift\"\n",
+    )
+    .expect("write initial config");
+
+    let cfg = load_config(Some(&cfg_path)).expect("load initial config");
+    let mut ctx = WindowContext::new(cfg);
+    let mut router = InputRouter::with_options(ctx.config().macro_table(), false);
+    let mut hotkeys = HotkeyTracker::with_toggle(ctx.toggle_hotkey());
+    let mut hotkey_capture: Option<HotkeyCaptureLease> = None;
+    let mut stats = DaemonStats::default();
+    let mut last_state = IpcStateEvent::from_context(&ctx);
+    let mut server = IpcServer::bind(sock_path.clone()).expect("bind hotkey ipc server");
+
+    let client = UnixStream::connect(&sock_path).expect("connect primary client");
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("set primary timeout");
+    let watcher = UnixStream::connect(&sock_path).expect("connect watcher client");
+    watcher
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("set watcher timeout");
+    wait_for_client_fds(&mut server, &last_state, 2);
+
+    let mut client_reader = BufReader::new(client);
+    let mut watcher_reader = BufReader::new(watcher);
+    assert_eq!(read_json_line::<IpcStateEvent>(&mut client_reader), last_state);
+    assert_eq!(
+        read_json_line::<IpcStateEvent>(&mut watcher_reader),
+        last_state
+    );
+
+    let fds: Vec<RawFd> = server.client_fds().map(|fd| fd.as_raw_fd()).collect();
+    let client_fd = fds[0];
+    let watcher_fd = fds[1];
+    assert!(server.has_client(client_fd));
+    assert!(server.has_client(watcher_fd));
+
+    macro_rules! dispatch {
+        ($path:expr, $fd:expr, $cmd:expr) => {{
+            let mut cmd_ctx = IpcCommandCtx {
+                config_path: Some($path),
+                context: &mut ctx,
+                router: &mut router,
+                hotkeys: &mut hotkeys,
+                hotkey_capture: &mut hotkey_capture,
+                ipc_server: &mut server,
+                last_ipc_state: &mut last_state,
+                stats: &mut stats,
+            };
+            handle_ipc_command($fd, Ok($cmd), &mut cmd_ctx);
+        }};
+    }
+
+    dispatch!(
+        cfg_path.as_path(),
+        client_fd,
+        IpcCommand::SetToggleHotkey {
+            hotkey: "Alt+Z".to_string(),
+            persist: true,
+        }
+    );
+
+    let expected_alt_z = ToggleHotkey::parse("alt+z").expect("alt+z");
+    assert_eq!(ctx.toggle_hotkey(), expected_alt_z);
+    assert_eq!(hotkeys.toggle_hotkey(), expected_alt_z);
+    let reply_alt_z: IpcStateEvent = read_json_line(&mut client_reader);
+    let watched_alt_z: IpcStateEvent = read_json_line(&mut watcher_reader);
+    assert_eq!(reply_alt_z.toggle_hotkey, "alt+z");
+    assert_eq!(watched_alt_z, reply_alt_z);
+    assert_eq!(
+        load_config(Some(&cfg_path))
+            .expect("load persisted hotkey")
+            .toggle_hotkey,
+        expected_alt_z
+    );
+
+    dispatch!(
+        cfg_path.as_path(),
+        client_fd,
+        IpcCommand::SetToggleHotkey {
+            hotkey: "alt+z".to_string(),
+            persist: false,
+        }
+    );
+    assert_eq!(
+        read_json_line::<IpcStateEvent>(&mut client_reader).toggle_hotkey,
+        "alt+z"
+    );
+
+    dispatch!(
+        cfg_path.as_path(),
+        client_fd,
+        IpcCommand::SetToggleHotkey {
+            hotkey: "ctrl+space".to_string(),
+            persist: false,
+        }
+    );
+    let expected_ctrl_space = ToggleHotkey::parse("ctrl+space").expect("ctrl+space");
+    assert_eq!(ctx.toggle_hotkey(), expected_ctrl_space);
+    assert_eq!(hotkeys.toggle_hotkey(), expected_ctrl_space);
+    assert_eq!(
+        read_json_line::<IpcStateEvent>(&mut client_reader).toggle_hotkey,
+        "ctrl+space"
+    );
+    assert_eq!(
+        read_json_line::<IpcStateEvent>(&mut watcher_reader).toggle_hotkey,
+        "ctrl+space"
+    );
+    assert_eq!(
+        load_config(Some(&cfg_path))
+            .expect("disk still has persisted alt+z")
+            .toggle_hotkey,
+        expected_alt_z
+    );
+
+    dispatch!(
+        cfg_path.as_path(),
+        client_fd,
+        IpcCommand::SetToggleHotkey {
+            hotkey: "alt+z".to_string(),
+            persist: false,
+        }
+    );
+    let _ = read_json_line::<IpcStateEvent>(&mut client_reader);
+    let _ = read_json_line::<IpcStateEvent>(&mut watcher_reader);
+
+    dispatch!(
+        cfg_path.as_path(),
+        client_fd,
+        IpcCommand::SetToggleHotkey {
+            hotkey: "z".to_string(),
+            persist: true,
+        }
+    );
+    dispatch!(
+        cfg_path.as_path(),
+        client_fd,
+        IpcCommand::SetToggleHotkey {
+            hotkey: "ctrl+alt+shift+esc".to_string(),
+            persist: true,
+        }
+    );
+
+    let bad_single: IpcErrorReply = read_json_line(&mut client_reader);
+    let bad_emergency: IpcErrorReply = read_json_line(&mut client_reader);
+    assert!(!bad_single.ok);
+    assert!(!bad_emergency.ok);
+    assert_eq!(ctx.toggle_hotkey(), expected_alt_z);
+    assert_eq!(hotkeys.toggle_hotkey(), expected_alt_z);
+    assert_eq!(
+        load_config(Some(&cfg_path))
+            .expect("disk unchanged after invalid hotkeys")
+            .toggle_hotkey,
+        expected_alt_z
+    );
+
+    let unwritable_dir = dir.join("unwritable-hotkey-cfg");
+    fs::create_dir_all(&unwritable_dir).expect("create dir at config path");
+    dispatch!(
+        unwritable_dir.as_path(),
+        client_fd,
+        IpcCommand::SetToggleHotkey {
+            hotkey: "ctrl+space".to_string(),
+            persist: true,
+        }
+    );
+    let io_err: IpcErrorReply = read_json_line(&mut client_reader);
+    assert!(!io_err.ok);
+    assert_eq!(ctx.toggle_hotkey(), expected_alt_z);
+    assert_eq!(hotkeys.toggle_hotkey(), expected_alt_z);
+
+    fs::write(&cfg_path, "toggle_hotkey = \"alt+shift\"\n").expect("rewrite config");
+    dispatch!(cfg_path.as_path(), client_fd, IpcCommand::ReloadConfig);
+    let expected_alt_shift = ToggleHotkey::parse("alt+shift").expect("alt+shift");
+    assert_eq!(ctx.toggle_hotkey(), expected_alt_shift);
+    assert_eq!(hotkeys.toggle_hotkey(), expected_alt_shift);
+    assert_eq!(
+        read_json_line::<IpcStateEvent>(&mut client_reader).toggle_hotkey,
+        "alt+shift"
+    );
+    assert_eq!(
+        read_json_line::<IpcStateEvent>(&mut watcher_reader).toggle_hotkey,
+        "alt+shift"
+    );
+
+    dispatch!(
+        cfg_path.as_path(),
+        client_fd,
+        IpcCommand::SetHotkeyCapture { active: true }
+    );
+    assert!(hotkeys.is_capture_suspended());
+    assert!(hotkey_capture.is_some_and(|lease| lease.is_held_by(client_fd)));
+    assert_eq!(
+        read_json_line::<IpcStateEvent>(&mut client_reader),
+        last_state
+    );
+
+    dispatch!(
+        cfg_path.as_path(),
+        watcher_fd,
+        IpcCommand::SetHotkeyCapture { active: false }
+    );
+    assert!(
+        hotkeys.is_capture_suspended(),
+        "non-holder client must not release another client's capture lease"
+    );
+    assert!(hotkey_capture.is_some_and(|lease| lease.is_held_by(client_fd)));
+    assert_eq!(
+        read_json_line::<IpcStateEvent>(&mut watcher_reader),
+        last_state
+    );
+
+    dispatch!(
+        cfg_path.as_path(),
+        client_fd,
+        IpcCommand::SetHotkeyCapture { active: false }
+    );
+    assert!(!hotkeys.is_capture_suspended());
+    assert!(hotkey_capture.is_none());
+    assert_eq!(
+        read_json_line::<IpcStateEvent>(&mut client_reader),
+        last_state
+    );
+
+    dispatch!(
+        cfg_path.as_path(),
+        client_fd,
+        IpcCommand::SetHotkeyCapture { active: true }
+    );
+    assert!(hotkeys.is_capture_suspended());
+    let lease = hotkey_capture.expect("capture lease");
+    assert_eq!(lease.holder_fd(), client_fd);
+    reconcile_hotkey_capture(
+        &server,
+        &mut hotkeys,
+        &mut hotkey_capture,
+        lease.expires_at(),
+    );
+    assert!(!hotkeys.is_capture_suspended());
+    assert!(hotkey_capture.is_none());
+    let _ = read_json_line::<IpcStateEvent>(&mut client_reader);
+
+    dispatch!(
+        cfg_path.as_path(),
+        client_fd,
+        IpcCommand::SetHotkeyCapture { active: true }
+    );
+    assert!(hotkeys.is_capture_suspended());
+    drop(client_reader);
+
+    let mut cmds = Vec::new();
+    let disconnect_deadline = Instant::now() + Duration::from_secs(2);
+    while server.has_client(client_fd) && Instant::now() < disconnect_deadline {
+        server.drain_client_commands(client_fd, false, &mut cmds);
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!server.has_client(client_fd));
+    reconcile_hotkey_capture(&server, &mut hotkeys, &mut hotkey_capture, Instant::now());
+    assert!(!hotkeys.is_capture_suspended());
+    assert!(hotkey_capture.is_none());
+
+    drop(watcher_reader);
     drop(server);
     let _ = fs::remove_dir_all(&dir);
 }
@@ -1024,6 +1344,7 @@ fn example_config_parses_cleanly() {
     let cfg = parse_config_str(raw).expect("parse packaging/config.example.toml");
     assert_eq!(cfg.default_profile, AppProfile::StandardVi);
     assert!(!cfg.restore_double_tone_undo);
+    assert_eq!(cfg.toggle_hotkey, ToggleHotkey::default());
     assert_eq!(cfg.profile_for_app("kitty"), AppProfile::AutoEn);
     assert_eq!(cfg.profile_for_app("helium"), AppProfile::BrowserSafe);
     assert_eq!(

@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::BrowserSafeStrategy;
 use crate::context::WindowContext;
+use crate::hotkey::ToggleHotkey;
 use crate::types::{AppProfile, InputMode};
 
 const MAX_CLIENTS: usize = 32;
@@ -39,6 +40,10 @@ pub fn ignore_sigpipe() {
     }
 }
 
+fn default_toggle_hotkey() -> String {
+    ToggleHotkey::DEFAULT.to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IpcStateEvent {
     pub enabled: bool,
@@ -48,6 +53,8 @@ pub struct IpcStateEvent {
     pub window_id: Option<u64>,
     pub restore_double_tone_undo: bool,
     pub browser_safe_strategy: BrowserSafeStrategy,
+    #[serde(default = "default_toggle_hotkey")]
+    pub toggle_hotkey: String,
 }
 
 impl IpcStateEvent {
@@ -60,6 +67,7 @@ impl IpcStateEvent {
             window_id: ctx.active_window_id().map(|w| w.0),
             restore_double_tone_undo: ctx.restore_double_tone_undo(),
             browser_safe_strategy: ctx.browser_safe_strategy(),
+            toggle_hotkey: ctx.toggle_hotkey().to_string(),
         }
     }
 }
@@ -83,6 +91,14 @@ pub enum IpcCommand {
         enabled: bool,
         #[serde(default)]
         persist: bool,
+    },
+    SetToggleHotkey {
+        hotkey: String,
+        #[serde(default)]
+        persist: bool,
+    },
+    SetHotkeyCapture {
+        active: bool,
     },
 }
 
@@ -167,6 +183,12 @@ impl IpcServer {
 
     pub fn client_fds(&self) -> impl Iterator<Item = BorrowedFd<'_>> {
         self.clients.iter().map(|client| client.stream.as_fd())
+    }
+
+    pub fn has_client(&self, fd: RawFd) -> bool {
+        self.clients
+            .iter()
+            .any(|client| client.stream.as_raw_fd() == fd)
     }
 
     pub fn accept_ready(&mut self, initial_state: &IpcStateEvent) {
