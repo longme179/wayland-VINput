@@ -13,7 +13,24 @@ use crate::input::KeyBitset;
 use crate::types::{AppProfile, InputMode, ModifierMask};
 
 const EVDEV_RIGHTSHIFT: u16 = 54;
+const EVDEV_KPASTERISK: u16 = 55;
+pub const EVDEV_NUMLOCK: u16 = 69;
+const EVDEV_KP7: u16 = 71;
+const EVDEV_KP8: u16 = 72;
+const EVDEV_KP9: u16 = 73;
+const EVDEV_KPMINUS: u16 = 74;
+const EVDEV_KP4: u16 = 75;
+const EVDEV_KP5: u16 = 76;
+const EVDEV_KP6: u16 = 77;
+const EVDEV_KPPLUS: u16 = 78;
+const EVDEV_KP1: u16 = 79;
+const EVDEV_KP2: u16 = 80;
+const EVDEV_KP3: u16 = 81;
+const EVDEV_KP0: u16 = 82;
+const EVDEV_KPDOT: u16 = 83;
+const EVDEV_KPENTER: u16 = 96;
 const EVDEV_RIGHTCTRL: u16 = 97;
+const EVDEV_KPSLASH: u16 = 98;
 const EVDEV_UP: u16 = 103;
 const EVDEV_PAGEUP: u16 = 104;
 const EVDEV_DOWN: u16 = 108;
@@ -53,10 +70,34 @@ const fn is_modifier_key(code: u16) -> bool {
 }
 
 pub fn evdev_to_ascii(code: u16, shift: bool, caps_lock: bool) -> Option<char> {
+    evdev_to_ascii_with_num_lock(code, shift, caps_lock, true)
+}
+
+pub fn evdev_to_ascii_with_num_lock(
+    code: u16,
+    shift: bool,
+    caps_lock: bool,
+    num_lock: bool,
+) -> Option<char> {
     match code {
         EVDEV_SPACE => return Some(' '),
         EVDEV_TAB => return Some('\t'),
-        EVDEV_ENTER => return Some('\n'),
+        EVDEV_ENTER | EVDEV_KPENTER => return Some('\n'),
+        EVDEV_KPASTERISK => return Some('*'),
+        EVDEV_KPMINUS => return Some('-'),
+        EVDEV_KPPLUS => return Some('+'),
+        EVDEV_KPSLASH => return Some('/'),
+        EVDEV_KP7 => return (num_lock && !shift).then_some('7'),
+        EVDEV_KP8 => return (num_lock && !shift).then_some('8'),
+        EVDEV_KP9 => return (num_lock && !shift).then_some('9'),
+        EVDEV_KP4 => return (num_lock && !shift).then_some('4'),
+        EVDEV_KP5 => return (num_lock && !shift).then_some('5'),
+        EVDEV_KP6 => return (num_lock && !shift).then_some('6'),
+        EVDEV_KP1 => return (num_lock && !shift).then_some('1'),
+        EVDEV_KP2 => return (num_lock && !shift).then_some('2'),
+        EVDEV_KP3 => return (num_lock && !shift).then_some('3'),
+        EVDEV_KP0 => return (num_lock && !shift).then_some('0'),
+        EVDEV_KPDOT => return (num_lock && !shift).then_some('.'),
         _ => {}
     }
 
@@ -74,11 +115,16 @@ pub fn evdev_to_ascii(code: u16, shift: bool, caps_lock: bool) -> Option<char> {
     None
 }
 
-fn evdev_to_engine_key(code: u16, shift: bool, caps_lock: bool) -> Option<EngineKey> {
+fn evdev_to_engine_key(
+    code: u16,
+    shift: bool,
+    caps_lock: bool,
+    num_lock: bool,
+) -> Option<EngineKey> {
     match code {
         EVDEV_BACKSPACE => Some(EngineKey::Backspace),
         EVDEV_SPACE => Some(EngineKey::Space),
-        EVDEV_ENTER => Some(EngineKey::Enter { shift }),
+        EVDEV_ENTER | EVDEV_KPENTER => Some(EngineKey::Enter { shift }),
         EVDEV_TAB => Some(EngineKey::Tab { shift }),
         EVDEV_ESC => Some(EngineKey::Escape),
         EVDEV_UP => Some(EngineKey::Up),
@@ -87,15 +133,21 @@ fn evdev_to_engine_key(code: u16, shift: bool, caps_lock: bool) -> Option<Engine
         EVDEV_RIGHT => Some(EngineKey::Right),
         EVDEV_PAGEUP => Some(EngineKey::PageUp),
         EVDEV_PAGEDOWN => Some(EngineKey::PageDown),
-        _ => evdev_to_ascii(code, shift, caps_lock).map(EngineKey::Char),
+        _ => evdev_to_ascii_with_num_lock(code, shift, caps_lock, num_lock).map(EngineKey::Char),
     }
 }
 
-fn repeat_swallowed_passthrough(code: u16, key: EngineKey, out: &mut Vec<OutputOp>) {
+fn repeat_swallowed_passthrough(key: EngineKey, out: &mut Vec<OutputOp>) {
     match key {
-        EngineKey::Enter { shift } | EngineKey::Tab { shift } => {
+        EngineKey::Enter { shift } => {
             out.push(OutputOp::VkKeyTap {
-                evdev_code: code,
+                evdev_code: EVDEV_ENTER,
+                shift,
+            });
+        }
+        EngineKey::Tab { shift } => {
+            out.push(OutputOp::VkKeyTap {
+                evdev_code: EVDEV_TAB,
                 shift,
             });
         }
@@ -111,15 +163,8 @@ fn repeat_swallowed_passthrough(code: u16, key: EngineKey, out: &mut Vec<OutputO
                 shift: false,
             });
         }
-        EngineKey::Char(ch) => {
-            if let Some(spec) = lookup_char(ch) {
-                out.push(OutputOp::VkKeyTap {
-                    evdev_code: spec.evdev_code,
-                    shift: spec.needs_shift,
-                });
-            }
-        }
-        EngineKey::Escape
+        EngineKey::Char(_)
+        | EngineKey::Escape
         | EngineKey::Up
         | EngineKey::Down
         | EngineKey::Left
@@ -212,8 +257,11 @@ fn push_engine_action(action: EngineAction, browser_safe: bool, out: &mut Vec<Ou
 pub struct InputRouter {
     registry: EngineRegistry,
     swallowed_keys: KeyBitset,
+    swallowed_stale: KeyBitset,
     uinput_held: KeyBitset,
+    last_engine: Option<&'static str>,
     caps_lock: bool,
+    num_lock: bool,
 }
 
 impl InputRouter {
@@ -221,8 +269,11 @@ impl InputRouter {
         Self {
             registry: EngineRegistry::from_config(config),
             swallowed_keys: KeyBitset::new(),
+            swallowed_stale: KeyBitset::new(),
             uinput_held: KeyBitset::new(),
+            last_engine: None,
             caps_lock: false,
+            num_lock: false,
         }
     }
 
@@ -250,6 +301,98 @@ impl InputRouter {
 
     pub fn flush(&mut self) {
         self.registry.flush_all();
+    }
+
+    pub fn set_caps_lock(&mut self, on: bool) {
+        self.caps_lock = on;
+    }
+
+    pub const fn caps_lock(&self) -> bool {
+        self.caps_lock
+    }
+
+    pub fn set_num_lock(&mut self, on: bool) {
+        self.num_lock = on;
+    }
+
+    pub const fn num_lock(&self) -> bool {
+        self.num_lock
+    }
+
+    pub fn sync_uinput_key(&mut self, code: u16, value: i32) {
+        if value == 1 {
+            self.swallowed_keys.clear(code);
+            self.swallowed_stale.clear(code);
+        }
+        self.uinput_held.record_key_event(code, value);
+    }
+
+    pub fn is_uinput_held(&self, code: u16) -> bool {
+        self.uinput_held.contains(code)
+    }
+
+    pub fn deactivate_engine(
+        &mut self,
+        engine_id: Option<&str>,
+        profile: AppProfile,
+        out: &mut Vec<OutputOp>,
+    ) {
+        self.swallowed_stale.union_with(self.swallowed_keys);
+        self.last_engine = None;
+        if let Some(id) = engine_id
+            && let Some(engine) = self.registry.get_mut(id)
+        {
+            let action = engine.deactivate();
+            let browser_safe = profile == AppProfile::BrowserSafe;
+            push_engine_action(action, browser_safe, out);
+        }
+        self.registry.flush_all();
+    }
+
+    pub fn passthrough_key(
+        &mut self,
+        code: u16,
+        value: i32,
+        mods: ModifierMask,
+        out: &mut Vec<OutputOp>,
+    ) {
+        if value == 0 {
+            self.swallowed_stale.clear(code);
+            if self.uinput_held.contains(code) {
+                self.swallowed_keys.clear(code);
+                self.emit_uinput(code, 0, out);
+                return;
+            }
+            if self.swallowed_keys.contains(code) {
+                self.swallowed_keys.clear(code);
+                return;
+            }
+            self.emit_uinput(code, 0, out);
+            return;
+        }
+        if value == 2 && self.swallowed_keys.contains(code) {
+            return;
+        }
+        if value == 1 && !mods.has_non_shift() {
+            if code == EVDEV_CAPSLOCK {
+                self.caps_lock = !self.caps_lock;
+            } else if code == EVDEV_NUMLOCK {
+                self.num_lock = !self.num_lock;
+            }
+        }
+        self.emit_uinput(code, value, out);
+    }
+
+    pub fn release_disconnected_key(&mut self, code: u16, out: &mut Vec<OutputOp>) {
+        self.swallowed_stale.clear(code);
+        if self.uinput_held.contains(code) {
+            self.swallowed_keys.clear(code);
+            self.emit_uinput(code, 0, out);
+            return;
+        }
+        if self.swallowed_keys.contains(code) {
+            self.swallowed_keys.clear(code);
+        }
     }
 
     pub fn is_composing(&self) -> bool {
@@ -296,11 +439,11 @@ impl InputRouter {
     }
 
     fn emit_uinput(&mut self, code: u16, value: i32, out: &mut Vec<OutputOp>) {
-        match value {
-            1 => self.uinput_held.set(code),
-            0 => self.uinput_held.clear(code),
-            _ => {}
+        if value == 1 {
+            self.swallowed_keys.clear(code);
+            self.swallowed_stale.clear(code);
         }
+        self.uinput_held.record_key_event(code, value);
         out.push(OutputOp::UinputKey { code, value });
     }
 
@@ -330,6 +473,12 @@ impl InputRouter {
         out: &mut Vec<OutputOp>,
     ) {
         if value == 0 {
+            self.swallowed_stale.clear(code);
+            if self.uinput_held.contains(code) {
+                self.swallowed_keys.clear(code);
+                self.emit_uinput(code, 0, out);
+                return;
+            }
             if self.swallowed_keys.contains(code) {
                 self.swallowed_keys.clear(code);
                 return;
@@ -362,7 +511,19 @@ impl InputRouter {
             return;
         }
 
+        if code == EVDEV_NUMLOCK {
+            if value == 1 {
+                self.num_lock = !self.num_lock;
+            }
+            self.emit_uinput(code, value, out);
+            return;
+        }
+
         let Some(engine_id) = active_engine else {
+            if self.last_engine.is_some() {
+                self.swallowed_stale.union_with(self.swallowed_keys);
+                self.last_engine = None;
+            }
             if value == 2 && self.swallowed_keys.contains(code) {
                 return;
             }
@@ -380,6 +541,10 @@ impl InputRouter {
         }
 
         let Some(engine) = self.registry.get_mut(engine_id) else {
+            if self.last_engine.is_some() {
+                self.swallowed_stale.union_with(self.swallowed_keys);
+                self.last_engine = None;
+            }
             if value == 2 && self.swallowed_keys.contains(code) {
                 return;
             }
@@ -387,9 +552,19 @@ impl InputRouter {
             return;
         };
 
-        let delivery = engine.descriptor().delivery;
+        let descriptor = engine.descriptor();
+        if self.last_engine != Some(descriptor.id) {
+            self.swallowed_stale.union_with(self.swallowed_keys);
+            self.last_engine = Some(descriptor.id);
+        }
+
+        if value == 2 && self.swallowed_stale.contains(code) {
+            return;
+        }
+
+        let delivery = descriptor.delivery;
         let shift = mods.contains(ModifierMask::SHIFT);
-        let Some(key) = evdev_to_engine_key(code, shift, self.caps_lock) else {
+        let Some(key) = evdev_to_engine_key(code, shift, self.caps_lock, self.num_lock) else {
             engine.flush();
             if value == 2 && self.swallowed_keys.contains(code) {
                 return;
@@ -399,9 +574,44 @@ impl InputRouter {
         };
 
         let browser_safe = profile == AppProfile::BrowserSafe;
-        let action = engine.handle_key(key);
+
+        if code == EVDEV_KPDOT && delivery == DeliveryKind::UnicodeCommit {
+            if !engine.is_composing() {
+                if value == 2 && self.swallowed_keys.contains(code) {
+                    return;
+                }
+                self.emit_uinput(code, value, out);
+                return;
+            }
+            let action = engine.handle_key(EngineKey::Space);
+            match action {
+                EngineAction::CommitUnicode(mut text) => {
+                    text.push('.');
+                    self.swallowed_keys.set(code);
+                    out.push(OutputOp::UnicodeCommit(text));
+                }
+                other => {
+                    push_engine_action(other, browser_safe, out);
+                    self.emit_uinput(code, value, out);
+                }
+            }
+            return;
+        }
 
         if matches!(key, EngineKey::Backspace) && delivery == DeliveryKind::StaticXkb {
+            if !engine.is_composing() && shift {
+                engine.flush();
+                if value == 2 && self.swallowed_keys.contains(code) {
+                    out.push(OutputOp::VkKeyTap {
+                        evdev_code: EVDEV_BACKSPACE,
+                        shift: true,
+                    });
+                } else {
+                    self.emit_uinput(code, value, out);
+                }
+                return;
+            }
+            let action = engine.handle_key(key);
             self.swallowed_keys.set(code);
             if matches!(action, EngineAction::PassThrough) {
                 out.push(OutputOp::VkKeyTap {
@@ -414,9 +624,13 @@ impl InputRouter {
             return;
         }
 
+        let action = engine.handle_key(key);
+
         if matches!(action, EngineAction::PassThrough) {
             if value == 2 && self.swallowed_keys.contains(code) {
-                repeat_swallowed_passthrough(code, key, out);
+                if delivery == DeliveryKind::StaticXkb {
+                    repeat_swallowed_passthrough(key, out);
+                }
             } else {
                 self.emit_uinput(code, value, out);
             }

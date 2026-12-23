@@ -1789,6 +1789,50 @@ fn p22_toned_macro_backspace_raw_sync_stop_coda_and_syllables() {
 }
 
 #[test]
+fn p23_telex_deactivate_restores_invalid_intermediate_only() {
+    let mut macros = MacroTable::new();
+    macros.insert("ko", "không");
+    let mut engine = TelexEngine::new(macros);
+
+    assert_eq!(engine.deactivate(), TextDiff::empty());
+
+    let (mut screen, _) = simulate_type(&mut engine, "use");
+    assert_eq!(screen, "ué");
+    assert!(engine.is_composing());
+    let diff = engine.deactivate();
+    assert_eq!(
+        diff,
+        TextDiff {
+            backspaces: 1,
+            text: "se".to_string(),
+        }
+    );
+    apply_diff(&mut screen, &diff);
+    assert_eq!(screen, "use");
+    assert!(!engine.is_composing());
+
+    let (mut valid_screen, _) = simulate_type(&mut engine, "tuongwr");
+    assert_eq!(valid_screen, "tưởng");
+    assert_eq!(engine.deactivate(), TextDiff::empty());
+    assert_eq!(valid_screen, "tưởng");
+    assert!(!engine.is_composing());
+    assert_eq!(
+        simulate_backspace(&mut engine, &mut valid_screen),
+        BackspaceOutcome::PassThrough
+    );
+
+    let (macro_screen, _) = simulate_type(&mut engine, "ko");
+    assert_eq!(macro_screen, "ko");
+    assert_eq!(engine.deactivate(), TextDiff::empty());
+    assert!(!engine.is_composing());
+
+    let (undo_screen, _) = simulate_type(&mut engine, "ass");
+    assert_eq!(undo_screen, "as");
+    assert_eq!(engine.deactivate(), TextDiff::empty());
+    assert!(!engine.is_composing());
+}
+
+#[test]
 fn bench_feed_key() {
     let mut macros = MacroTable::new();
     macros.insert("ko", "không");

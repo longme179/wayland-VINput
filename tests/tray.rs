@@ -463,10 +463,10 @@ fn tray_actions_send_expected_ipc_commands_over_socket() {
             for fd in fds {
                 cmds.clear();
                 server.drain_client_commands(fd, false, &mut cmds);
-                for (client_fd, res) in cmds.drain(..) {
-                    if let Ok(cmd) = res {
+                for item in cmds.drain(..) {
+                    if let Ok(cmd) = item.command {
                         let _ = cmd_tx.send(cmd);
-                        server.send_to(client_fd, &reply_json);
+                        server.send_to(item.client_id, &reply_json);
                     }
                 }
             }
@@ -872,10 +872,10 @@ fn tray_multi_engine_metadata_badge_and_radio_menu_dispatch() {
             for fd in fds {
                 cmds.clear();
                 server.drain_client_commands(fd, false, &mut cmds);
-                for (client_fd, res) in cmds.drain(..) {
-                    if let Ok(cmd) = res {
+                for item in cmds.drain(..) {
+                    if let Ok(cmd) = item.command {
                         let _ = cmd_tx.send(cmd);
-                        server.send_to(client_fd, &reply_json);
+                        server.send_to(item.client_id, &reply_json);
                     }
                 }
             }
@@ -1353,10 +1353,10 @@ fn tray_offline_activate_is_ignored_and_long_app_id_is_truncated_in_menu() {
             for fd in fds {
                 cmds.clear();
                 server.drain_client_commands(fd, false, &mut cmds);
-                for (client_fd, res) in cmds.drain(..) {
-                    if let Ok(cmd) = res {
+                for item in cmds.drain(..) {
+                    if let Ok(cmd) = item.command {
                         let _ = cmd_tx.send(cmd);
-                        server.send_to(client_fd, &reply_json);
+                        server.send_to(item.client_id, &reply_json);
                     }
                 }
             }

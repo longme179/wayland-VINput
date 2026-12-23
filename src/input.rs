@@ -9,7 +9,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use evdev::uinput::VirtualDevice;
-use evdev::{AttributeSet, BusType, Device, EventType, InputEvent, InputId, KeyCode, RelativeAxisCode};
+use evdev::{
+    AbsoluteAxisCode, AttributeSet, BusType, Device, EventType, InputEvent, InputId, KeyCode,
+    LedCode, RelativeAxisCode,
+};
 use inotify::{EventMask, Inotify, WatchMask};
 use rustix::fs::OFlags;
 
@@ -75,6 +78,7 @@ pub struct DeviceCapabilities {
     pub has_mouse_buttons: bool,
     pub has_touch: bool,
     pub has_scroll_wheel: bool,
+    pub has_pointer_axes: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,11 +94,37 @@ pub struct RawKeyEvent {
     pub value: i32,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LockLedState {
+    pub caps_lock: Option<bool>,
+    pub num_lock: Option<bool>,
+}
+
+impl LockLedState {
+    pub fn merge(&mut self, other: Self) {
+        if let Some(on) = other.caps_lock {
+            self.caps_lock = Some(self.caps_lock.unwrap_or(false) || on);
+        }
+        if let Some(on) = other.num_lock {
+            self.num_lock = Some(self.num_lock.unwrap_or(false) || on);
+        }
+    }
+}
+
+pub fn is_keyboard_device(caps: &DeviceCapabilities) -> bool {
+    !IGNORED_DEVICE_NAMES.contains(&caps.name.as_str())
+        && caps.has_ev_key
+        && caps.has_all_alpha
+        && caps.has_space
+        && caps.has_enter
+        && !caps.has_pointer_axes
+}
+
 pub fn classify_device(caps: &DeviceCapabilities) -> DeviceRole {
     if IGNORED_DEVICE_NAMES.contains(&caps.name.as_str()) {
         return DeviceRole::Ignore;
     }
-    if caps.has_ev_key && caps.has_all_alpha && caps.has_space && caps.has_enter {
+    if is_keyboard_device(caps) {
         return DeviceRole::GrabKeyboard;
     }
     if caps.has_mouse_buttons || caps.has_touch || caps.has_scroll_wheel {
@@ -106,6 +136,7 @@ pub fn classify_device(caps: &DeviceCapabilities) -> DeviceRole {
 pub fn capabilities_from_evdev(dev: &Device) -> DeviceCapabilities {
     let keys = dev.supported_keys();
     let rels = dev.supported_relative_axes();
+    let abs = dev.supported_absolute_axes();
 
     DeviceCapabilities {
         name: dev.name().unwrap_or_default().to_string(),
@@ -125,6 +156,13 @@ pub fn capabilities_from_evdev(dev: &Device) -> DeviceCapabilities {
                 || axes.contains(RelativeAxisCode::REL_WHEEL_HI_RES)
                 || axes.contains(RelativeAxisCode::REL_HWHEEL_HI_RES)
         }),
+        has_pointer_axes: rels.is_some_and(|axes| {
+            axes.contains(RelativeAxisCode::REL_X) || axes.contains(RelativeAxisCode::REL_Y)
+        }) || abs.is_some_and(|axes| {
+            axes.contains(AbsoluteAxisCode::ABS_X)
+                || axes.contains(AbsoluteAxisCode::ABS_Y)
+                || axes.contains(AbsoluteAxisCode::ABS_MT_POSITION_X)
+        }),
     }
 }
 
@@ -134,10 +172,7 @@ pub fn is_pointer_flush_event(ev_type: u16, code: u16, value: i32) -> bool {
             value == 1
                 && matches!(
                     KeyCode(code),
-                    KeyCode::BTN_LEFT
-                        | KeyCode::BTN_RIGHT
-                        | KeyCode::BTN_MIDDLE
-                        | KeyCode::BTN_TOUCH
+                    KeyCode::BTN_LEFT | KeyCode::BTN_RIGHT | KeyCode::BTN_MIDDLE
                 )
         }
         EventType::RELATIVE => {
@@ -199,6 +234,28 @@ impl KeyBitset {
     pub fn clear_all(&mut self) {
         self.0 = [0; 12];
     }
+
+    pub fn record_key_event(&mut self, code: u16, value: i32) {
+        match value {
+            1 => self.set(code),
+            0 => self.clear(code),
+            _ => {}
+        }
+    }
+
+    pub fn union_with(&mut self, other: Self) {
+        for (dst, src) in self.0.iter_mut().zip(other.0) {
+            *dst |= src;
+        }
+    }
+
+    pub fn difference(self, other: Self) -> Self {
+        let mut out = [0u64; 12];
+        for (idx, word) in out.iter_mut().enumerate() {
+            *word = self.0[idx] & !other.0[idx];
+        }
+        Self(out)
+    }
 }
 
 pub struct UinputPassthrough {
@@ -233,12 +290,16 @@ impl UinputPassthrough {
     pub fn emit_key(&mut self, code: u16, value: i32) -> io::Result<()> {
         let event = InputEvent::new(EventType::KEY.0, code, value);
         self.device.emit(&[event])?;
-        match value {
-            1 => self.pressed_keys.set(code),
-            0 => self.pressed_keys.clear(code),
-            _ => {}
-        }
+        self.pressed_keys.record_key_event(code, value);
         Ok(())
+    }
+
+    pub fn release_key_if_pressed(&mut self, code: u16) -> io::Result<bool> {
+        if !self.pressed_keys.contains(code) {
+            return Ok(false);
+        }
+        self.emit_key(code, 0)?;
+        Ok(true)
     }
 
     pub fn release_all_keys(&mut self) -> io::Result<()> {
@@ -326,6 +387,34 @@ fn wait_until_keys_released(dev: &Device, timeout: Duration) {
     }
 }
 
+fn seed_held_keys(dev: &Device) -> KeyBitset {
+    let mut bits = KeyBitset::new();
+    if let Ok(state) = dev.get_key_state() {
+        for code in state.iter() {
+            bits.set(code.code());
+        }
+    }
+    bits
+}
+
+fn query_lock_leds(dev: &Device) -> LockLedState {
+    let Some(supported) = dev.supported_leds() else {
+        return LockLedState::default();
+    };
+    let has_capsl = supported.contains(LedCode::LED_CAPSL);
+    let has_numl = supported.contains(LedCode::LED_NUML);
+    if !has_capsl && !has_numl {
+        return LockLedState::default();
+    }
+    let Ok(leds) = dev.get_led_state() else {
+        return LockLedState::default();
+    };
+    LockLedState {
+        caps_lock: has_capsl.then(|| leds.contains(LedCode::LED_CAPSL)),
+        num_lock: has_numl.then(|| leds.contains(LedCode::LED_NUML)),
+    }
+}
+
 fn is_event_device_node(path: &Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
@@ -346,14 +435,25 @@ fn is_device_gone(err: &io::Error) -> bool {
 pub struct GrabbedKeyboard {
     device: Device,
     fd_slot: Option<usize>,
+    held_keys: KeyBitset,
+    initial_leds: LockLedState,
 }
 
 impl GrabbedKeyboard {
-    fn grab(mut device: Device) -> io::Result<Self> {
-        wait_until_keys_released(&device, KEY_RELEASE_TIMEOUT);
+    fn grab(mut device: Device, wait_for_release: bool) -> io::Result<Self> {
+        if wait_for_release {
+            wait_until_keys_released(&device, KEY_RELEASE_TIMEOUT);
+        }
+        let initial_leds = query_lock_leds(&device);
         device.grab()?;
+        let held_keys = seed_held_keys(&device);
         let fd_slot = register_grabbed_fd(device.as_raw_fd());
-        Ok(Self { device, fd_slot })
+        Ok(Self {
+            device,
+            fd_slot,
+            held_keys,
+            initial_leds,
+        })
     }
 
     pub fn name(&self) -> &str {
@@ -401,11 +501,11 @@ impl DeviceManager {
             ignored: HashSet::new(),
             inotify,
         };
-        manager.rescan()?;
+        manager.rescan(true)?;
         Ok(manager)
     }
 
-    pub fn rescan(&mut self) -> io::Result<()> {
+    fn rescan(&mut self, wait_for_release: bool) -> io::Result<()> {
         let mut present = HashSet::new();
         for entry in fs::read_dir(DEV_INPUT_DIR)? {
             let Ok(entry) = entry else {
@@ -422,36 +522,38 @@ impl DeviceManager {
         self.ignored.retain(|path| present.contains(path));
 
         for path in present {
-            self.probe_path(path);
+            let _ = self.probe_path(path, wait_for_release);
         }
 
         Ok(())
     }
 
-    fn probe_path(&mut self, path: PathBuf) {
+    fn probe_path(&mut self, path: PathBuf, wait_for_release: bool) -> LockLedState {
         if self.keyboards.contains_key(&path)
             || self.pointers.contains_key(&path)
             || self.ignored.contains(&path)
         {
-            return;
+            return LockLedState::default();
         }
         if let Some(name) = sysfs_device_name(&path)
             && IGNORED_DEVICE_NAMES.contains(&name.as_str())
         {
             self.ignored.insert(path);
-            return;
+            return LockLedState::default();
         }
         let Ok(dev) = Device::open(&path) else {
-            return;
+            return LockLedState::default();
         };
         let caps = capabilities_from_evdev(&dev);
         match classify_device(&caps) {
             DeviceRole::GrabKeyboard => {
                 if set_nonblocking(&dev).is_err() {
-                    return;
+                    return LockLedState::default();
                 }
-                if let Ok(grabbed) = GrabbedKeyboard::grab(dev) {
+                if let Ok(grabbed) = GrabbedKeyboard::grab(dev, wait_for_release) {
+                    let initial_leds = grabbed.initial_leds;
                     self.keyboards.insert(path, grabbed);
+                    return initial_leds;
                 }
             }
             DeviceRole::WatchPointer => {
@@ -462,6 +564,40 @@ impl DeviceManager {
             DeviceRole::Ignore => {
                 self.ignored.insert(path);
             }
+        }
+        LockLedState::default()
+    }
+
+    pub fn lock_led_state(&self) -> LockLedState {
+        let mut combined = LockLedState::default();
+        for kb in self.keyboards.values() {
+            combined.merge(kb.initial_leds);
+        }
+        combined
+    }
+
+    pub fn caps_lock_state(&self) -> Option<bool> {
+        self.lock_led_state().caps_lock
+    }
+
+    pub fn num_lock_state(&self) -> Option<bool> {
+        self.lock_led_state().num_lock
+    }
+
+    fn remove_keyboard(&mut self, path: &Path, disconnected_keys: &mut Vec<u16>) {
+        let Some(kb) = self.keyboards.remove(path) else {
+            return;
+        };
+        if kb.held_keys.is_empty() {
+            return;
+        }
+        let mut still_held = KeyBitset::new();
+        for other in self.keyboards.values() {
+            still_held.union_with(other.held_keys);
+        }
+        let mut to_release = kb.held_keys.difference(still_held);
+        while let Some(code) = to_release.take_next() {
+            disconnected_keys.push(code);
         }
     }
 
@@ -516,6 +652,7 @@ impl DeviceManager {
         fd: RawFd,
         dead_hint: bool,
         out: &mut Vec<RawKeyEvent>,
+        disconnected_keys: &mut Vec<u16>,
     ) {
         let Some(path) = self
             .keyboards
@@ -532,10 +669,10 @@ impl DeviceManager {
                     Ok(events) => {
                         for ev in events {
                             if ev.event_type() == EventType::KEY {
-                                out.push(RawKeyEvent {
-                                    code: ev.code(),
-                                    value: ev.value(),
-                                });
+                                let code = ev.code();
+                                let value = ev.value();
+                                kb.held_keys.record_key_event(code, value);
+                                out.push(RawKeyEvent { code, value });
                             }
                         }
                     }
@@ -555,7 +692,7 @@ impl DeviceManager {
         }
 
         if remove {
-            self.keyboards.remove(&path);
+            self.remove_keyboard(&path, disconnected_keys);
         }
     }
 
@@ -601,7 +738,10 @@ impl DeviceManager {
         flushes
     }
 
-    pub fn drain_hotplug(&mut self) -> io::Result<()> {
+    pub fn drain_hotplug(
+        &mut self,
+        disconnected_keys: &mut Vec<u16>,
+    ) -> io::Result<LockLedState> {
         let mut buf = [0u8; 4096];
         let mut deleted = Vec::new();
         let mut touched = Vec::new();
@@ -630,13 +770,14 @@ impl DeviceManager {
             }
         }
         for path in deleted {
-            self.keyboards.remove(&path);
+            self.remove_keyboard(&path, disconnected_keys);
             self.pointers.remove(&path);
             self.ignored.remove(&path);
         }
+        let mut new_leds = LockLedState::default();
         for path in touched {
-            self.probe_path(path);
+            new_leds.merge(self.probe_path(path, false));
         }
-        Ok(())
+        Ok(new_leds)
     }
 }

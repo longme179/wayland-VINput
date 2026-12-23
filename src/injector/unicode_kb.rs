@@ -200,7 +200,8 @@ impl UnicodeVirtualKeyboard {
             return Ok(());
         }
 
-        for (unique_chars, evdev_codes) in chunks {
+        let chunk_count = chunks.len();
+        for (idx, (unique_chars, evdev_codes)) in chunks.into_iter().enumerate() {
             self.keymap_seq = self.keymap_seq.wrapping_add(1);
             let group_name = format!("VINput-Unicode-{}-{}", self.pid, self.keymap_seq);
             let keymap = build_unicode_keymap(&unique_chars, &group_name);
@@ -211,6 +212,9 @@ impl UnicodeVirtualKeyboard {
                 self.tap_key(evdev_code);
             }
             self.conn.flush().map_err(InjectorError::WaylandFlush)?;
+            if chunk_count > 1 && idx + 1 < chunk_count {
+                self.roundtrip()?;
+            }
         }
 
         Ok(())

@@ -127,6 +127,11 @@ pub trait InputEngine: Send {
         None
     }
 
+    fn deactivate(&mut self) -> EngineAction {
+        self.flush();
+        EngineAction::Swallow
+    }
+
     fn reload_settings(&mut self, _config: &DaemonConfig) {}
 }
 

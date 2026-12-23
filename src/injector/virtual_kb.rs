@@ -24,6 +24,227 @@ use crate::types::ModifierMask;
 const KEYMAP_FORMAT_XKB_V1: u32 = 1;
 const KEY_STATE_RELEASED: u32 = 0;
 const KEY_STATE_PRESSED: u32 = 1;
+pub const XKB_MOD_LOCK: u32 = 1 << 1;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PhysicalModState {
+    pub modifiers: ModifierMask,
+    pub caps_lock: bool,
+}
+
+impl PhysicalModState {
+    pub const fn new(modifiers: ModifierMask, caps_lock: bool) -> Self {
+        Self {
+            modifiers,
+            caps_lock,
+        }
+    }
+
+    pub const fn from_shift_caps(shift: bool, caps_lock: bool) -> Self {
+        Self {
+            modifiers: if shift {
+                ModifierMask::SHIFT
+            } else {
+                ModifierMask::NONE
+            },
+            caps_lock,
+        }
+    }
+
+    pub const fn depressed_mask(self) -> u32 {
+        self.modifiers.xkb_mods_depressed()
+    }
+
+    pub const fn locked_mask(self) -> u32 {
+        if self.caps_lock { XKB_MOD_LOCK } else { 0 }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VkModOp {
+    Key { evdev_code: u16, state: u32 },
+    Modifiers { depressed: u32, locked: u32 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VkModifierState {
+    shift_down: bool,
+    level_shift: LevelShift,
+    sent_depressed: u32,
+    sent_locked: u32,
+    last_physical: PhysicalModState,
+}
+
+impl Default for VkModifierState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VkModifierState {
+    pub const fn new() -> Self {
+        Self {
+            shift_down: false,
+            level_shift: LevelShift::Base,
+            sent_depressed: 0,
+            sent_locked: 0,
+            last_physical: PhysicalModState {
+                modifiers: ModifierMask::NONE,
+                caps_lock: false,
+            },
+        }
+    }
+
+    pub const fn last_physical(&self) -> PhysicalModState {
+        self.last_physical
+    }
+
+    pub fn release_synthetic_keys(&mut self, mut emit: impl FnMut(VkModOp)) -> bool {
+        let mut released = false;
+        match self.level_shift {
+            LevelShift::Base => {}
+            LevelShift::Level3 => {
+                emit(VkModOp::Key {
+                    evdev_code: EVDEV_RIGHTALT,
+                    state: KEY_STATE_RELEASED,
+                });
+                released = true;
+            }
+            LevelShift::Level5 => {
+                emit(VkModOp::Key {
+                    evdev_code: EVDEV_LVL5,
+                    state: KEY_STATE_RELEASED,
+                });
+                released = true;
+            }
+        }
+        self.level_shift = LevelShift::Base;
+        if self.shift_down {
+            emit(VkModOp::Key {
+                evdev_code: EVDEV_LEFTSHIFT,
+                state: KEY_STATE_RELEASED,
+            });
+            self.shift_down = false;
+            released = true;
+        }
+        released
+    }
+
+    pub fn set_after_keymap(&mut self, phys: PhysicalModState, mut emit: impl FnMut(VkModOp)) {
+        self.last_physical = phys;
+        let depressed = phys.depressed_mask();
+        let locked = phys.locked_mask();
+        emit(VkModOp::Modifiers { depressed, locked });
+        self.sent_depressed = depressed;
+        self.sent_locked = locked;
+    }
+
+    pub fn reset_synthetic(&mut self, mut emit: impl FnMut(VkModOp)) {
+        let released = self.release_synthetic_keys(&mut emit);
+        if released || self.sent_depressed != 0 || self.sent_locked != 0 {
+            emit(VkModOp::Modifiers {
+                depressed: 0,
+                locked: 0,
+            });
+            self.sent_depressed = 0;
+            self.sent_locked = 0;
+        }
+    }
+
+    pub fn set_synthetic(
+        &mut self,
+        shift: bool,
+        level_shift: LevelShift,
+        mut emit: impl FnMut(VkModOp),
+    ) {
+        let mut changed_keys = false;
+        if self.level_shift != level_shift {
+            match self.level_shift {
+                LevelShift::Base => {}
+                LevelShift::Level3 => {
+                    emit(VkModOp::Key {
+                        evdev_code: EVDEV_RIGHTALT,
+                        state: KEY_STATE_RELEASED,
+                    });
+                    changed_keys = true;
+                }
+                LevelShift::Level5 => {
+                    emit(VkModOp::Key {
+                        evdev_code: EVDEV_LVL5,
+                        state: KEY_STATE_RELEASED,
+                    });
+                    changed_keys = true;
+                }
+            }
+            self.level_shift = LevelShift::Base;
+        }
+        if self.shift_down && !shift {
+            emit(VkModOp::Key {
+                evdev_code: EVDEV_LEFTSHIFT,
+                state: KEY_STATE_RELEASED,
+            });
+            self.shift_down = false;
+            changed_keys = true;
+        }
+        if !self.shift_down && shift {
+            emit(VkModOp::Key {
+                evdev_code: EVDEV_LEFTSHIFT,
+                state: KEY_STATE_PRESSED,
+            });
+            self.shift_down = true;
+            changed_keys = true;
+        }
+        if self.level_shift != level_shift {
+            match level_shift {
+                LevelShift::Base => {}
+                LevelShift::Level3 => {
+                    emit(VkModOp::Key {
+                        evdev_code: EVDEV_RIGHTALT,
+                        state: KEY_STATE_PRESSED,
+                    });
+                    changed_keys = true;
+                }
+                LevelShift::Level5 => {
+                    emit(VkModOp::Key {
+                        evdev_code: EVDEV_LVL5,
+                        state: KEY_STATE_PRESSED,
+                    });
+                    changed_keys = true;
+                }
+            }
+            self.level_shift = level_shift;
+        }
+        let mut mods = self.level_shift.xkb_mod_mask();
+        if self.shift_down {
+            mods |= ModifierMask::SHIFT.xkb_mods_depressed();
+        }
+        if changed_keys || self.sent_depressed != mods || self.sent_locked != 0 {
+            emit(VkModOp::Modifiers {
+                depressed: mods,
+                locked: 0,
+            });
+            self.sent_depressed = mods;
+            self.sent_locked = 0;
+        }
+    }
+
+    pub fn restore_physical(&mut self, phys: PhysicalModState, mut emit: impl FnMut(VkModOp)) {
+        self.last_physical = phys;
+        let released = self.release_synthetic_keys(&mut emit);
+        let depressed = phys.depressed_mask();
+        let locked = phys.locked_mask();
+        if released || self.sent_depressed != depressed || self.sent_locked != locked {
+            emit(VkModOp::Modifiers { depressed, locked });
+            self.sent_depressed = depressed;
+            self.sent_locked = locked;
+        }
+    }
+
+    pub fn on_drop(&mut self, emit: impl FnMut(VkModOp)) {
+        let phys = PhysicalModState::new(ModifierMask::NONE, self.last_physical.caps_lock);
+        self.restore_physical(phys, emit);
+    }
+}
 
 #[derive(Debug)]
 pub enum InjectorError {
@@ -105,12 +326,17 @@ pub struct VirtualKeyboard {
     keymap_variants: [String; 2],
     keymap_slot: usize,
     start_time: Instant,
-    shift_down: bool,
-    level_shift: LevelShift,
+    mods: VkModifierState,
 }
 
 impl VirtualKeyboard {
     pub fn connect() -> Result<(Self, Duration), InjectorError> {
+        Self::connect_with_mods(PhysicalModState::default())
+    }
+
+    pub fn connect_with_mods(
+        initial_mods: PhysicalModState,
+    ) -> Result<(Self, Duration), InjectorError> {
         let conn = Connection::connect_to_env().map_err(InjectorError::WaylandConnect)?;
         let mut event_queue = conn.new_event_queue::<AppState>();
         let qh = event_queue.handle();
@@ -135,11 +361,16 @@ impl VirtualKeyboard {
             build_xkb_keymap_with_group_name(&format!("US-Vietnamese-{pid}-1")),
         ];
 
+        let mut mods = VkModifierState::new();
         let upload_start = Instant::now();
         let (fd, size) =
             write_keymap_memfd(&keymap_variants[0]).map_err(InjectorError::KeymapMemfd)?;
         vk.keymap(KEYMAP_FORMAT_XKB_V1, fd.as_fd(), size);
-        vk.modifiers(0, 0, 0, 0);
+        mods.set_after_keymap(initial_mods, |op| {
+            if let VkModOp::Modifiers { depressed, locked } = op {
+                vk.modifiers(depressed, 0, locked, 0);
+            }
+        });
         event_queue
             .roundtrip(&mut state)
             .map_err(InjectorError::WaylandDispatch)?;
@@ -154,20 +385,26 @@ impl VirtualKeyboard {
                 keymap_variants,
                 keymap_slot: 0,
                 start_time: Instant::now(),
-                shift_down: false,
-                level_shift: LevelShift::Base,
+                mods,
             },
             upload_duration,
         ))
     }
 
-    pub fn sync_keymap(&mut self) -> Result<(), InjectorError> {
-        self.reset_modifiers();
+    pub fn sync_keymap(&mut self, phys: PhysicalModState) -> Result<(), InjectorError> {
+        let start_time = self.start_time;
+        let vk = &self.vk;
+        self.mods.release_synthetic_keys(|op| {
+            apply_vk_mod_op(vk, start_time, op);
+        });
         self.keymap_slot ^= 1;
         let (fd, size) = write_keymap_memfd(&self.keymap_variants[self.keymap_slot])
             .map_err(InjectorError::KeymapMemfd)?;
         self.vk.keymap(KEYMAP_FORMAT_XKB_V1, fd.as_fd(), size);
-        self.vk.modifiers(0, 0, 0, 0);
+        let vk = &self.vk;
+        self.mods.set_after_keymap(phys, |op| {
+            apply_vk_mod_op(vk, start_time, op);
+        });
         self.conn.flush().map_err(InjectorError::WaylandFlush)
     }
 
@@ -180,27 +417,37 @@ impl VirtualKeyboard {
     }
 
     pub fn emit_diff(&mut self, backspaces: usize, text: &str) -> Result<(), InjectorError> {
+        self.emit_diff_with_mods(backspaces, text, PhysicalModState::default())
+    }
+
+    pub fn emit_diff_with_mods(
+        &mut self,
+        backspaces: usize,
+        text: &str,
+        phys: PhysicalModState,
+    ) -> Result<(), InjectorError> {
         let specs: Vec<_> = text
             .chars()
             .map(|ch| lookup_char(ch).ok_or(InjectorError::UnsupportedChar(ch)))
             .collect::<Result<_, _>>()?;
 
+        if backspaces == 0 && specs.is_empty() {
+            return Ok(());
+        }
+
         if backspaces > 0 {
-            self.reset_modifiers();
+            self.reset_synthetic_modifiers();
             for _ in 0..backspaces {
                 self.tap_key(EVDEV_BACKSPACE);
             }
         }
 
         for spec in specs {
-            self.set_mods(spec.needs_shift, spec.level_shift);
+            self.set_synthetic_mods(spec.needs_shift, spec.level_shift);
             self.tap_key(spec.evdev_code);
         }
 
-        if self.shift_down || self.level_shift != LevelShift::Base {
-            self.reset_modifiers();
-        }
-
+        self.restore_physical_modifiers(phys);
         self.conn.flush().map_err(InjectorError::WaylandFlush)
     }
 
@@ -209,9 +456,10 @@ impl VirtualKeyboard {
         backspaces: usize,
         text: &str,
         strategy: BrowserSafeStrategy,
+        phys: PhysicalModState,
     ) -> Result<(), InjectorError> {
         if backspaces == 0 {
-            return self.emit_diff(0, text);
+            return self.emit_diff_with_mods(0, text, phys);
         }
 
         let specs: Vec<_> = text
@@ -221,49 +469,48 @@ impl VirtualKeyboard {
 
         match strategy {
             BrowserSafeStrategy::SpaceBackspace => {
-                self.reset_modifiers();
+                self.reset_synthetic_modifiers();
                 self.tap_key(EVDEV_SPACE);
                 for _ in 0..=backspaces {
                     self.tap_key(EVDEV_BACKSPACE);
                 }
                 for spec in specs {
-                    self.set_mods(spec.needs_shift, spec.level_shift);
+                    self.set_synthetic_mods(spec.needs_shift, spec.level_shift);
                     self.tap_key(spec.evdev_code);
                 }
-                if self.shift_down || self.level_shift != LevelShift::Base {
-                    self.reset_modifiers();
-                }
+                self.restore_physical_modifiers(phys);
             }
             BrowserSafeStrategy::ShiftLeft => {
-                self.reset_modifiers();
-                self.set_mods(true, LevelShift::Base);
+                self.reset_synthetic_modifiers();
+                self.set_synthetic_mods(true, LevelShift::Base);
                 for _ in 0..backspaces {
                     self.tap_key(EVDEV_LEFT);
                 }
-                self.reset_modifiers();
+                self.reset_synthetic_modifiers();
                 if specs.is_empty() {
                     self.tap_key(EVDEV_BACKSPACE);
                 } else {
                     for spec in specs {
-                        self.set_mods(spec.needs_shift, spec.level_shift);
+                        self.set_synthetic_mods(spec.needs_shift, spec.level_shift);
                         self.tap_key(spec.evdev_code);
                     }
-                    if self.shift_down || self.level_shift != LevelShift::Base {
-                        self.reset_modifiers();
-                    }
                 }
+                self.restore_physical_modifiers(phys);
             }
         }
 
         self.conn.flush().map_err(InjectorError::WaylandFlush)
     }
 
-    pub fn emit_key_tap(&mut self, evdev_code: u16, shift: bool) -> Result<(), InjectorError> {
-        self.set_mods(shift, LevelShift::Base);
+    pub fn emit_key_tap(
+        &mut self,
+        evdev_code: u16,
+        shift: bool,
+        phys: PhysicalModState,
+    ) -> Result<(), InjectorError> {
+        self.set_synthetic_mods(shift, LevelShift::Base);
         self.tap_key(evdev_code);
-        if self.shift_down || self.level_shift != LevelShift::Base {
-            self.reset_modifiers();
-        }
+        self.restore_physical_modifiers(phys);
         self.conn.flush().map_err(InjectorError::WaylandFlush)
     }
 
@@ -278,56 +525,28 @@ impl VirtualKeyboard {
         self.start_time.elapsed().as_millis() as u32
     }
 
-    fn reset_modifiers(&mut self) {
-        self.release_level_key();
-        if self.shift_down {
-            self.key_event(EVDEV_LEFTSHIFT, KEY_STATE_RELEASED);
-            self.shift_down = false;
-        }
-        self.vk.modifiers(0, 0, 0, 0);
+    fn reset_synthetic_modifiers(&mut self) {
+        let start_time = self.start_time;
+        let vk = &self.vk;
+        self.mods.reset_synthetic(|op| {
+            apply_vk_mod_op(vk, start_time, op);
+        });
     }
 
-    fn set_mods(&mut self, shift: bool, level_shift: LevelShift) {
-        if self.shift_down == shift && self.level_shift == level_shift {
-            return;
-        }
-        if self.level_shift != level_shift {
-            self.release_level_key();
-        }
-        if self.shift_down && !shift {
-            self.key_event(EVDEV_LEFTSHIFT, KEY_STATE_RELEASED);
-            self.shift_down = false;
-        }
-        if !self.shift_down && shift {
-            self.key_event(EVDEV_LEFTSHIFT, KEY_STATE_PRESSED);
-            self.shift_down = true;
-        }
-        if self.level_shift != level_shift {
-            match level_shift {
-                LevelShift::Base => {}
-                LevelShift::Level3 => self.key_event(EVDEV_RIGHTALT, KEY_STATE_PRESSED),
-                LevelShift::Level5 => self.key_event(EVDEV_LVL5, KEY_STATE_PRESSED),
-            }
-            self.level_shift = level_shift;
-        }
-        let mut mods = self.level_shift.xkb_mod_mask();
-        if self.shift_down {
-            mods |= ModifierMask::SHIFT.xkb_mods_depressed();
-        }
-        self.vk.modifiers(mods, 0, 0, 0);
+    fn set_synthetic_mods(&mut self, shift: bool, level_shift: LevelShift) {
+        let start_time = self.start_time;
+        let vk = &self.vk;
+        self.mods.set_synthetic(shift, level_shift, |op| {
+            apply_vk_mod_op(vk, start_time, op);
+        });
     }
 
-    fn release_level_key(&mut self) {
-        match self.level_shift {
-            LevelShift::Base => {}
-            LevelShift::Level3 => self.key_event(EVDEV_RIGHTALT, KEY_STATE_RELEASED),
-            LevelShift::Level5 => self.key_event(EVDEV_LVL5, KEY_STATE_RELEASED),
-        }
-        self.level_shift = LevelShift::Base;
-    }
-
-    fn key_event(&self, evdev_code: u16, state: u32) {
-        self.vk.key(self.timestamp_ms(), u32::from(evdev_code), state);
+    fn restore_physical_modifiers(&mut self, phys: PhysicalModState) {
+        let start_time = self.start_time;
+        let vk = &self.vk;
+        self.mods.restore_physical(phys, |op| {
+            apply_vk_mod_op(vk, start_time, op);
+        });
     }
 
     fn tap_key(&self, evdev_code: u16) {
@@ -338,9 +557,25 @@ impl VirtualKeyboard {
     }
 }
 
+fn apply_vk_mod_op(vk: &ZwpVirtualKeyboardV1, start_time: Instant, op: VkModOp) {
+    match op {
+        VkModOp::Key { evdev_code, state } => {
+            let time = start_time.elapsed().as_millis() as u32;
+            vk.key(time, u32::from(evdev_code), state);
+        }
+        VkModOp::Modifiers { depressed, locked } => {
+            vk.modifiers(depressed, 0, locked, 0);
+        }
+    }
+}
+
 impl Drop for VirtualKeyboard {
     fn drop(&mut self) {
-        self.reset_modifiers();
+        let start_time = self.start_time;
+        let vk = &self.vk;
+        self.mods.on_drop(|op| {
+            apply_vk_mod_op(vk, start_time, op);
+        });
         let _ = self.conn.flush();
         self.vk.destroy();
         let _ = self.conn.flush();

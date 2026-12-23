@@ -161,7 +161,14 @@ impl IpcErrorReply {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientCommand {
+    pub client_id: u64,
+    pub command: Result<IpcCommand, String>,
+}
+
 struct IpcClient {
+    id: u64,
     stream: UnixStream,
     read_buf: Vec<u8>,
 }
@@ -170,6 +177,7 @@ pub struct IpcServer {
     path: PathBuf,
     listener: UnixListener,
     clients: Vec<IpcClient>,
+    next_client_id: u64,
 }
 
 impl IpcServer {
@@ -214,6 +222,7 @@ impl IpcServer {
             path,
             listener,
             clients: Vec::new(),
+            next_client_id: 1,
         })
     }
 
@@ -229,10 +238,12 @@ impl IpcServer {
         self.clients.iter().map(|client| client.stream.as_fd())
     }
 
-    pub fn has_client(&self, fd: RawFd) -> bool {
-        self.clients
-            .iter()
-            .any(|client| client.stream.as_raw_fd() == fd)
+    pub fn client_ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.clients.iter().map(|client| client.id)
+    }
+
+    pub fn has_client(&self, client_id: u64) -> bool {
+        self.clients.iter().any(|client| client.id == client_id)
     }
 
     pub fn accept_ready(&mut self, initial_state: &IpcStateEvent) {
@@ -249,7 +260,10 @@ impl IpcServer {
                         continue;
                     }
                     if stream.set_nonblocking(true).is_ok() && stream.write_all(bytes).is_ok() {
+                        let id = self.next_client_id;
+                        self.next_client_id = self.next_client_id.wrapping_add(1).max(1);
                         self.clients.push(IpcClient {
+                            id,
                             stream,
                             read_buf: Vec::with_capacity(256),
                         });
@@ -272,11 +286,11 @@ impl IpcServer {
             .retain_mut(|client| client.stream.write_all(bytes).is_ok());
     }
 
-    pub fn send_to(&mut self, fd: RawFd, json_line: &str) {
+    pub fn send_to(&mut self, client_id: u64, json_line: &str) {
         let Some(idx) = self
             .clients
             .iter()
-            .position(|client| client.stream.as_raw_fd() == fd)
+            .position(|client| client.id == client_id)
         else {
             return;
         };
@@ -305,7 +319,7 @@ impl IpcServer {
         &mut self,
         fd: RawFd,
         dead_hint: bool,
-        out: &mut Vec<(RawFd, Result<IpcCommand, String>)>,
+        out: &mut Vec<ClientCommand>,
     ) {
         let Some(idx) = self
             .clients
@@ -314,6 +328,7 @@ impl IpcServer {
         else {
             return;
         };
+        let client_id = self.clients[idx].id;
 
         let mut remove = false;
         let mut oversized = false;
@@ -373,10 +388,16 @@ impl IpcServer {
                             if !trimmed.is_empty() {
                                 let parsed = serde_json::from_str::<IpcCommand>(trimmed)
                                     .map_err(|err| err.to_string());
-                                out.push((fd, parsed));
+                                out.push(ClientCommand {
+                                    client_id,
+                                    command: parsed,
+                                });
                             }
                         }
-                        Err(err) => out.push((fd, Err(err.to_string()))),
+                        Err(err) => out.push(ClientCommand {
+                            client_id,
+                            command: Err(err.to_string()),
+                        }),
                     }
                     consumed = line_end + 1;
                 }

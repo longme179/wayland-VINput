@@ -2,10 +2,11 @@ use std::process::Command as ProcessCommand;
 
 use evdev::KeyCode;
 use wayland_vinput::cli::{Command, parse_args};
-use wayland_vinput::hotkey::{HotkeyOutcome, HotkeyTracker, ToggleHotkey};
+use wayland_vinput::hotkey::{HotkeyOutcome, HotkeyTracker, MODIFIER_CANCEL_KEY, ToggleHotkey};
 use wayland_vinput::input::{
-    DeviceCapabilities, DeviceRole, IGNORED_DEVICE_NAMES, KeyBitset, VIRTUAL_DEVICE_NAME,
-    classify_device, install_panic_ungrab_hook, is_pointer_flush_event,
+    DeviceCapabilities, DeviceRole, IGNORED_DEVICE_NAMES, KeyBitset, LockLedState,
+    VIRTUAL_DEVICE_NAME, classify_device, install_panic_ungrab_hook, is_keyboard_device,
+    is_pointer_flush_event,
 };
 use wayland_vinput::loop_runner::SignalFd;
 use wayland_vinput::types::ModifierMask;
@@ -55,6 +56,7 @@ fn keyboard_caps(name: &str) -> DeviceCapabilities {
         has_mouse_buttons: false,
         has_touch: false,
         has_scroll_wheel: false,
+        has_pointer_axes: false,
     }
 }
 
@@ -68,6 +70,7 @@ fn mouse_caps(name: &str) -> DeviceCapabilities {
         has_mouse_buttons: true,
         has_touch: false,
         has_scroll_wheel: true,
+        has_pointer_axes: true,
     }
 }
 
@@ -81,6 +84,7 @@ fn touchpad_caps(name: &str) -> DeviceCapabilities {
         has_mouse_buttons: true,
         has_touch: true,
         has_scroll_wheel: false,
+        has_pointer_axes: true,
     }
 }
 
@@ -94,6 +98,7 @@ fn aux_button_caps(name: &str) -> DeviceCapabilities {
         has_mouse_buttons: false,
         has_touch: false,
         has_scroll_wheel: false,
+        has_pointer_axes: false,
     }
 }
 
@@ -138,6 +143,7 @@ fn host_device_fixtures_classify_accurately() {
                 has_mouse_buttons: false,
                 has_touch: false,
                 has_scroll_wheel: false,
+                has_pointer_axes: false,
             },
             DeviceRole::Ignore,
         ),
@@ -179,6 +185,7 @@ fn classification_handles_partial_capability_combinations() {
         has_mouse_buttons: false,
         has_touch: true,
         has_scroll_wheel: false,
+        has_pointer_axes: true,
     };
     assert_eq!(classify_device(&touch_only), DeviceRole::WatchPointer);
 
@@ -191,22 +198,49 @@ fn classification_handles_partial_capability_combinations() {
         has_mouse_buttons: false,
         has_touch: false,
         has_scroll_wheel: true,
+        has_pointer_axes: false,
     };
     assert_eq!(classify_device(&wheel_only), DeviceRole::WatchPointer);
 
-    let mut combo = keyboard_caps("Combo Keyboard Mouse");
-    combo.has_mouse_buttons = true;
-    combo.has_scroll_wheel = true;
-    assert_eq!(classify_device(&combo), DeviceRole::GrabKeyboard);
+    let mut kb_with_wheel = keyboard_caps("Keyboard With Volume Wheel");
+    kb_with_wheel.has_mouse_buttons = true;
+    kb_with_wheel.has_scroll_wheel = true;
+    assert!(is_keyboard_device(&kb_with_wheel));
+    assert_eq!(classify_device(&kb_with_wheel), DeviceRole::GrabKeyboard);
+}
+
+#[test]
+fn combo_devices_with_pointer_axes_are_never_grabbed_as_keyboards() {
+    let mut dongle_combo = keyboard_caps("Logitech Unifying Receiver");
+    dongle_combo.has_mouse_buttons = true;
+    dongle_combo.has_scroll_wheel = true;
+    dongle_combo.has_pointer_axes = true;
+    assert!(!is_keyboard_device(&dongle_combo));
+    assert_eq!(classify_device(&dongle_combo), DeviceRole::WatchPointer);
+
+    let mut trackpad_combo = keyboard_caps("Wireless Keyboard Touchpad Combo");
+    trackpad_combo.has_touch = true;
+    trackpad_combo.has_pointer_axes = true;
+    assert!(!is_keyboard_device(&trackpad_combo));
+    assert_eq!(classify_device(&trackpad_combo), DeviceRole::WatchPointer);
+
+    let mut axes_only_combo = keyboard_caps("Pointer Axes Keyboard Combo");
+    axes_only_combo.has_pointer_axes = true;
+    assert!(!is_keyboard_device(&axes_only_combo));
+    assert_eq!(classify_device(&axes_only_combo), DeviceRole::Ignore);
 }
 
 #[test]
 fn pointer_flush_detection_matches_click_touch_and_scroll_rules() {
-    for btn in [BTN_LEFT, BTN_RIGHT, BTN_MIDDLE, BTN_TOUCH] {
+    for btn in [BTN_LEFT, BTN_RIGHT, BTN_MIDDLE] {
         assert!(is_pointer_flush_event(EV_KEY, btn, 1));
         assert!(!is_pointer_flush_event(EV_KEY, btn, 0));
         assert!(!is_pointer_flush_event(EV_KEY, btn, 2));
     }
+
+    assert!(!is_pointer_flush_event(EV_KEY, BTN_TOUCH, 1));
+    assert!(!is_pointer_flush_event(EV_KEY, BTN_TOUCH, 0));
+    assert!(!is_pointer_flush_event(EV_KEY, BTN_TOUCH, 2));
 
     assert!(!is_pointer_flush_event(EV_KEY, KEY_A, 1));
     assert!(!is_pointer_flush_event(EV_KEY, BTN_SIDE, 1));
@@ -1000,4 +1034,111 @@ fn capture_suspended_suppresses_toggles_but_preserves_emergency_release_and_swal
     tracker.set_capture_suspended(true);
     assert_eq!(tracker.on_key(KEY_Z, 0), HotkeyOutcome::SwallowKey);
     assert_eq!(tracker.on_key(KEY_LEFTALT, 0), HotkeyOutcome::None);
+}
+
+#[test]
+fn key_bitset_records_events_and_computes_disconnect_difference() {
+    let mut disconnected = KeyBitset::new();
+    disconnected.record_key_event(KEY_LEFTSHIFT, 1);
+    disconnected.record_key_event(KEY_A, 1);
+    disconnected.record_key_event(KEY_A, 2);
+    disconnected.record_key_event(KEY_C, 1);
+    disconnected.record_key_event(KEY_C, 0);
+    assert!(disconnected.contains(KEY_LEFTSHIFT));
+    assert!(disconnected.contains(KEY_A));
+    assert!(!disconnected.contains(KEY_C));
+
+    let mut remaining_kb = KeyBitset::new();
+    remaining_kb.record_key_event(KEY_LEFTSHIFT, 1);
+
+    let mut still_held = KeyBitset::new();
+    still_held.union_with(remaining_kb);
+
+    let mut to_release = disconnected.difference(still_held);
+    let mut released = Vec::new();
+    while let Some(code) = to_release.take_next() {
+        released.push(code);
+    }
+    assert_eq!(released, vec![KEY_A]);
+}
+
+#[test]
+fn key_chord_requires_no_other_non_mod_key_and_disconnect_resets_state() {
+    assert_eq!(MODIFIER_CANCEL_KEY, KeyCode::KEY_UNKNOWN.code());
+    assert!(
+        (KeyCode::KEY_ESC.code()..=KeyCode::KEY_MICMUTE.code()).contains(&MODIFIER_CANCEL_KEY)
+    );
+
+    let alt_z = ToggleHotkey::parse("alt+z").expect("parse alt+z");
+    let mut tracker = HotkeyTracker::with_toggle(alt_z);
+
+    assert_eq!(tracker.on_key(KEY_A, 1), HotkeyOutcome::None);
+    assert_eq!(tracker.on_key(KEY_LEFTALT, 1), HotkeyOutcome::None);
+    assert_eq!(tracker.on_key(KEY_Z, 1), HotkeyOutcome::None);
+    assert_eq!(tracker.on_key(KEY_Z, 0), HotkeyOutcome::None);
+    assert_eq!(tracker.on_key(KEY_LEFTALT, 0), HotkeyOutcome::None);
+    assert_eq!(tracker.on_key(KEY_A, 0), HotkeyOutcome::None);
+
+    assert_eq!(tracker.on_key(KEY_LEFTALT, 1), HotkeyOutcome::None);
+    assert_eq!(
+        tracker.on_key(KEY_Z, 1),
+        HotkeyOutcome::ToggleLanguage { swallow: true }
+    );
+    tracker.release_disconnected_key(KEY_Z);
+    tracker.release_disconnected_key(KEY_LEFTALT);
+    assert!(tracker.modifiers().is_empty());
+    assert_eq!(tracker.on_key(KEY_Z, 0), HotkeyOutcome::None);
+
+    let f12 = ToggleHotkey::parse("f12").expect("parse f12");
+    tracker.set_toggle_hotkey(f12);
+    assert_eq!(tracker.on_key(KEY_A, 1), HotkeyOutcome::None);
+    assert_eq!(tracker.on_key(KEY_F12, 1), HotkeyOutcome::None);
+    assert_eq!(tracker.on_key(KEY_F12, 0), HotkeyOutcome::None);
+    tracker.release_disconnected_key(KEY_A);
+    assert_eq!(
+        tracker.on_key(KEY_F12, 1),
+        HotkeyOutcome::ToggleLanguage { swallow: true }
+    );
+    assert_eq!(tracker.on_key(KEY_F12, 0), HotkeyOutcome::SwallowKey);
+
+    tracker.set_toggle_hotkey(ToggleHotkey::DEFAULT);
+    assert_eq!(tracker.on_key(KEY_LEFTCTRL, 1), HotkeyOutcome::None);
+    assert_eq!(tracker.on_key(KEY_LEFTSHIFT, 1), HotkeyOutcome::None);
+    tracker.release_disconnected_key(KEY_LEFTSHIFT);
+    tracker.release_disconnected_key(KEY_LEFTCTRL);
+    assert!(tracker.modifiers().is_empty());
+}
+
+#[test]
+fn lock_led_state_merges_capslock_and_numlock_across_keyboards() {
+    let mut combined = LockLedState::default();
+    combined.merge(LockLedState {
+        caps_lock: None,
+        num_lock: None,
+    });
+    assert_eq!(combined, LockLedState::default());
+
+    combined.merge(LockLedState {
+        caps_lock: Some(false),
+        num_lock: Some(true),
+    });
+    assert_eq!(
+        combined,
+        LockLedState {
+            caps_lock: Some(false),
+            num_lock: Some(true),
+        }
+    );
+
+    combined.merge(LockLedState {
+        caps_lock: Some(true),
+        num_lock: Some(false),
+    });
+    assert_eq!(
+        combined,
+        LockLedState {
+            caps_lock: Some(true),
+            num_lock: Some(true),
+        }
+    );
 }

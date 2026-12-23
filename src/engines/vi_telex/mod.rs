@@ -243,6 +243,27 @@ impl TelexEngine {
         self.undo_stack.clear();
     }
 
+    pub fn deactivate(&mut self) -> TextDiff {
+        if self.active.is_empty() {
+            self.undo_stack.clear();
+            return TextDiff::empty();
+        }
+
+        let old = self.active.rendered().to_string();
+        let keep_undo = self.active.has_explicit_undo() && self.active.rendered().is_ascii();
+        if !self.active.is_raw_locked()
+            && !keep_undo
+            && self.active.rendered() != self.active.raw()
+            && !validator::is_valid_syllable(self.active.rendered())
+        {
+            self.active.force_restore_raw();
+        }
+
+        let diff = compute_minimal_diff(&old, self.active.rendered());
+        self.flush();
+        diff
+    }
+
     pub fn is_composing(&self) -> bool {
         !self.active.is_empty()
     }
@@ -317,6 +338,15 @@ impl InputEngine for TelexEngine {
 
     fn flush(&mut self) {
         TelexEngine::flush(self);
+    }
+
+    fn deactivate(&mut self) -> EngineAction {
+        let diff = TelexEngine::deactivate(self);
+        if diff.is_empty() {
+            EngineAction::Swallow
+        } else {
+            EngineAction::EmitDiff(diff)
+        }
     }
 
     fn is_composing(&self) -> bool {

@@ -17,15 +17,20 @@ use wayland_vinput::cli::{Command, parse_args};
 use wayland_vinput::config::{BrowserSafeStrategy, DaemonConfig, load_config, parse_config_str};
 use wayland_vinput::context::{NiriEvent, NiriWindow, WindowContext};
 use wayland_vinput::engines::{CandidateState, ENGINE_VI_TELEX, ENGINE_ZH_PINYIN};
-use wayland_vinput::hotkey::{HotkeyTracker, ToggleHotkey};
-use wayland_vinput::injector::keymap::lookup_char;
+use wayland_vinput::hotkey::{HotkeyTracker, MODIFIER_CANCEL_KEY, ToggleHotkey};
+use wayland_vinput::injector::keymap::{
+    EVDEV_CAPSLOCK, EVDEV_ESC, EVDEV_LEFTALT, EVDEV_LEFTCTRL, EVDEV_LEFTMETA, EVDEV_LEFTSHIFT,
+    EVDEV_SPACE, lookup_char,
+};
+use wayland_vinput::input::RawKeyEvent;
 use wayland_vinput::ipc::{
-    IpcCommand, IpcErrorReply, IpcServer, IpcStateEvent, fetch_status, send_command, watch_events,
+    ClientCommand, IpcCommand, IpcErrorReply, IpcServer, IpcStateEvent, fetch_status, send_command,
+    watch_events,
 };
 use wayland_vinput::loop_runner::{
     CANDIDATE_POINTER_FLUSH_DELAY, DaemonStats, HotkeyCaptureLease, IpcCommandCtx,
-    handle_ipc_command, handle_pointer_flush, reconcile_candidate_pointer_flush,
-    reconcile_hotkey_capture,
+    handle_ipc_command, handle_pointer_flush, process_daemon_key_event,
+    reconcile_candidate_pointer_flush, reconcile_hotkey_capture, release_disconnected_keys,
 };
 use wayland_vinput::router::{InputRouter, OutputOp};
 use wayland_vinput::types::{AppProfile, ModifierMask, WindowId};
@@ -248,6 +253,7 @@ fn drain_client_commands_parses_all_variants_and_handles_malformed_and_oversized
         .next()
         .expect("accepted client fd")
         .as_raw_fd();
+    let client_id = server.client_ids().next().expect("accepted client id");
 
     client.write_all(b"{\"cmd\":\"tog").expect("write partial 1");
     client.flush().expect("flush partial 1");
@@ -271,124 +277,166 @@ fn drain_client_commands_parses_all_variants_and_handles_malformed_and_oversized
     }
 
     assert_eq!(cmds.len(), 20);
-    assert_eq!(cmds[0], (fd, Ok(IpcCommand::Toggle)));
-    assert_eq!(cmds[1], (fd, Ok(IpcCommand::SetEnabled { enabled: false })));
-    assert_eq!(cmds[2], (fd, Ok(IpcCommand::SetEnabled { enabled: true })));
-    assert_eq!(cmds[3], (fd, Ok(IpcCommand::GetState)));
-    assert_eq!(cmds[4], (fd, Ok(IpcCommand::ReloadConfig)));
+    assert_eq!(
+        cmds[0],
+        ClientCommand {
+            client_id,
+            command: Ok(IpcCommand::Toggle),
+        }
+    );
+    assert_eq!(
+        cmds[1],
+        ClientCommand {
+            client_id,
+            command: Ok(IpcCommand::SetEnabled { enabled: false }),
+        }
+    );
+    assert_eq!(
+        cmds[2],
+        ClientCommand {
+            client_id,
+            command: Ok(IpcCommand::SetEnabled { enabled: true }),
+        }
+    );
+    assert_eq!(
+        cmds[3],
+        ClientCommand {
+            client_id,
+            command: Ok(IpcCommand::GetState),
+        }
+    );
+    assert_eq!(
+        cmds[4],
+        ClientCommand {
+            client_id,
+            command: Ok(IpcCommand::ReloadConfig),
+        }
+    );
     assert_eq!(
         cmds[5],
-        (
-            fd,
-            Ok(IpcCommand::SetAppProfile {
+        ClientCommand {
+            client_id,
+            command: Ok(IpcCommand::SetAppProfile {
                 app_id: "helium".to_string(),
                 profile: AppProfile::StandardVi,
                 persist: true,
-            })
-        )
+            }),
+        }
     );
     assert_eq!(
         cmds[6],
-        (
-            fd,
-            Ok(IpcCommand::SetAppProfile {
+        ClientCommand {
+            client_id,
+            command: Ok(IpcCommand::SetAppProfile {
                 app_id: "kitty".to_string(),
                 profile: AppProfile::BrowserSafe,
                 persist: false,
-            })
-        )
+            }),
+        }
     );
     assert_eq!(
         cmds[7],
-        (
-            fd,
-            Ok(IpcCommand::SetRestoreDoubleToneUndo {
+        ClientCommand {
+            client_id,
+            command: Ok(IpcCommand::SetRestoreDoubleToneUndo {
                 enabled: true,
                 persist: true,
-            })
-        )
+            }),
+        }
     );
     assert_eq!(
         cmds[8],
-        (
-            fd,
-            Ok(IpcCommand::SetRestoreDoubleToneUndo {
+        ClientCommand {
+            client_id,
+            command: Ok(IpcCommand::SetRestoreDoubleToneUndo {
                 enabled: false,
                 persist: false,
-            })
-        )
+            }),
+        }
     );
     assert_eq!(
         cmds[9],
-        (
-            fd,
-            Ok(IpcCommand::SetToggleHotkey {
+        ClientCommand {
+            client_id,
+            command: Ok(IpcCommand::SetToggleHotkey {
                 hotkey: "alt+z".to_string(),
                 persist: true,
-            })
-        )
+            }),
+        }
     );
     assert_eq!(
         cmds[10],
-        (
-            fd,
-            Ok(IpcCommand::SetToggleHotkey {
+        ClientCommand {
+            client_id,
+            command: Ok(IpcCommand::SetToggleHotkey {
                 hotkey: "ctrl+space".to_string(),
                 persist: false,
-            })
-        )
+            }),
+        }
     );
     assert_eq!(
         cmds[11],
-        (fd, Ok(IpcCommand::SetHotkeyCapture { active: true }))
+        ClientCommand {
+            client_id,
+            command: Ok(IpcCommand::SetHotkeyCapture { active: true }),
+        }
     );
     assert_eq!(
         cmds[12],
-        (fd, Ok(IpcCommand::SetHotkeyCapture { active: false }))
+        ClientCommand {
+            client_id,
+            command: Ok(IpcCommand::SetHotkeyCapture { active: false }),
+        }
     );
     assert_eq!(
         cmds[13],
-        (
-            fd,
-            Ok(IpcCommand::SetActiveEngine {
+        ClientCommand {
+            client_id,
+            command: Ok(IpcCommand::SetActiveEngine {
                 engine: Some(ENGINE_VI_TELEX.to_string()),
-            })
-        )
+            }),
+        }
     );
     assert_eq!(
         cmds[14],
-        (fd, Ok(IpcCommand::SetActiveEngine { engine: None }))
+        ClientCommand {
+            client_id,
+            command: Ok(IpcCommand::SetActiveEngine { engine: None }),
+        }
     );
     assert_eq!(
         cmds[15],
-        (
-            fd,
-            Ok(IpcCommand::SetEnabledEngines {
+        ClientCommand {
+            client_id,
+            command: Ok(IpcCommand::SetEnabledEngines {
                 engines: vec![ENGINE_VI_TELEX.to_string()],
                 persist: true,
-            })
-        )
+            }),
+        }
     );
     assert_eq!(
         cmds[16],
-        (
-            fd,
-            Ok(IpcCommand::SetEnabledEngines {
+        ClientCommand {
+            client_id,
+            command: Ok(IpcCommand::SetEnabledEngines {
                 engines: vec![ENGINE_VI_TELEX.to_string()],
                 persist: false,
-            })
-        )
+            }),
+        }
     );
     assert_eq!(
         cmds[17],
-        (fd, Ok(IpcCommand::SelectCandidate { index: 2 }))
+        ClientCommand {
+            client_id,
+            command: Ok(IpcCommand::SelectCandidate { index: 2 }),
+        }
     );
-    assert!(cmds[18].1.is_err());
-    assert!(cmds[19].1.is_err());
+    assert!(cmds[18].command.is_err());
+    assert!(cmds[19].command.is_err());
 
     let err_reply = IpcErrorReply::new("invalid command");
     let err_json = serde_json::to_string(&err_reply).expect("serialize error reply");
-    server.send_to(fd, &err_json);
+    server.send_to(client_id, &err_json);
     assert_eq!(read_json_line::<IpcErrorReply>(&mut reader), err_reply);
     assert_eq!(server.client_fds().count(), 1);
 
@@ -457,7 +505,7 @@ fn client_helpers_and_cli_binary_end_to_end() {
         ready_tx.send(()).expect("signal server ready");
 
         let mut ready_clients: Vec<(RawFd, bool)> = Vec::new();
-        let mut cmds: Vec<(RawFd, Result<IpcCommand, String>)> = Vec::new();
+        let mut cmds: Vec<ClientCommand> = Vec::new();
         let dead_flags = PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL;
         let active_flags = PollFlags::IN | dead_flags;
         let timeout = Timespec {
@@ -513,8 +561,8 @@ fn client_helpers_and_cli_binary_end_to_end() {
                     stats: &mut stats,
                     pending_ops: &mut pending_ops,
                 };
-                for (client_fd, cmd_res) in cmds.drain(..) {
-                    handle_ipc_command(client_fd, cmd_res, &mut cmd_ctx);
+                for item in cmds.drain(..) {
+                    handle_ipc_command(item.client_id, item.command, &mut cmd_ctx);
                 }
             }
         }
@@ -760,7 +808,7 @@ fn ipc_set_app_profile_and_restore_double_tone_undo_persist_broadcast_and_rollba
         ready_tx.send(()).expect("signal server ready");
 
         let mut ready_clients: Vec<(RawFd, bool)> = Vec::new();
-        let mut cmds: Vec<(RawFd, Result<IpcCommand, String>)> = Vec::new();
+        let mut cmds: Vec<ClientCommand> = Vec::new();
         let dead_flags = PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL;
         let active_flags = PollFlags::IN | dead_flags;
         let timeout = Timespec {
@@ -816,8 +864,8 @@ fn ipc_set_app_profile_and_restore_double_tone_undo_persist_broadcast_and_rollba
                     stats: &mut stats,
                     pending_ops: &mut pending_ops,
                 };
-                for (client_fd, cmd_res) in cmds.drain(..) {
-                    handle_ipc_command(client_fd, cmd_res, &mut cmd_ctx);
+                for item in cmds.drain(..) {
+                    handle_ipc_command(item.client_id, item.command, &mut cmd_ctx);
                 }
             }
         }
@@ -1013,11 +1061,7 @@ fn ipc_set_app_profile_and_restore_double_tone_undo_persist_broadcast_and_rollba
     let mut reader = BufReader::new(client);
     assert_eq!(read_json_line::<IpcStateEvent>(&mut reader), last_state);
 
-    let fd = server
-        .client_fds()
-        .next()
-        .expect("client fd")
-        .as_raw_fd();
+    let client_id = server.client_ids().next().expect("client id");
     {
         let mut pending_ops = Vec::new();
         let mut cmd_ctx = IpcCommandCtx {
@@ -1033,7 +1077,7 @@ fn ipc_set_app_profile_and_restore_double_tone_undo_persist_broadcast_and_rollba
             pending_ops: &mut pending_ops,
         };
         handle_ipc_command(
-            fd,
+            client_id,
             Ok(IpcCommand::SetAppProfile {
                 app_id: "helium".to_string(),
                 profile: AppProfile::AutoEn,
@@ -1042,7 +1086,7 @@ fn ipc_set_app_profile_and_restore_double_tone_undo_persist_broadcast_and_rollba
             &mut cmd_ctx,
         );
         handle_ipc_command(
-            fd,
+            client_id,
             Ok(IpcCommand::SetRestoreDoubleToneUndo {
                 enabled: true,
                 persist: true,
@@ -1074,7 +1118,7 @@ fn ipc_set_app_profile_and_restore_double_tone_undo_persist_broadcast_and_rollba
             pending_ops: &mut pending_ops,
         };
         handle_ipc_command(
-            fd,
+            client_id,
             Ok(IpcCommand::SetRestoreDoubleToneUndo {
                 enabled: true,
                 persist: false,
@@ -1132,13 +1176,16 @@ fn ipc_set_toggle_hotkey_and_hotkey_capture_sync_persist_rollback_and_disconnect
     );
 
     let fds: Vec<RawFd> = server.client_fds().map(|fd| fd.as_raw_fd()).collect();
+    let ids: Vec<u64> = server.client_ids().collect();
     let client_fd = fds[0];
-    let watcher_fd = fds[1];
-    assert!(server.has_client(client_fd));
-    assert!(server.has_client(watcher_fd));
+    let client_id = ids[0];
+    let watcher_id = ids[1];
+    assert!(server.has_client(client_id));
+    assert!(server.has_client(watcher_id));
+    assert_ne!(client_id, watcher_id);
 
     macro_rules! dispatch {
-        ($path:expr, $fd:expr, $cmd:expr) => {{
+        ($path:expr, $cid:expr, $cmd:expr) => {{
             let mut pending_ops = Vec::new();
             let mut cmd_ctx = IpcCommandCtx {
                 config_path: Some($path),
@@ -1152,13 +1199,13 @@ fn ipc_set_toggle_hotkey_and_hotkey_capture_sync_persist_rollback_and_disconnect
                 stats: &mut stats,
                 pending_ops: &mut pending_ops,
             };
-            handle_ipc_command($fd, Ok($cmd), &mut cmd_ctx);
+            handle_ipc_command($cid, Ok($cmd), &mut cmd_ctx);
         }};
     }
 
     dispatch!(
         cfg_path.as_path(),
-        client_fd,
+        client_id,
         IpcCommand::SetToggleHotkey {
             hotkey: "Alt+Z".to_string(),
             persist: true,
@@ -1181,7 +1228,7 @@ fn ipc_set_toggle_hotkey_and_hotkey_capture_sync_persist_rollback_and_disconnect
 
     dispatch!(
         cfg_path.as_path(),
-        client_fd,
+        client_id,
         IpcCommand::SetToggleHotkey {
             hotkey: "alt+z".to_string(),
             persist: false,
@@ -1194,7 +1241,7 @@ fn ipc_set_toggle_hotkey_and_hotkey_capture_sync_persist_rollback_and_disconnect
 
     dispatch!(
         cfg_path.as_path(),
-        client_fd,
+        client_id,
         IpcCommand::SetToggleHotkey {
             hotkey: "ctrl+space".to_string(),
             persist: false,
@@ -1220,7 +1267,7 @@ fn ipc_set_toggle_hotkey_and_hotkey_capture_sync_persist_rollback_and_disconnect
 
     dispatch!(
         cfg_path.as_path(),
-        client_fd,
+        client_id,
         IpcCommand::SetToggleHotkey {
             hotkey: "alt+z".to_string(),
             persist: false,
@@ -1231,7 +1278,7 @@ fn ipc_set_toggle_hotkey_and_hotkey_capture_sync_persist_rollback_and_disconnect
 
     dispatch!(
         cfg_path.as_path(),
-        client_fd,
+        client_id,
         IpcCommand::SetToggleHotkey {
             hotkey: "z".to_string(),
             persist: true,
@@ -1239,7 +1286,7 @@ fn ipc_set_toggle_hotkey_and_hotkey_capture_sync_persist_rollback_and_disconnect
     );
     dispatch!(
         cfg_path.as_path(),
-        client_fd,
+        client_id,
         IpcCommand::SetToggleHotkey {
             hotkey: "ctrl+alt+shift+esc".to_string(),
             persist: true,
@@ -1263,7 +1310,7 @@ fn ipc_set_toggle_hotkey_and_hotkey_capture_sync_persist_rollback_and_disconnect
     fs::create_dir_all(&unwritable_dir).expect("create dir at config path");
     dispatch!(
         unwritable_dir.as_path(),
-        client_fd,
+        client_id,
         IpcCommand::SetToggleHotkey {
             hotkey: "ctrl+space".to_string(),
             persist: true,
@@ -1275,7 +1322,7 @@ fn ipc_set_toggle_hotkey_and_hotkey_capture_sync_persist_rollback_and_disconnect
     assert_eq!(hotkeys.toggle_hotkey(), expected_alt_z);
 
     fs::write(&cfg_path, "toggle_hotkey = \"alt+shift\"\n").expect("rewrite config");
-    dispatch!(cfg_path.as_path(), client_fd, IpcCommand::ReloadConfig);
+    dispatch!(cfg_path.as_path(), client_id, IpcCommand::ReloadConfig);
     let expected_alt_shift = ToggleHotkey::parse("alt+shift").expect("alt+shift");
     assert_eq!(ctx.toggle_hotkey(), expected_alt_shift);
     assert_eq!(hotkeys.toggle_hotkey(), expected_alt_shift);
@@ -1290,11 +1337,11 @@ fn ipc_set_toggle_hotkey_and_hotkey_capture_sync_persist_rollback_and_disconnect
 
     dispatch!(
         cfg_path.as_path(),
-        client_fd,
+        client_id,
         IpcCommand::SetHotkeyCapture { active: true }
     );
     assert!(hotkeys.is_capture_suspended());
-    assert!(hotkey_capture.is_some_and(|lease| lease.is_held_by(client_fd)));
+    assert!(hotkey_capture.is_some_and(|lease| lease.is_held_by(client_id)));
     assert_eq!(
         read_json_line::<IpcStateEvent>(&mut client_reader),
         last_state
@@ -1302,14 +1349,14 @@ fn ipc_set_toggle_hotkey_and_hotkey_capture_sync_persist_rollback_and_disconnect
 
     dispatch!(
         cfg_path.as_path(),
-        watcher_fd,
+        watcher_id,
         IpcCommand::SetHotkeyCapture { active: false }
     );
     assert!(
         hotkeys.is_capture_suspended(),
         "non-holder client must not release another client's capture lease"
     );
-    assert!(hotkey_capture.is_some_and(|lease| lease.is_held_by(client_fd)));
+    assert!(hotkey_capture.is_some_and(|lease| lease.is_held_by(client_id)));
     assert_eq!(
         read_json_line::<IpcStateEvent>(&mut watcher_reader),
         last_state
@@ -1317,7 +1364,7 @@ fn ipc_set_toggle_hotkey_and_hotkey_capture_sync_persist_rollback_and_disconnect
 
     dispatch!(
         cfg_path.as_path(),
-        client_fd,
+        client_id,
         IpcCommand::SetHotkeyCapture { active: false }
     );
     assert!(!hotkeys.is_capture_suspended());
@@ -1329,12 +1376,12 @@ fn ipc_set_toggle_hotkey_and_hotkey_capture_sync_persist_rollback_and_disconnect
 
     dispatch!(
         cfg_path.as_path(),
-        client_fd,
+        client_id,
         IpcCommand::SetHotkeyCapture { active: true }
     );
     assert!(hotkeys.is_capture_suspended());
     let lease = hotkey_capture.expect("capture lease");
-    assert_eq!(lease.holder_fd(), client_fd);
+    assert_eq!(lease.holder_id(), client_id);
     reconcile_hotkey_capture(
         &server,
         &mut hotkeys,
@@ -1347,7 +1394,7 @@ fn ipc_set_toggle_hotkey_and_hotkey_capture_sync_persist_rollback_and_disconnect
 
     dispatch!(
         cfg_path.as_path(),
-        client_fd,
+        client_id,
         IpcCommand::SetHotkeyCapture { active: true }
     );
     assert!(hotkeys.is_capture_suspended());
@@ -1355,14 +1402,25 @@ fn ipc_set_toggle_hotkey_and_hotkey_capture_sync_persist_rollback_and_disconnect
 
     let mut cmds = Vec::new();
     let disconnect_deadline = Instant::now() + Duration::from_secs(2);
-    while server.has_client(client_fd) && Instant::now() < disconnect_deadline {
+    while server.has_client(client_id) && Instant::now() < disconnect_deadline {
         server.drain_client_commands(client_fd, false, &mut cmds);
         thread::sleep(Duration::from_millis(5));
     }
-    assert!(!server.has_client(client_fd));
+    assert!(!server.has_client(client_id));
+
+    let reconnecting = UnixStream::connect(&sock_path).expect("connect replacement client");
+    wait_for_client_fds(&mut server, &last_state, 2);
+    let replacement_id = server
+        .client_ids()
+        .find(|&id| id != watcher_id)
+        .expect("replacement client id");
+    assert!(replacement_id > client_id);
+    assert!(!server.has_client(client_id));
+
     reconcile_hotkey_capture(&server, &mut hotkeys, &mut hotkey_capture, Instant::now());
     assert!(!hotkeys.is_capture_suspended());
     assert!(hotkey_capture.is_none());
+    drop(reconnecting);
 
     drop(watcher_reader);
     drop(server);
@@ -1692,11 +1750,7 @@ fn ipc_engine_commands_and_backward_compatible_state_serialization() {
     let mut reader = BufReader::new(client);
     assert_eq!(read_json_line::<IpcStateEvent>(&mut reader), last_state);
 
-    let fd = server
-        .client_fds()
-        .next()
-        .expect("client fd")
-        .as_raw_fd();
+    let client_id = server.client_ids().next().expect("client id");
 
     let mut pending_ops = Vec::new();
     let key_a = lookup_char('a').expect("key a").evdev_code;
@@ -1733,7 +1787,7 @@ fn ipc_engine_commands_and_backward_compatible_state_serialization() {
             pending_ops: &mut pending_ops,
         };
         handle_ipc_command(
-            fd,
+            client_id,
             Ok(IpcCommand::SetActiveEngine { engine: None }),
             &mut cmd_ctx,
         );
@@ -1742,21 +1796,21 @@ fn ipc_engine_commands_and_backward_compatible_state_serialization() {
             "switching active engine must flush composing buffer"
         );
         handle_ipc_command(
-            fd,
+            client_id,
             Ok(IpcCommand::SetActiveEngine {
                 engine: Some(ENGINE_VI_TELEX.to_string()),
             }),
             &mut cmd_ctx,
         );
         handle_ipc_command(
-            fd,
+            client_id,
             Ok(IpcCommand::SetActiveEngine {
                 engine: Some("nonexistent".to_string()),
             }),
             &mut cmd_ctx,
         );
         handle_ipc_command(
-            fd,
+            client_id,
             Ok(IpcCommand::SetEnabledEngines {
                 engines: vec![ENGINE_VI_TELEX.to_string()],
                 persist: true,
@@ -1764,7 +1818,7 @@ fn ipc_engine_commands_and_backward_compatible_state_serialization() {
             &mut cmd_ctx,
         );
         handle_ipc_command(
-            fd,
+            client_id,
             Ok(IpcCommand::SetEnabledEngines {
                 engines: vec![],
                 persist: true,
@@ -1772,7 +1826,7 @@ fn ipc_engine_commands_and_backward_compatible_state_serialization() {
             &mut cmd_ctx,
         );
         handle_ipc_command(
-            fd,
+            client_id,
             Ok(IpcCommand::SelectCandidate { index: 0 }),
             &mut cmd_ctx,
         );
@@ -1794,7 +1848,7 @@ fn ipc_engine_commands_and_backward_compatible_state_serialization() {
             pending_ops: &mut pending_ops,
         };
         handle_ipc_command(
-            fd,
+            client_id,
             Ok(IpcCommand::SetEnabledEngines {
                 engines: vec![ENGINE_VI_TELEX.to_string()],
                 persist: true,
@@ -1849,7 +1903,7 @@ fn ipc_engine_commands_and_backward_compatible_state_serialization() {
             pending_ops: &mut pending_ops,
         };
         handle_ipc_command(
-            fd,
+            client_id,
             Ok(IpcCommand::SetEnabledEngines {
                 engines: vec![ENGINE_VI_TELEX.to_string(), ENGINE_ZH_PINYIN.to_string()],
                 persist: true,
@@ -1857,7 +1911,7 @@ fn ipc_engine_commands_and_backward_compatible_state_serialization() {
             &mut cmd_ctx,
         );
         handle_ipc_command(
-            fd,
+            client_id,
             Ok(IpcCommand::SetActiveEngine {
                 engine: Some(ENGINE_ZH_PINYIN.to_string()),
             }),
@@ -1900,7 +1954,7 @@ fn ipc_engine_commands_and_backward_compatible_state_serialization() {
             pending_ops: &mut pending_ops,
         };
         handle_ipc_command(
-            fd,
+            client_id,
             Ok(IpcCommand::SelectCandidate { index: 0 }),
             &mut cmd_ctx,
         );
@@ -1956,11 +2010,7 @@ fn candidate_pointer_flush_defers_for_pinyin_cancels_on_select_and_flushes_sync_
     let mut reader = BufReader::new(client);
     assert_eq!(read_json_line::<IpcStateEvent>(&mut reader), last_state);
 
-    let fd = server
-        .client_fds()
-        .next()
-        .expect("client fd")
-        .as_raw_fd();
+    let client_id = server.client_ids().next().expect("client id");
 
     let mut ops = Vec::new();
     let key_a = lookup_char('a').expect("key a").evdev_code;
@@ -2047,7 +2097,7 @@ fn candidate_pointer_flush_defers_for_pinyin_cancels_on_select_and_flushes_sync_
             pending_ops: &mut ops,
         };
         handle_ipc_command(
-            fd,
+            client_id,
             Ok(IpcCommand::SelectCandidate { index: 0 }),
             &mut cmd_ctx,
         );
@@ -2132,4 +2182,568 @@ fn ipc_state_event_overview_open_roundtrip_and_backward_compatibility() {
     let parsed_overview: IpcStateEvent =
         serde_json::from_str(&overview_json).expect("deserialize overview JSON");
     assert!(parsed_overview.overview_open);
+}
+
+#[test]
+fn p23_hotkey_capture_bypass_solo_mod_cancel_uinput_sync_and_disconnect_release() {
+    let dir = unique_temp_path("p23-loop", "dir");
+    fs::create_dir_all(&dir).expect("create temp dir");
+    let sock_path = dir.join("daemon.sock");
+    let cfg_path = dir.join("config.toml");
+    fs::write(
+        &cfg_path,
+        "default_profile = \"standard-vi\"\nenabled_engines = [\"vi-telex\", \"zh-pinyin\"]\n",
+    )
+    .expect("write config");
+
+    let cfg = load_config(Some(&cfg_path)).expect("load config");
+    let mut router = InputRouter::from_config(&cfg);
+    let mut ctx = WindowContext::new(cfg);
+    ctx.apply_event(NiriEvent::WindowOpenedOrChanged(NiriWindow {
+        id: WindowId(1),
+        app_id: "helium".to_string(),
+        is_focused: true,
+    }));
+    let mut hotkeys = HotkeyTracker::with_toggle(ctx.toggle_hotkey());
+    let mut hotkey_capture: Option<HotkeyCaptureLease> = None;
+    let mut pending_flush: Option<Instant> = None;
+    let mut stats = DaemonStats::default();
+    let mut last_state = IpcStateEvent::from_context(&ctx);
+    let mut server = IpcServer::bind(sock_path.clone()).expect("bind server");
+
+    let client = UnixStream::connect(&sock_path).expect("connect client");
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("read timeout");
+    wait_for_client_fds(&mut server, &last_state, 1);
+    let mut reader = BufReader::new(client);
+    assert_eq!(read_json_line::<IpcStateEvent>(&mut reader), last_state);
+
+    let client_id = server.client_ids().next().expect("client id");
+
+    let mut ops = Vec::new();
+    for ch in "use".chars() {
+        let code = lookup_char(ch).expect("vi key").evdev_code;
+        let _ = process_daemon_key_event(
+            RawKeyEvent { code, value: 1 },
+            &mut hotkeys,
+            &mut ctx,
+            &mut router,
+            false,
+            &mut pending_flush,
+            &mut ops,
+        );
+        let _ = process_daemon_key_event(
+            RawKeyEvent { code, value: 0 },
+            &mut hotkeys,
+            &mut ctx,
+            &mut router,
+            false,
+            &mut pending_flush,
+            &mut ops,
+        );
+    }
+    assert!(router.is_composing());
+    ops.clear();
+
+    for (code, value) in [
+        (EVDEV_LEFTCTRL, 1),
+        (EVDEV_LEFTSHIFT, 1),
+        (EVDEV_LEFTSHIFT, 0),
+    ] {
+        let act = process_daemon_key_event(
+            RawKeyEvent { code, value },
+            &mut hotkeys,
+            &mut ctx,
+            &mut router,
+            false,
+            &mut pending_flush,
+            &mut ops,
+        );
+        assert!(!act.toggled);
+    }
+    assert!(router.is_uinput_held(EVDEV_LEFTCTRL));
+    ops.clear();
+
+    let toggle_act = process_daemon_key_event(
+        RawKeyEvent {
+            code: EVDEV_LEFTCTRL,
+            value: 0,
+        },
+        &mut hotkeys,
+        &mut ctx,
+        &mut router,
+        false,
+        &mut pending_flush,
+        &mut ops,
+    );
+    assert!(toggle_act.toggled);
+    assert!(toggle_act.engine_changed);
+    assert_eq!(ctx.active_engine(), Some(ENGINE_ZH_PINYIN));
+    assert!(
+        !router.is_uinput_held(EVDEV_LEFTCTRL),
+        "ModifierChord release must sync router.uinput_held"
+    );
+    assert_eq!(
+        ops,
+        vec![
+            OutputOp::VkDiff {
+                backspaces: 1,
+                text: "se".to_string(),
+                browser_safe: true,
+            },
+            OutputOp::UinputKey {
+                code: EVDEV_LEFTCTRL,
+                value: 0,
+            },
+        ]
+    );
+    assert!(!router.is_composing());
+
+    ops.clear();
+    for ch in "nihao".chars() {
+        let code = lookup_char(ch).expect("zh key").evdev_code;
+        let _ = process_daemon_key_event(
+            RawKeyEvent { code, value: 1 },
+            &mut hotkeys,
+            &mut ctx,
+            &mut router,
+            false,
+            &mut pending_flush,
+            &mut ops,
+        );
+        let _ = process_daemon_key_event(
+            RawKeyEvent { code, value: 0 },
+            &mut hotkeys,
+            &mut ctx,
+            &mut router,
+            false,
+            &mut pending_flush,
+            &mut ops,
+        );
+    }
+    assert!(router.is_composing_engine(Some(ENGINE_ZH_PINYIN)));
+    last_state = IpcStateEvent::from_context_with_candidate(
+        &ctx,
+        router.candidate_state(ctx.active_engine()),
+    );
+    assert!(last_state.candidate.is_some());
+
+    {
+        let mut cmd_ctx = IpcCommandCtx {
+            config_path: Some(cfg_path.as_path()),
+            context: &mut ctx,
+            router: &mut router,
+            hotkeys: &mut hotkeys,
+            hotkey_capture: &mut hotkey_capture,
+            pending_candidate_flush: &mut pending_flush,
+            ipc_server: &mut server,
+            last_ipc_state: &mut last_state,
+            stats: &mut stats,
+            pending_ops: &mut ops,
+        };
+        handle_ipc_command(
+            client_id,
+            Ok(IpcCommand::SetHotkeyCapture { active: true }),
+            &mut cmd_ctx,
+        );
+    }
+    assert!(!router.is_composing_engine(Some(ENGINE_ZH_PINYIN)));
+    let capture_reply: IpcStateEvent = read_json_line(&mut reader);
+    assert_eq!(capture_reply.candidate, None);
+
+    ops.clear();
+    let key_a = lookup_char('a').expect("a").evdev_code;
+    let key_1 = lookup_char('1').expect("1").evdev_code;
+    for code in [key_a, key_1, EVDEV_ESC, EVDEV_CAPSLOCK] {
+        let _ = process_daemon_key_event(
+            RawKeyEvent { code, value: 1 },
+            &mut hotkeys,
+            &mut ctx,
+            &mut router,
+            hotkey_capture.is_some(),
+            &mut pending_flush,
+            &mut ops,
+        );
+        let _ = process_daemon_key_event(
+            RawKeyEvent { code, value: 0 },
+            &mut hotkeys,
+            &mut ctx,
+            &mut router,
+            hotkey_capture.is_some(),
+            &mut pending_flush,
+            &mut ops,
+        );
+    }
+    assert!(router.caps_lock());
+    assert!(!router.is_composing());
+    assert_eq!(
+        ops,
+        vec![
+            OutputOp::UinputKey { code: key_a, value: 1 },
+            OutputOp::UinputKey { code: key_a, value: 0 },
+            OutputOp::UinputKey { code: key_1, value: 1 },
+            OutputOp::UinputKey { code: key_1, value: 0 },
+            OutputOp::UinputKey { code: EVDEV_ESC, value: 1 },
+            OutputOp::UinputKey { code: EVDEV_ESC, value: 0 },
+            OutputOp::UinputKey { code: EVDEV_CAPSLOCK, value: 1 },
+            OutputOp::UinputKey { code: EVDEV_CAPSLOCK, value: 0 },
+        ]
+    );
+
+    ops.clear();
+    for (code, value) in [
+        (EVDEV_LEFTMETA, 1),
+        (EVDEV_CAPSLOCK, 1),
+        (EVDEV_CAPSLOCK, 0),
+        (EVDEV_LEFTMETA, 0),
+    ] {
+        let _ = process_daemon_key_event(
+            RawKeyEvent { code, value },
+            &mut hotkeys,
+            &mut ctx,
+            &mut router,
+            hotkey_capture.is_some(),
+            &mut pending_flush,
+            &mut ops,
+        );
+    }
+    assert!(router.caps_lock());
+
+    {
+        let mut cmd_ctx = IpcCommandCtx {
+            config_path: Some(cfg_path.as_path()),
+            context: &mut ctx,
+            router: &mut router,
+            hotkeys: &mut hotkeys,
+            hotkey_capture: &mut hotkey_capture,
+            pending_candidate_flush: &mut pending_flush,
+            ipc_server: &mut server,
+            last_ipc_state: &mut last_state,
+            stats: &mut stats,
+            pending_ops: &mut ops,
+        };
+        handle_ipc_command(
+            client_id,
+            Ok(IpcCommand::SetHotkeyCapture { active: false }),
+            &mut cmd_ctx,
+        );
+    }
+    let _ = read_json_line::<IpcStateEvent>(&mut reader);
+    assert!(hotkey_capture.is_none());
+
+    router.set_caps_lock(false);
+    assert_eq!(ctx.set_active_engine(Some(ENGINE_VI_TELEX)), Ok(true));
+    let alt_z = ToggleHotkey::parse("alt+z").expect("alt+z");
+    hotkeys.set_toggle_hotkey(alt_z);
+    let key_z = lookup_char('z').expect("z").evdev_code;
+    ops.clear();
+    for ch in "use".chars() {
+        let code = lookup_char(ch).expect("vi key").evdev_code;
+        let _ = process_daemon_key_event(
+            RawKeyEvent { code, value: 1 },
+            &mut hotkeys,
+            &mut ctx,
+            &mut router,
+            false,
+            &mut pending_flush,
+            &mut ops,
+        );
+        let _ = process_daemon_key_event(
+            RawKeyEvent { code, value: 0 },
+            &mut hotkeys,
+            &mut ctx,
+            &mut router,
+            false,
+            &mut pending_flush,
+            &mut ops,
+        );
+    }
+    ops.clear();
+    let _ = process_daemon_key_event(
+        RawKeyEvent {
+            code: EVDEV_LEFTALT,
+            value: 1,
+        },
+        &mut hotkeys,
+        &mut ctx,
+        &mut router,
+        false,
+        &mut pending_flush,
+        &mut ops,
+    );
+    ops.clear();
+    let alt_z_act = process_daemon_key_event(
+        RawKeyEvent {
+            code: key_z,
+            value: 1,
+        },
+        &mut hotkeys,
+        &mut ctx,
+        &mut router,
+        false,
+        &mut pending_flush,
+        &mut ops,
+    );
+    assert!(alt_z_act.toggled);
+    assert_eq!(
+        ops,
+        vec![
+            OutputOp::VkDiff {
+                backspaces: 1,
+                text: "se".to_string(),
+                browser_safe: true,
+            },
+            OutputOp::UinputKey {
+                code: MODIFIER_CANCEL_KEY,
+                value: 1,
+            },
+            OutputOp::UinputKey {
+                code: MODIFIER_CANCEL_KEY,
+                value: 0,
+            },
+        ]
+    );
+    let _ = process_daemon_key_event(
+        RawKeyEvent {
+            code: key_z,
+            value: 0,
+        },
+        &mut hotkeys,
+        &mut ctx,
+        &mut router,
+        false,
+        &mut pending_flush,
+        &mut ops,
+    );
+    let _ = process_daemon_key_event(
+        RawKeyEvent {
+            code: EVDEV_LEFTALT,
+            value: 0,
+        },
+        &mut hotkeys,
+        &mut ctx,
+        &mut router,
+        false,
+        &mut pending_flush,
+        &mut ops,
+    );
+    assert_eq!(ctx.active_engine(), Some(ENGINE_ZH_PINYIN));
+
+    let super_space = ToggleHotkey::parse("super+space").expect("super+space");
+    hotkeys.set_toggle_hotkey(super_space);
+    let _ = process_daemon_key_event(
+        RawKeyEvent {
+            code: EVDEV_LEFTMETA,
+            value: 1,
+        },
+        &mut hotkeys,
+        &mut ctx,
+        &mut router,
+        false,
+        &mut pending_flush,
+        &mut ops,
+    );
+    ops.clear();
+    let _ = process_daemon_key_event(
+        RawKeyEvent {
+            code: EVDEV_SPACE,
+            value: 1,
+        },
+        &mut hotkeys,
+        &mut ctx,
+        &mut router,
+        false,
+        &mut pending_flush,
+        &mut ops,
+    );
+    assert_eq!(
+        ops,
+        vec![
+            OutputOp::UinputKey {
+                code: MODIFIER_CANCEL_KEY,
+                value: 1,
+            },
+            OutputOp::UinputKey {
+                code: MODIFIER_CANCEL_KEY,
+                value: 0,
+            },
+        ]
+    );
+    let _ = process_daemon_key_event(
+        RawKeyEvent {
+            code: EVDEV_SPACE,
+            value: 0,
+        },
+        &mut hotkeys,
+        &mut ctx,
+        &mut router,
+        false,
+        &mut pending_flush,
+        &mut ops,
+    );
+    let _ = process_daemon_key_event(
+        RawKeyEvent {
+            code: EVDEV_LEFTMETA,
+            value: 0,
+        },
+        &mut hotkeys,
+        &mut ctx,
+        &mut router,
+        false,
+        &mut pending_flush,
+        &mut ops,
+    );
+    assert_eq!(ctx.active_engine(), None);
+
+    let f12 = ToggleHotkey::parse("f12").expect("f12");
+    let key_f12 = f12.key_code().expect("f12 keycode");
+    hotkeys.set_toggle_hotkey(f12);
+    ops.clear();
+    let f12_act = process_daemon_key_event(
+        RawKeyEvent {
+            code: key_f12,
+            value: 1,
+        },
+        &mut hotkeys,
+        &mut ctx,
+        &mut router,
+        false,
+        &mut pending_flush,
+        &mut ops,
+    );
+    assert!(f12_act.toggled);
+    assert!(ops.is_empty());
+    let _ = process_daemon_key_event(
+        RawKeyEvent {
+            code: key_f12,
+            value: 0,
+        },
+        &mut hotkeys,
+        &mut ctx,
+        &mut router,
+        false,
+        &mut pending_flush,
+        &mut ops,
+    );
+    assert_eq!(ctx.active_engine(), Some(ENGINE_VI_TELEX));
+
+    ops.clear();
+    for ch in "use".chars() {
+        let code = lookup_char(ch).expect("vi key").evdev_code;
+        let _ = process_daemon_key_event(
+            RawKeyEvent { code, value: 1 },
+            &mut hotkeys,
+            &mut ctx,
+            &mut router,
+            false,
+            &mut pending_flush,
+            &mut ops,
+        );
+        let _ = process_daemon_key_event(
+            RawKeyEvent { code, value: 0 },
+            &mut hotkeys,
+            &mut ctx,
+            &mut router,
+            false,
+            &mut pending_flush,
+            &mut ops,
+        );
+    }
+    ops.clear();
+    {
+        let mut cmd_ctx = IpcCommandCtx {
+            config_path: Some(cfg_path.as_path()),
+            context: &mut ctx,
+            router: &mut router,
+            hotkeys: &mut hotkeys,
+            hotkey_capture: &mut hotkey_capture,
+            pending_candidate_flush: &mut pending_flush,
+            ipc_server: &mut server,
+            last_ipc_state: &mut last_state,
+            stats: &mut stats,
+            pending_ops: &mut ops,
+        };
+        handle_ipc_command(client_id, Ok(IpcCommand::Toggle), &mut cmd_ctx);
+    }
+    let _ = read_json_line::<IpcStateEvent>(&mut reader);
+    assert_eq!(
+        ops,
+        vec![OutputOp::VkDiff {
+            backspaces: 1,
+            text: "se".to_string(),
+            browser_safe: true,
+        }]
+    );
+    assert_eq!(ctx.set_active_engine(Some(ENGINE_VI_TELEX)), Ok(true));
+
+    assert_eq!(ctx.active_engine(), Some(ENGINE_VI_TELEX));
+    ctx.apply_event(NiriEvent::OverviewOpenedOrClosed(true));
+    hotkeys.set_toggle_hotkey(ToggleHotkey::DEFAULT);
+    ops.clear();
+    for (code, value) in [
+        (EVDEV_LEFTCTRL, 1),
+        (EVDEV_LEFTSHIFT, 1),
+        (EVDEV_LEFTSHIFT, 0),
+        (EVDEV_LEFTCTRL, 0),
+    ] {
+        let act = process_daemon_key_event(
+            RawKeyEvent { code, value },
+            &mut hotkeys,
+            &mut ctx,
+            &mut router,
+            false,
+            &mut pending_flush,
+            &mut ops,
+        );
+        assert!(!act.toggled);
+        assert!(!act.engine_changed);
+    }
+    assert!(!router.is_uinput_held(EVDEV_LEFTCTRL));
+    ctx.apply_event(NiriEvent::OverviewOpenedOrClosed(false));
+    assert_eq!(ctx.active_engine(), Some(ENGINE_VI_TELEX));
+
+    ops.clear();
+    let _ = process_daemon_key_event(
+        RawKeyEvent {
+            code: EVDEV_LEFTSHIFT,
+            value: 1,
+        },
+        &mut hotkeys,
+        &mut ctx,
+        &mut router,
+        false,
+        &mut pending_flush,
+        &mut ops,
+    );
+    let _ = process_daemon_key_event(
+        RawKeyEvent {
+            code: key_a,
+            value: 1,
+        },
+        &mut hotkeys,
+        &mut ctx,
+        &mut router,
+        false,
+        &mut pending_flush,
+        &mut ops,
+    );
+    assert!(hotkeys.modifiers().contains(ModifierMask::SHIFT));
+    assert!(router.is_uinput_held(EVDEV_LEFTSHIFT));
+
+    ops.clear();
+    release_disconnected_keys(&[EVDEV_LEFTSHIFT, key_a], &mut hotkeys, &mut router, &mut ops);
+    assert!(hotkeys.modifiers().is_empty());
+    assert!(!router.is_uinput_held(EVDEV_LEFTSHIFT));
+    assert_eq!(
+        ops,
+        vec![OutputOp::UinputKey {
+            code: EVDEV_LEFTSHIFT,
+            value: 0,
+        }]
+    );
+
+    drop(reader);
+    drop(server);
+    let _ = fs::remove_dir_all(&dir);
 }

@@ -14,12 +14,12 @@ use crate::config::{
 };
 use crate::context::{NiriEvent, NiriIpc, WindowContext};
 use crate::engines::EngineRegistry;
-use crate::hotkey::{HotkeyOutcome, HotkeyTracker, ToggleHotkey};
-use crate::injector::DeliveryDispatcher;
-use crate::injector::virtual_kb::InjectorError;
+use crate::hotkey::{HotkeyOutcome, HotkeyTracker, MODIFIER_CANCEL_KEY, ToggleHotkey};
+use crate::injector::{DeliveryDispatcher, PhysicalModState};
 use crate::input::{DeviceManager, RawKeyEvent, UinputPassthrough, install_panic_ungrab_hook};
 use crate::ipc::{
-    IpcCommand, IpcErrorReply, IpcServer, IpcStateEvent, default_socket_path, ignore_sigpipe,
+    ClientCommand, IpcCommand, IpcErrorReply, IpcServer, IpcStateEvent, default_socket_path,
+    ignore_sigpipe,
 };
 use crate::router::{InputRouter, OutputOp};
 use crate::types::InputMode;
@@ -140,6 +140,7 @@ pub fn run_passthrough(collect_stats: bool, duration: Option<Duration>) -> io::R
     let mut ready_kbs: Vec<(RawFd, bool)> = Vec::new();
     let mut ready_ptrs: Vec<(RawFd, bool)> = Vec::new();
     let mut key_buf: Vec<RawKeyEvent> = Vec::new();
+    let mut disconnected_keys: Vec<u16> = Vec::new();
     let mut loop_err: Option<io::Error> = None;
 
     let dead_flags = PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL;
@@ -229,7 +230,8 @@ pub fn run_passthrough(collect_stats: bool, duration: Option<Duration>) -> io::R
         for &(fd, dead_hint) in &ready_kbs {
             let fetch_start = collect_stats.then(Instant::now);
             key_buf.clear();
-            devices.drain_keyboard_events(fd, dead_hint, &mut key_buf);
+            disconnected_keys.clear();
+            devices.drain_keyboard_events(fd, dead_hint, &mut key_buf, &mut disconnected_keys);
 
             for ev in key_buf.drain(..) {
                 stats.key_events += 1;
@@ -246,11 +248,19 @@ pub fn run_passthrough(collect_stats: bool, duration: Option<Duration>) -> io::R
                             hotkeys.toggle_hotkey().display_label(),
                             stats.toggles
                         );
-                        if !swallow
-                            && let Err(err) = uinput.emit_key(ev.code, ev.value)
-                        {
-                            loop_err = Some(err);
-                            break 'event_loop;
+                        if !swallow {
+                            if let Err(err) = uinput.emit_key(ev.code, ev.value) {
+                                loop_err = Some(err);
+                                break 'event_loop;
+                            }
+                        } else if !hotkeys.modifiers().is_empty() {
+                            if let Err(err) = uinput
+                                .emit_key(MODIFIER_CANCEL_KEY, 1)
+                                .and_then(|()| uinput.emit_key(MODIFIER_CANCEL_KEY, 0))
+                            {
+                                loop_err = Some(err);
+                                break 'event_loop;
+                            }
                         }
                     }
                     HotkeyOutcome::SwallowKey => {}
@@ -265,6 +275,14 @@ pub fn run_passthrough(collect_stats: bool, duration: Option<Duration>) -> io::R
                     stats.latencies_ns.push(t0.elapsed().as_nanos());
                 }
             }
+
+            for code in disconnected_keys.drain(..) {
+                hotkeys.release_disconnected_key(code);
+                if let Err(err) = uinput.release_key_if_pressed(code) {
+                    loop_err = Some(err);
+                    break 'event_loop;
+                }
+            }
         }
 
         for &(fd, dead_hint) in &ready_ptrs {
@@ -276,9 +294,23 @@ pub fn run_passthrough(collect_stats: bool, duration: Option<Duration>) -> io::R
             }
         }
 
-        if hotplug_ready && let Err(err) = devices.drain_hotplug() {
-            loop_err = Some(err);
-            break;
+        if hotplug_ready {
+            disconnected_keys.clear();
+            match devices.drain_hotplug(&mut disconnected_keys) {
+                Ok(_) => {
+                    for code in disconnected_keys.drain(..) {
+                        hotkeys.release_disconnected_key(code);
+                        if let Err(err) = uinput.release_key_if_pressed(code) {
+                            loop_err = Some(err);
+                            break 'event_loop;
+                        }
+                    }
+                }
+                Err(err) => {
+                    loop_err = Some(err);
+                    break;
+                }
+            }
         }
     }
 
@@ -317,32 +349,32 @@ fn compute_poll_timeout(now: Instant, deadlines: &[Option<Instant>]) -> Option<T
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HotkeyCaptureLease {
-    holder_fd: RawFd,
+    holder_id: u64,
     expires_at: Instant,
 }
 
 impl HotkeyCaptureLease {
-    pub fn acquire(holder_fd: RawFd, now: Instant) -> Self {
+    pub fn acquire(holder_id: u64, now: Instant) -> Self {
         Self {
-            holder_fd,
+            holder_id,
             expires_at: now + HOTKEY_CAPTURE_TIMEOUT,
         }
     }
 
-    pub const fn holder_fd(self) -> RawFd {
-        self.holder_fd
+    pub const fn holder_id(self) -> u64 {
+        self.holder_id
     }
 
     pub const fn expires_at(self) -> Instant {
         self.expires_at
     }
 
-    pub const fn is_held_by(self, fd: RawFd) -> bool {
-        self.holder_fd == fd
+    pub const fn is_held_by(self, client_id: u64) -> bool {
+        self.holder_id == client_id
     }
 
     pub fn is_expired_or_disconnected(self, now: Instant, ipc_server: &IpcServer) -> bool {
-        now >= self.expires_at || !ipc_server.has_client(self.holder_fd)
+        now >= self.expires_at || !ipc_server.has_client(self.holder_id)
     }
 }
 
@@ -412,16 +444,16 @@ fn sync_ipc_state(
     }
 }
 
-fn send_ipc_state(ipc_server: &mut IpcServer, fd: RawFd, state: &IpcStateEvent) {
+fn send_ipc_state(ipc_server: &mut IpcServer, client_id: u64, state: &IpcStateEvent) {
     if let Ok(line) = serde_json::to_string(state) {
-        ipc_server.send_to(fd, &line);
+        ipc_server.send_to(client_id, &line);
     }
 }
 
-fn send_ipc_error(ipc_server: &mut IpcServer, fd: RawFd, error: String) {
+fn send_ipc_error(ipc_server: &mut IpcServer, client_id: u64, error: String) {
     let reply = IpcErrorReply::new(error);
     if let Ok(line) = serde_json::to_string(&reply) {
-        ipc_server.send_to(fd, &line);
+        ipc_server.send_to(client_id, &line);
     }
 }
 
@@ -448,7 +480,7 @@ pub struct IpcCommandCtx<'a> {
 }
 
 fn persist_config_update(
-    fd: RawFd,
+    client_id: u64,
     ctx: &mut IpcCommandCtx<'_>,
     label: &str,
     mutate: impl FnOnce(&mut DaemonConfig),
@@ -457,7 +489,7 @@ fn persist_config_update(
         Ok(path) => path,
         Err(msg) => {
             eprintln!("warning: ipc failed to persist {label}: {msg}");
-            send_ipc_error(ctx.ipc_server, fd, msg);
+            send_ipc_error(ctx.ipc_server, client_id, msg);
             return false;
         }
     };
@@ -466,35 +498,42 @@ fn persist_config_update(
     if let Err(err) = save_config_atomic(&target_path, &updated_cfg) {
         let msg = err.to_string();
         eprintln!("warning: ipc failed to persist {label}: {msg}");
-        send_ipc_error(ctx.ipc_server, fd, msg);
+        send_ipc_error(ctx.ipc_server, client_id, msg);
         return false;
     }
     true
 }
 
 pub fn handle_ipc_command(
-    fd: RawFd,
+    client_id: u64,
     cmd_res: Result<IpcCommand, String>,
     ctx: &mut IpcCommandCtx<'_>,
 ) {
     match cmd_res {
         Ok(IpcCommand::GetState) => {
-            send_ipc_state(ctx.ipc_server, fd, ctx.last_ipc_state);
+            send_ipc_state(ctx.ipc_server, client_id, ctx.last_ipc_state);
         }
         Ok(IpcCommand::Toggle) => {
+            let prev_engine = ctx.context.active_engine().map(str::to_string);
+            let profile = ctx.context.active_profile();
             let new_engine = ctx.context.cycle_active_engine().map(str::to_string);
             *ctx.pending_candidate_flush = None;
-            ctx.router.flush();
-            ctx.stats.toggles += 1;
-            if !sync_ipc_state(ctx.ipc_server, ctx.context, ctx.router, ctx.last_ipc_state) {
-                send_ipc_state(ctx.ipc_server, fd, ctx.last_ipc_state);
+            if prev_engine != new_engine {
+                ctx.router
+                    .deactivate_engine(prev_engine.as_deref(), profile, ctx.pending_ops);
+                ctx.stats.toggles += 1;
             }
-            eprintln!(
-                "ipc toggle (#{}): {:?} (app={:?})",
-                ctx.stats.toggles,
-                new_engine.as_deref().unwrap_or("en"),
-                ctx.context.active_app_id()
-            );
+            if !sync_ipc_state(ctx.ipc_server, ctx.context, ctx.router, ctx.last_ipc_state) {
+                send_ipc_state(ctx.ipc_server, client_id, ctx.last_ipc_state);
+            }
+            if prev_engine != new_engine {
+                eprintln!(
+                    "ipc toggle (#{}): {:?} (app={:?})",
+                    ctx.stats.toggles,
+                    new_engine.as_deref().unwrap_or("en"),
+                    ctx.context.active_app_id()
+                );
+            }
         }
         Ok(IpcCommand::SetEnabled { enabled }) => {
             let mode = if enabled {
@@ -502,28 +541,37 @@ pub fn handle_ipc_command(
             } else {
                 InputMode::English
             };
+            let prev_engine = ctx.context.active_engine().map(str::to_string);
+            let profile = ctx.context.active_profile();
             *ctx.pending_candidate_flush = None;
             if ctx.context.set_active_mode(mode) {
-                ctx.router.flush();
+                ctx.router
+                    .deactivate_engine(prev_engine.as_deref(), profile, ctx.pending_ops);
             }
             if !sync_ipc_state(ctx.ipc_server, ctx.context, ctx.router, ctx.last_ipc_state) {
-                send_ipc_state(ctx.ipc_server, fd, ctx.last_ipc_state);
+                send_ipc_state(ctx.ipc_server, client_id, ctx.last_ipc_state);
             }
         }
         Ok(IpcCommand::SetActiveEngine { engine }) => {
+            let prev_engine = ctx.context.active_engine().map(str::to_string);
+            let profile = ctx.context.active_profile();
             match ctx.context.set_active_engine(engine.as_deref()) {
                 Ok(changed) => {
                     *ctx.pending_candidate_flush = None;
                     if changed {
-                        ctx.router.flush();
+                        ctx.router.deactivate_engine(
+                            prev_engine.as_deref(),
+                            profile,
+                            ctx.pending_ops,
+                        );
                     }
                     if !sync_ipc_state(ctx.ipc_server, ctx.context, ctx.router, ctx.last_ipc_state)
                     {
-                        send_ipc_state(ctx.ipc_server, fd, ctx.last_ipc_state);
+                        send_ipc_state(ctx.ipc_server, client_id, ctx.last_ipc_state);
                     }
                 }
                 Err(msg) => {
-                    send_ipc_error(ctx.ipc_server, fd, msg);
+                    send_ipc_error(ctx.ipc_server, client_id, msg);
                 }
             }
         }
@@ -531,23 +579,32 @@ pub fn handle_ipc_command(
             let normalized = match EngineRegistry::normalize_enabled_engines(&engines) {
                 Ok(list) => list,
                 Err(msg) => {
-                    send_ipc_error(ctx.ipc_server, fd, msg);
+                    send_ipc_error(ctx.ipc_server, client_id, msg);
                     return;
                 }
             };
             if persist
-                && !persist_config_update(fd, ctx, "enabled_engines", |cfg| {
+                && !persist_config_update(client_id, ctx, "enabled_engines", |cfg| {
                     cfg.enabled_engines = normalized.clone();
                 })
             {
                 return;
             }
+            let prev_engine = ctx.context.active_engine().map(str::to_string);
+            let profile = ctx.context.active_profile();
             *ctx.pending_candidate_flush = None;
             if ctx.context.set_normalized_enabled_engines(normalized) {
+                if prev_engine.as_deref() != ctx.context.active_engine() {
+                    ctx.router.deactivate_engine(
+                        prev_engine.as_deref(),
+                        profile,
+                        ctx.pending_ops,
+                    );
+                }
                 ctx.router.reload_from_config(ctx.context.config());
             }
             if !sync_ipc_state(ctx.ipc_server, ctx.context, ctx.router, ctx.last_ipc_state) {
-                send_ipc_state(ctx.ipc_server, fd, ctx.last_ipc_state);
+                send_ipc_state(ctx.ipc_server, client_id, ctx.last_ipc_state);
             }
         }
         Ok(IpcCommand::SelectCandidate { index }) => {
@@ -559,33 +616,42 @@ pub fn handle_ipc_command(
             ) {
                 send_ipc_error(
                     ctx.ipc_server,
-                    fd,
+                    client_id,
                     format!("no candidate available at index {index}"),
                 );
                 return;
             }
             *ctx.pending_candidate_flush = None;
             if !sync_ipc_state(ctx.ipc_server, ctx.context, ctx.router, ctx.last_ipc_state) {
-                send_ipc_state(ctx.ipc_server, fd, ctx.last_ipc_state);
+                send_ipc_state(ctx.ipc_server, client_id, ctx.last_ipc_state);
             }
         }
         Ok(IpcCommand::ReloadConfig) => match load_config(ctx.config_path) {
             Ok(new_cfg) => {
                 let toggle_hotkey = new_cfg.toggle_hotkey;
+                let prev_engine = ctx.context.active_engine().map(str::to_string);
+                let prev_profile = ctx.context.active_profile();
                 *ctx.pending_candidate_flush = None;
                 ctx.context.reload_config(new_cfg);
+                if prev_engine.as_deref() != ctx.context.active_engine() {
+                    ctx.router.deactivate_engine(
+                        prev_engine.as_deref(),
+                        prev_profile,
+                        ctx.pending_ops,
+                    );
+                }
                 ctx.router.reload_from_config(ctx.context.config());
                 ctx.hotkeys.set_toggle_hotkey(toggle_hotkey);
                 ctx.stats.config_reloads += 1;
                 if !sync_ipc_state(ctx.ipc_server, ctx.context, ctx.router, ctx.last_ipc_state) {
-                    send_ipc_state(ctx.ipc_server, fd, ctx.last_ipc_state);
+                    send_ipc_state(ctx.ipc_server, client_id, ctx.last_ipc_state);
                 }
                 eprintln!("ipc reloaded config (#{})", ctx.stats.config_reloads);
             }
             Err(err) => {
                 let msg = err.to_string();
                 eprintln!("warning: ipc failed to reload config: {msg}");
-                send_ipc_error(ctx.ipc_server, fd, msg);
+                send_ipc_error(ctx.ipc_server, client_id, msg);
             }
         },
         Ok(IpcCommand::SetAppProfile {
@@ -595,27 +661,41 @@ pub fn handle_ipc_command(
         }) => {
             let trimmed = app_id.trim();
             if trimmed.is_empty() {
-                send_ipc_error(ctx.ipc_server, fd, "app_id must not be empty".to_string());
+                send_ipc_error(
+                    ctx.ipc_server,
+                    client_id,
+                    "app_id must not be empty".to_string(),
+                );
                 return;
             }
             if persist
-                && !persist_config_update(fd, ctx, "app profile", |cfg| {
+                && !persist_config_update(client_id, ctx, "app profile", |cfg| {
                     cfg.set_app_profile(trimmed, profile);
                 })
             {
                 return;
             }
+            let prev_engine = ctx.context.active_engine().map(str::to_string);
+            let prev_profile = ctx.context.active_profile();
             if ctx.context.set_app_profile(trimmed, profile) {
                 *ctx.pending_candidate_flush = None;
-                ctx.router.flush();
+                if prev_engine.as_deref() != ctx.context.active_engine() {
+                    ctx.router.deactivate_engine(
+                        prev_engine.as_deref(),
+                        prev_profile,
+                        ctx.pending_ops,
+                    );
+                } else {
+                    ctx.router.flush();
+                }
             }
             if !sync_ipc_state(ctx.ipc_server, ctx.context, ctx.router, ctx.last_ipc_state) {
-                send_ipc_state(ctx.ipc_server, fd, ctx.last_ipc_state);
+                send_ipc_state(ctx.ipc_server, client_id, ctx.last_ipc_state);
             }
         }
         Ok(IpcCommand::SetRestoreDoubleToneUndo { enabled, persist }) => {
             if persist
-                && !persist_config_update(fd, ctx, "restore_double_tone_undo", |cfg| {
+                && !persist_config_update(client_id, ctx, "restore_double_tone_undo", |cfg| {
                     cfg.restore_double_tone_undo = enabled;
                 })
             {
@@ -624,19 +704,19 @@ pub fn handle_ipc_command(
             ctx.context.set_restore_double_tone_undo(enabled);
             ctx.router.sync_settings(ctx.context.config());
             if !sync_ipc_state(ctx.ipc_server, ctx.context, ctx.router, ctx.last_ipc_state) {
-                send_ipc_state(ctx.ipc_server, fd, ctx.last_ipc_state);
+                send_ipc_state(ctx.ipc_server, client_id, ctx.last_ipc_state);
             }
         }
         Ok(IpcCommand::SetToggleHotkey { hotkey, persist }) => {
             let parsed = match ToggleHotkey::parse(&hotkey) {
                 Ok(parsed) => parsed,
                 Err(msg) => {
-                    send_ipc_error(ctx.ipc_server, fd, msg);
+                    send_ipc_error(ctx.ipc_server, client_id, msg);
                     return;
                 }
             };
             if persist
-                && !persist_config_update(fd, ctx, "toggle_hotkey", |cfg| {
+                && !persist_config_update(client_id, ctx, "toggle_hotkey", |cfg| {
                     cfg.toggle_hotkey = parsed;
                 })
             {
@@ -645,22 +725,143 @@ pub fn handle_ipc_command(
             ctx.context.set_toggle_hotkey(parsed);
             ctx.hotkeys.set_toggle_hotkey(parsed);
             if !sync_ipc_state(ctx.ipc_server, ctx.context, ctx.router, ctx.last_ipc_state) {
-                send_ipc_state(ctx.ipc_server, fd, ctx.last_ipc_state);
+                send_ipc_state(ctx.ipc_server, client_id, ctx.last_ipc_state);
             }
         }
         Ok(IpcCommand::SetHotkeyCapture { active }) => {
             if active {
-                *ctx.hotkey_capture = Some(HotkeyCaptureLease::acquire(fd, Instant::now()));
+                *ctx.hotkey_capture = Some(HotkeyCaptureLease::acquire(client_id, Instant::now()));
                 ctx.hotkeys.set_capture_suspended(true);
-            } else if ctx.hotkey_capture.is_some_and(|lease| lease.is_held_by(fd)) {
-                *ctx.hotkey_capture = None;
-                ctx.hotkeys.set_capture_suspended(false);
+                *ctx.pending_candidate_flush = None;
+                ctx.router.flush();
+                if !sync_ipc_state(ctx.ipc_server, ctx.context, ctx.router, ctx.last_ipc_state) {
+                    send_ipc_state(ctx.ipc_server, client_id, ctx.last_ipc_state);
+                }
+            } else {
+                if ctx
+                    .hotkey_capture
+                    .is_some_and(|lease| lease.is_held_by(client_id))
+                {
+                    *ctx.hotkey_capture = None;
+                    ctx.hotkeys.set_capture_suspended(false);
+                }
+                send_ipc_state(ctx.ipc_server, client_id, ctx.last_ipc_state);
             }
-            send_ipc_state(ctx.ipc_server, fd, ctx.last_ipc_state);
         }
         Err(msg) => {
-            send_ipc_error(ctx.ipc_server, fd, msg);
+            send_ipc_error(ctx.ipc_server, client_id, msg);
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyEventAction {
+    pub emergency_exit: bool,
+    pub toggled: bool,
+    pub engine_changed: bool,
+    pub sync_candidates: bool,
+}
+
+pub fn process_daemon_key_event(
+    ev: RawKeyEvent,
+    hotkeys: &mut HotkeyTracker,
+    context: &mut WindowContext,
+    router: &mut InputRouter,
+    hotkey_capture_active: bool,
+    pending_candidate_flush: &mut Option<Instant>,
+    ops: &mut Vec<OutputOp>,
+) -> KeyEventAction {
+    match hotkeys.on_key(ev.code, ev.value) {
+        HotkeyOutcome::EmergencyRelease => KeyEventAction {
+            emergency_exit: true,
+            toggled: false,
+            engine_changed: false,
+            sync_candidates: false,
+        },
+        HotkeyOutcome::ToggleLanguage { swallow } => {
+            let prev_engine = context.active_engine().map(str::to_string);
+            let profile = context.active_profile();
+            let overview_open = context.is_overview_open();
+            let new_engine = context.cycle_active_engine().map(str::to_string);
+            let engine_changed = prev_engine != new_engine;
+            *pending_candidate_flush = None;
+
+            if engine_changed {
+                router.deactivate_engine(prev_engine.as_deref(), profile, ops);
+            }
+
+            if !swallow {
+                router.sync_uinput_key(ev.code, ev.value);
+                ops.push(OutputOp::UinputKey {
+                    code: ev.code,
+                    value: ev.value,
+                });
+            } else if !hotkeys.modifiers().is_empty() {
+                ops.push(OutputOp::UinputKey {
+                    code: MODIFIER_CANCEL_KEY,
+                    value: 1,
+                });
+                ops.push(OutputOp::UinputKey {
+                    code: MODIFIER_CANCEL_KEY,
+                    value: 0,
+                });
+            }
+
+            KeyEventAction {
+                emergency_exit: false,
+                toggled: !overview_open,
+                engine_changed,
+                sync_candidates: true,
+            }
+        }
+        HotkeyOutcome::SwallowKey => KeyEventAction {
+            emergency_exit: false,
+            toggled: false,
+            engine_changed: false,
+            sync_candidates: false,
+        },
+        HotkeyOutcome::None => {
+            if hotkey_capture_active {
+                *pending_candidate_flush = None;
+                router.passthrough_key(ev.code, ev.value, hotkeys.modifiers(), ops);
+                return KeyEventAction {
+                    emergency_exit: false,
+                    toggled: false,
+                    engine_changed: false,
+                    sync_candidates: false,
+                };
+            }
+            if ev.value != 0 {
+                *pending_candidate_flush = None;
+            }
+            let active_engine = context.active_engine();
+            router.handle_key_for_engine(
+                ev.code,
+                ev.value,
+                hotkeys.modifiers(),
+                active_engine,
+                context.active_profile(),
+                ops,
+            );
+            KeyEventAction {
+                emergency_exit: false,
+                toggled: false,
+                engine_changed: false,
+                sync_candidates: router.uses_candidates(active_engine),
+            }
+        }
+    }
+}
+
+pub fn release_disconnected_keys(
+    codes: &[u16],
+    hotkeys: &mut HotkeyTracker,
+    router: &mut InputRouter,
+    ops: &mut Vec<OutputOp>,
+) {
+    for &code in codes {
+        hotkeys.release_disconnected_key(code);
+        router.release_disconnected_key(code, ops);
     }
 }
 
@@ -669,48 +870,50 @@ fn dispatch_output_ops(
     uinput: &mut UinputPassthrough,
     dispatcher: &mut DeliveryDispatcher,
     browser_safe_strategy: BrowserSafeStrategy,
+    phys_mods: PhysicalModState,
     stats: &mut DaemonStats,
 ) -> io::Result<Option<char>> {
-    let mut unsupported_char: Option<char> = None;
-    for op in ops.drain(..) {
-        match op {
-            OutputOp::UinputKey { code, value } => {
-                uinput.emit_key(code, value)?;
-                stats.uinput_events += 1;
-            }
-            OutputOp::VkDiff {
-                backspaces,
-                text,
-                browser_safe,
-            } => {
-                match dispatcher.emit_vk_diff(backspaces, &text, browser_safe, browser_safe_strategy)
-                {
-                    Ok(()) => stats.vk_diffs += 1,
-                    Err(InjectorError::UnsupportedChar(ch)) => {
-                        unsupported_char = Some(ch);
-                    }
-                    Err(err) => {
-                        return Err(io::Error::other(err.to_string()));
-                    }
-                }
-            }
-            OutputOp::VkKeyTap { evdev_code, shift } => {
-                dispatcher
-                    .emit_vk_key_tap(evdev_code, shift)
-                    .map_err(|err| io::Error::other(err.to_string()))?;
-                stats.vk_taps += 1;
-            }
-            OutputOp::UnicodeCommit(text) => {
-                if !text.is_empty() {
-                    dispatcher
-                        .emit_unicode_commit(&text)
-                        .map_err(|err| io::Error::other(err.to_string()))?;
-                    stats.unicode_commits += 1;
-                }
-            }
+    let summary = dispatcher.dispatch_ops(ops, browser_safe_strategy, phys_mods, |code, value| {
+        uinput.emit_key(code, value)
+    })?;
+    stats.uinput_events += summary.uinput_events;
+    stats.vk_diffs += summary.vk_diffs;
+    stats.vk_taps += summary.vk_taps;
+    stats.unicode_commits += summary.unicode_commits;
+    Ok(summary.unsupported_char)
+}
+
+fn flush_disconnected_keys(
+    disconnected_keys: &mut Vec<u16>,
+    hotkeys: &mut HotkeyTracker,
+    router: &mut InputRouter,
+    ops_buf: &mut Vec<OutputOp>,
+    uinput: &mut UinputPassthrough,
+    dispatcher: &mut DeliveryDispatcher,
+    browser_safe_strategy: BrowserSafeStrategy,
+    stats: &mut DaemonStats,
+) -> io::Result<()> {
+    if disconnected_keys.is_empty() {
+        return Ok(());
+    }
+    ops_buf.clear();
+    release_disconnected_keys(disconnected_keys, hotkeys, router, ops_buf);
+    let phys_mods = PhysicalModState::new(hotkeys.modifiers(), router.caps_lock());
+    let _ = dispatch_output_ops(
+        ops_buf,
+        uinput,
+        dispatcher,
+        browser_safe_strategy,
+        phys_mods,
+        stats,
+    )?;
+    for code in disconnected_keys.drain(..) {
+        if uinput.release_key_if_pressed(code)? {
+            dispatcher.on_uinput_key();
+            stats.uinput_events += 1;
         }
     }
-    Ok(unsupported_char)
+    Ok(())
 }
 
 pub fn run_daemon(
@@ -732,9 +935,18 @@ pub fn run_daemon(
     let mut context = WindowContext::new(config);
 
     let mut uinput = UinputPassthrough::create()?;
-    let (mut dispatcher, upload_dur) =
-        DeliveryDispatcher::connect().map_err(|err| io::Error::other(err.to_string()))?;
     let mut devices = DeviceManager::new()?;
+    let initial_leds = devices.lock_led_state();
+    let mut caps_lock_seeded = initial_leds.caps_lock.is_some();
+    let mut num_lock_seeded = initial_leds.num_lock.is_some();
+    let initial_caps_lock = initial_leds.caps_lock.unwrap_or(false);
+    let initial_num_lock = initial_leds.num_lock.unwrap_or(false);
+    router.set_caps_lock(initial_caps_lock);
+    router.set_num_lock(initial_num_lock);
+    let (mut dispatcher, upload_dur) = DeliveryDispatcher::connect_with_mods(
+        PhysicalModState::from_shift_caps(false, initial_caps_lock),
+    )
+    .map_err(|err| io::Error::other(err.to_string()))?;
     let signal_fd = SignalFd::new()?;
 
     let niri_enabled = env::var_os("NIRI_SOCKET").is_some_and(|v| !v.is_empty());
@@ -783,9 +995,10 @@ pub fn run_daemon(
     let mut ready_ptrs: Vec<(RawFd, bool)> = Vec::new();
     let mut ready_ipc_clients: Vec<(RawFd, bool)> = Vec::new();
     let mut key_buf: Vec<RawKeyEvent> = Vec::new();
+    let mut disconnected_keys: Vec<u16> = Vec::new();
     let mut ops_buf: Vec<OutputOp> = Vec::new();
     let mut niri_events: Vec<NiriEvent> = Vec::new();
-    let mut ipc_cmds: Vec<(RawFd, Result<IpcCommand, String>)> = Vec::new();
+    let mut ipc_cmds: Vec<ClientCommand> = Vec::new();
     let mut loop_err: Option<io::Error> = None;
 
     let dead_flags = PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL;
@@ -919,8 +1132,34 @@ pub fn run_daemon(
                 Ok(Some(libc::SIGHUP)) => match load_config(config_path) {
                     Ok(new_cfg) => {
                         let toggle_hotkey = new_cfg.toggle_hotkey;
+                        let prev_engine = context.active_engine().map(str::to_string);
+                        let prev_profile = context.active_profile();
                         pending_candidate_flush = None;
                         context.reload_config(new_cfg);
+                        if prev_engine.as_deref() != context.active_engine() {
+                            ops_buf.clear();
+                            router.deactivate_engine(
+                                prev_engine.as_deref(),
+                                prev_profile,
+                                &mut ops_buf,
+                            );
+                            if !ops_buf.is_empty() {
+                                let phys_mods =
+                                    PhysicalModState::new(hotkeys.modifiers(), router.caps_lock());
+                                if let Err(err) = dispatch_output_ops(
+                                    &mut ops_buf,
+                                    &mut uinput,
+                                    &mut dispatcher,
+                                    context.browser_safe_strategy(),
+                                    phys_mods,
+                                    &mut stats,
+                                ) {
+                                    loop_err = Some(err);
+                                    break 'event_loop;
+                                }
+                            }
+                            dispatcher.on_engine_changed();
+                        }
                         router.reload_from_config(context.config());
                         hotkeys.set_toggle_hotkey(toggle_hotkey);
                         stats.config_reloads += 1;
@@ -964,9 +1203,12 @@ pub fn run_daemon(
             }
 
             for ev in niri_events.drain(..) {
+                let overview_toggled = matches!(ev, NiriEvent::OverviewOpenedOrClosed(_));
                 let delta = context.apply_event(ev);
                 if delta.focus_changed {
                     stats.focus_changes += 1;
+                }
+                if delta.focus_changed || delta.mode_changed || overview_toggled {
                     dispatcher.on_focus_changed();
                 }
                 if delta.focus_changed || delta.mode_changed {
@@ -991,8 +1233,9 @@ pub fn run_daemon(
         for &(fd, dead_hint) in &ready_ipc_clients {
             ipc_cmds.clear();
             ipc_server.drain_client_commands(fd, dead_hint, &mut ipc_cmds);
-            for (client_fd, cmd_res) in ipc_cmds.drain(..) {
+            for item in ipc_cmds.drain(..) {
                 ops_buf.clear();
+                let prev_engine = context.active_engine().map(str::to_string);
                 {
                     let mut cmd_ctx = IpcCommandCtx {
                         config_path,
@@ -1006,14 +1249,17 @@ pub fn run_daemon(
                         stats: &mut stats,
                         pending_ops: &mut ops_buf,
                     };
-                    handle_ipc_command(client_fd, cmd_res, &mut cmd_ctx);
+                    handle_ipc_command(item.client_id, item.command, &mut cmd_ctx);
                 }
+                let engine_changed = context.active_engine() != prev_engine.as_deref();
                 if !ops_buf.is_empty() {
+                    let phys_mods = PhysicalModState::new(hotkeys.modifiers(), router.caps_lock());
                     match dispatch_output_ops(
                         &mut ops_buf,
                         &mut uinput,
                         &mut dispatcher,
                         context.browser_safe_strategy(),
+                        phys_mods,
                         &mut stats,
                     ) {
                         Ok(Some(ch)) => {
@@ -1029,6 +1275,9 @@ pub fn run_daemon(
                         }
                     }
                 }
+                if engine_changed {
+                    dispatcher.on_engine_changed();
+                }
             }
         }
 
@@ -1041,90 +1290,83 @@ pub fn run_daemon(
 
         for &(fd, dead_hint) in &ready_kbs {
             key_buf.clear();
-            devices.drain_keyboard_events(fd, dead_hint, &mut key_buf);
+            disconnected_keys.clear();
+            devices.drain_keyboard_events(fd, dead_hint, &mut key_buf, &mut disconnected_keys);
 
             for ev in key_buf.drain(..) {
                 stats.key_events += 1;
-                match hotkeys.on_key(ev.code, ev.value) {
-                    HotkeyOutcome::EmergencyRelease => {
-                        stats.emergency_exit = true;
-                        eprintln!("emergency ungrab triggered (Ctrl+Alt+Shift+Escape)");
-                        break 'event_loop;
-                    }
-                    HotkeyOutcome::ToggleLanguage { swallow } => {
-                        stats.toggles += 1;
-                        let new_engine = context.cycle_active_engine().map(str::to_string);
-                        pending_candidate_flush = None;
-                        router.flush();
-                        sync_ipc_state(&mut ipc_server, &context, &router, &mut last_ipc_state);
-                        if !swallow {
-                            if let Err(err) = uinput.emit_key(ev.code, ev.value) {
-                                loop_err = Some(err);
-                                break 'event_loop;
-                            }
-                            stats.uinput_events += 1;
-                        }
-                        eprintln!(
-                            "toggle (#{}): {:?} (app={:?}, hotkey={})",
-                            stats.toggles,
-                            new_engine.as_deref().unwrap_or("en"),
-                            context.active_app_id(),
-                            hotkeys.toggle_hotkey(),
-                        );
-                    }
-                    HotkeyOutcome::SwallowKey => {}
-                    HotkeyOutcome::None => {
-                        if ev.value != 0 {
-                            pending_candidate_flush = None;
-                        }
-                        let start = collect_stats.then(Instant::now);
-                        let active_engine = context.active_engine();
-                        ops_buf.clear();
-                        router.handle_key_for_engine(
-                            ev.code,
-                            ev.value,
-                            hotkeys.modifiers(),
-                            active_engine,
-                            context.active_profile(),
-                            &mut ops_buf,
-                        );
-
-                        let unsupported_char = match dispatch_output_ops(
-                            &mut ops_buf,
-                            &mut uinput,
-                            &mut dispatcher,
-                            context.browser_safe_strategy(),
-                            &mut stats,
-                        ) {
-                            Ok(ch) => ch,
-                            Err(err) => {
-                                loop_err = Some(err);
-                                break 'event_loop;
-                            }
-                        };
-
-                        if router.uses_candidates(active_engine)
-                            || last_ipc_state.candidate.is_some()
-                        {
-                            sync_ipc_state(
-                                &mut ipc_server,
-                                &context,
-                                &router,
-                                &mut last_ipc_state,
-                            );
-                        }
-
-                        if let Some(t0) = start {
-                            stats.latencies_ns.push(t0.elapsed().as_nanos());
-                        }
-                        if let Some(ch) = unsupported_char {
+                let start = collect_stats.then(Instant::now);
+                ops_buf.clear();
+                let action = process_daemon_key_event(
+                    ev,
+                    &mut hotkeys,
+                    &mut context,
+                    &mut router,
+                    hotkey_capture.is_some(),
+                    &mut pending_candidate_flush,
+                    &mut ops_buf,
+                );
+                if action.emergency_exit {
+                    stats.emergency_exit = true;
+                    eprintln!("emergency ungrab triggered (Ctrl+Alt+Shift+Escape)");
+                    break 'event_loop;
+                }
+                if !ops_buf.is_empty() {
+                    let phys_mods = PhysicalModState::new(hotkeys.modifiers(), router.caps_lock());
+                    match dispatch_output_ops(
+                        &mut ops_buf,
+                        &mut uinput,
+                        &mut dispatcher,
+                        context.browser_safe_strategy(),
+                        phys_mods,
+                        &mut stats,
+                    ) {
+                        Ok(Some(ch)) => {
                             eprintln!(
                                 "warning: character '{ch}' (U+{:04X}) has no keymap entry",
                                 ch as u32
                             );
                         }
+                        Ok(None) => {}
+                        Err(err) => {
+                            loop_err = Some(err);
+                            break 'event_loop;
+                        }
                     }
                 }
+                if action.engine_changed {
+                    dispatcher.on_engine_changed();
+                }
+                if action.toggled {
+                    stats.toggles += 1;
+                    sync_ipc_state(&mut ipc_server, &context, &router, &mut last_ipc_state);
+                    eprintln!(
+                        "toggle (#{}): {:?} (app={:?}, hotkey={})",
+                        stats.toggles,
+                        context.active_engine().unwrap_or("en"),
+                        context.active_app_id(),
+                        hotkeys.toggle_hotkey(),
+                    );
+                } else if action.sync_candidates || last_ipc_state.candidate.is_some() {
+                    sync_ipc_state(&mut ipc_server, &context, &router, &mut last_ipc_state);
+                }
+                if let Some(t0) = start {
+                    stats.latencies_ns.push(t0.elapsed().as_nanos());
+                }
+            }
+
+            if let Err(err) = flush_disconnected_keys(
+                &mut disconnected_keys,
+                &mut hotkeys,
+                &mut router,
+                &mut ops_buf,
+                &mut uinput,
+                &mut dispatcher,
+                context.browser_safe_strategy(),
+                &mut stats,
+            ) {
+                loop_err = Some(err);
+                break 'event_loop;
             }
         }
 
@@ -1145,9 +1387,44 @@ pub fn run_daemon(
             }
         }
 
-        if hotplug_ready && let Err(err) = devices.drain_hotplug() {
-            loop_err = Some(err);
-            break;
+        if hotplug_ready {
+            disconnected_keys.clear();
+            let prev_kb_count = devices.keyboard_count();
+            match devices.drain_hotplug(&mut disconnected_keys) {
+                Ok(new_leds) => {
+                    if !caps_lock_seeded
+                        && prev_kb_count == 0
+                        && let Some(caps_on) = new_leds.caps_lock
+                    {
+                        router.set_caps_lock(caps_on);
+                        caps_lock_seeded = true;
+                    }
+                    if !num_lock_seeded
+                        && prev_kb_count == 0
+                        && let Some(num_on) = new_leds.num_lock
+                    {
+                        router.set_num_lock(num_on);
+                        num_lock_seeded = true;
+                    }
+                    if let Err(err) = flush_disconnected_keys(
+                        &mut disconnected_keys,
+                        &mut hotkeys,
+                        &mut router,
+                        &mut ops_buf,
+                        &mut uinput,
+                        &mut dispatcher,
+                        context.browser_safe_strategy(),
+                        &mut stats,
+                    ) {
+                        loop_err = Some(err);
+                        break 'event_loop;
+                    }
+                }
+                Err(err) => {
+                    loop_err = Some(err);
+                    break;
+                }
+            }
         }
     }
 

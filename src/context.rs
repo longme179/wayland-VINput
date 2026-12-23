@@ -161,6 +161,8 @@ pub struct WindowContext {
     windows: HashMap<WindowId, WindowState>,
     focused: Option<WindowId>,
     fallback_engine: Option<String>,
+    unfocused_engine: Option<String>,
+    niri_synced: bool,
     overview_open: bool,
 }
 
@@ -172,6 +174,8 @@ impl WindowContext {
             windows: HashMap::new(),
             focused: None,
             fallback_engine,
+            unfocused_engine: None,
+            niri_synced: false,
             overview_open: false,
         }
     }
@@ -207,10 +211,15 @@ impl WindowContext {
                     );
                 }
 
+                self.niri_synced = true;
                 self.windows = next_windows;
                 self.focused = next_focused;
+                if self.focused.is_none() {
+                    self.unfocused_engine = None;
+                }
             }
             NiriEvent::WindowOpenedOrChanged(win) => {
+                self.niri_synced = true;
                 let profile = self.config.profile_for_app(&win.app_id);
                 let active_engine = match self.windows.get(&win.id) {
                     Some(existing) if existing.app_id == win.app_id => {
@@ -222,6 +231,7 @@ impl WindowContext {
                     self.focused = Some(win.id);
                 } else if self.focused == Some(win.id) {
                     self.focused = None;
+                    self.unfocused_engine = None;
                 }
                 self.windows.insert(
                     win.id,
@@ -233,12 +243,18 @@ impl WindowContext {
                 );
             }
             NiriEvent::WindowFocusChanged(id) => {
+                self.niri_synced = true;
                 self.focused = id;
+                if id.is_none() {
+                    self.unfocused_engine = None;
+                }
             }
             NiriEvent::WindowClosed(id) => {
+                self.niri_synced = true;
                 self.windows.remove(&id);
                 if self.focused == Some(id) {
                     self.focused = None;
+                    self.unfocused_engine = None;
                 }
             }
             NiriEvent::OverviewOpenedOrClosed(is_open) => {
@@ -254,14 +270,41 @@ impl WindowContext {
         }
     }
 
+    fn active_engine_slot(&self) -> &Option<String> {
+        match self.focused {
+            Some(id) => self
+                .windows
+                .get(&id)
+                .map(|state| &state.active_engine)
+                .unwrap_or(&self.fallback_engine),
+            None if self.niri_synced => &self.unfocused_engine,
+            None => &self.fallback_engine,
+        }
+    }
+
+    fn active_engine_slot_mut(&mut self) -> &mut Option<String> {
+        match self.focused {
+            Some(id) => {
+                if self.windows.contains_key(&id) {
+                    &mut self
+                        .windows
+                        .get_mut(&id)
+                        .expect("window id verified present")
+                        .active_engine
+                } else {
+                    &mut self.fallback_engine
+                }
+            }
+            None if self.niri_synced => &mut self.unfocused_engine,
+            None => &mut self.fallback_engine,
+        }
+    }
+
     pub fn active_engine(&self) -> Option<&str> {
         if self.overview_open {
             return None;
         }
-        self.focused
-            .and_then(|id| self.windows.get(&id))
-            .map(|state| state.active_engine.as_deref())
-            .unwrap_or(self.fallback_engine.as_deref())
+        self.active_engine_slot().as_deref()
     }
 
     pub fn enabled_engines(&self) -> &[String] {
@@ -299,14 +342,16 @@ impl WindowContext {
     }
 
     pub fn cycle_active_engine(&mut self) -> Option<&str> {
-        let enabled = &self.config.enabled_engines;
-        if let Some(state) = self.focused.and_then(|id| self.windows.get_mut(&id)) {
-            state.active_engine = next_cycled_engine(state.active_engine.as_deref(), enabled);
-            state.active_engine.as_deref()
-        } else {
-            self.fallback_engine = next_cycled_engine(self.fallback_engine.as_deref(), enabled);
-            self.fallback_engine.as_deref()
+        if self.overview_open {
+            return None;
         }
+        let next = next_cycled_engine(
+            self.active_engine_slot().as_deref(),
+            &self.config.enabled_engines,
+        );
+        let slot = self.active_engine_slot_mut();
+        *slot = next;
+        slot.as_deref()
     }
 
     pub fn set_active_engine(&mut self, engine: Option<&str>) -> Result<bool, String> {
@@ -324,12 +369,11 @@ impl WindowContext {
             }
         };
 
-        let target = if let Some(state) = self.focused.and_then(|id| self.windows.get_mut(&id)) {
-            &mut state.active_engine
-        } else {
-            &mut self.fallback_engine
-        };
+        if self.overview_open {
+            return Ok(false);
+        }
 
+        let target = self.active_engine_slot_mut();
         if *target == desired {
             Ok(false)
         } else {
@@ -353,12 +397,11 @@ impl WindowContext {
     }
 
     pub fn set_active_mode(&mut self, mode: InputMode) -> bool {
+        if self.overview_open {
+            return false;
+        }
         let default_engine = self.config.default_enabled_engine().map(str::to_string);
-        let target = if let Some(state) = self.focused.and_then(|id| self.windows.get_mut(&id)) {
-            &mut state.active_engine
-        } else {
-            &mut self.fallback_engine
-        };
+        let target = self.active_engine_slot_mut();
         match mode {
             InputMode::English => {
                 if target.is_none() {
@@ -455,6 +498,13 @@ impl WindowContext {
             .is_some_and(|id| !is_enabled(id))
         {
             self.fallback_engine = None;
+        }
+        if self
+            .unfocused_engine
+            .as_deref()
+            .is_some_and(|id| !is_enabled(id))
+        {
+            self.unfocused_engine = None;
         }
         for state in self.windows.values_mut() {
             if state

@@ -7,6 +7,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use crate::input::KeyBitset;
 use crate::types::ModifierMask;
 
+pub const MODIFIER_CANCEL_KEY: u16 = KeyCode::KEY_UNKNOWN.code();
+
 const LEFT_CTRL: u8 = 1 << 0;
 const RIGHT_CTRL: u8 = 1 << 1;
 const LEFT_SHIFT: u8 = 1 << 2;
@@ -486,6 +488,7 @@ impl HotkeyTracker {
         };
 
         let prev_mods = self.sides.mask();
+        let had_other_non_mod = !self.non_mod_keys.is_empty();
         let is_modifier = self.sides.update(code, pressed);
         if !is_modifier {
             if pressed {
@@ -558,7 +561,12 @@ impl HotkeyTracker {
                 key_index,
             } => {
                 let target_key = HOTKEY_KEYS[key_index].key.code();
-                if pressed && !is_modifier && code == target_key && mods == target_mods {
+                if pressed
+                    && !is_modifier
+                    && !had_other_non_mod
+                    && code == target_key
+                    && mods == target_mods
+                {
                     self.swallowed_key = Some(code);
                     self.toggle = ToggleState::Idle;
                     return HotkeyOutcome::ToggleLanguage { swallow: true };
@@ -576,6 +584,16 @@ impl HotkeyTracker {
         {
             *poisoned = true;
         }
+    }
+
+    pub fn release_disconnected_key(&mut self, code: u16) {
+        if !self.sides.update(code, false) {
+            self.non_mod_keys.clear(code);
+        }
+        if self.swallowed_key == Some(code) {
+            self.swallowed_key = None;
+        }
+        self.toggle = ToggleState::Idle;
     }
 
     pub fn reset(&mut self) {

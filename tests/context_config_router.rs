@@ -19,9 +19,16 @@ use wayland_vinput::engines::{ENGINE_VI_TELEX, ENGINE_ZH_PINYIN, zh_pinyin};
 use wayland_vinput::hotkey::ToggleHotkey;
 use wayland_vinput::injector::keymap::{
     EVDEV_BACKSPACE, EVDEV_CAPSLOCK, EVDEV_ENTER, EVDEV_ESC, EVDEV_LEFT, EVDEV_LEFTALT,
-    EVDEV_LEFTCTRL, EVDEV_LEFTMETA, EVDEV_LEFTSHIFT, EVDEV_SPACE, EVDEV_TAB, lookup_char,
+    EVDEV_LEFTCTRL, EVDEV_LEFTMETA, EVDEV_LEFTSHIFT, EVDEV_RIGHTALT, EVDEV_SPACE, EVDEV_TAB,
+    LevelShift, lookup_char,
 };
-use wayland_vinput::router::{InputRouter, OutputOp, evdev_to_ascii};
+use wayland_vinput::injector::virtual_kb::{VkModOp, VkModifierState, XKB_MOD_LOCK};
+use wayland_vinput::injector::{
+    DeliveryCore, InjectorError, PhysicalModState, StaticVkBackend, UnicodeVkBackend,
+};
+use wayland_vinput::router::{
+    EVDEV_NUMLOCK, InputRouter, OutputOp, evdev_to_ascii, evdev_to_ascii_with_num_lock,
+};
 use wayland_vinput::types::{AppProfile, InputMode, ModifierMask, WindowId};
 
 static UNIQUE_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -2073,5 +2080,976 @@ fn router_non_xkb_macro_expands_via_unicode_commit_preserving_boundary() {
             },
             OutputOp::UnicodeCommit("b ".to_string()),
         ]
+    );
+}
+
+#[test]
+fn p23_context_overview_ignores_cycle_and_layer_shell_defaults_to_english() {
+    let cfg = DaemonConfig {
+        enabled_engines: vec![ENGINE_VI_TELEX.to_string(), ENGINE_ZH_PINYIN.to_string()],
+        ..DaemonConfig::default()
+    };
+    let mut ctx = WindowContext::new(cfg);
+    assert_eq!(ctx.active_engine(), Some(ENGINE_VI_TELEX));
+
+    ctx.apply_event(NiriEvent::WindowsChanged(vec![
+        NiriWindow {
+            id: WindowId(1),
+            app_id: "helium".to_string(),
+            is_focused: true,
+        },
+        NiriWindow {
+            id: WindowId(2),
+            app_id: "kitty".to_string(),
+            is_focused: false,
+        },
+    ]));
+    assert_eq!(ctx.active_engine(), Some(ENGINE_VI_TELEX));
+
+    ctx.apply_event(NiriEvent::OverviewOpenedOrClosed(true));
+    assert_eq!(ctx.active_engine(), None);
+    assert_eq!(ctx.cycle_active_engine(), None);
+    assert_eq!(ctx.set_active_engine(Some(ENGINE_ZH_PINYIN)), Ok(false));
+    assert_eq!(ctx.set_active_engine(None), Ok(false));
+    assert!(!ctx.set_active_mode(InputMode::English));
+    assert!(!ctx.set_active_mode(InputMode::Vietnamese));
+    assert!(ctx.set_active_engine(Some("nonexistent")).is_err());
+    assert_eq!(ctx.active_engine(), None);
+    ctx.apply_event(NiriEvent::OverviewOpenedOrClosed(false));
+    assert_eq!(ctx.active_engine(), Some(ENGINE_VI_TELEX));
+
+    assert_eq!(ctx.cycle_active_engine(), Some(ENGINE_ZH_PINYIN));
+    ctx.apply_event(NiriEvent::OverviewOpenedOrClosed(true));
+    assert_eq!(ctx.cycle_active_engine(), None);
+    assert_eq!(ctx.set_active_engine(Some(ENGINE_VI_TELEX)), Ok(false));
+    assert!(!ctx.set_active_mode(InputMode::English));
+    ctx.apply_event(NiriEvent::OverviewOpenedOrClosed(false));
+    assert_eq!(ctx.active_engine(), Some(ENGINE_ZH_PINYIN));
+
+    let launcher_open = ctx.apply_event(NiriEvent::WindowFocusChanged(None));
+    assert_eq!(
+        launcher_open,
+        ContextDelta {
+            focus_changed: true,
+            mode_changed: true,
+        }
+    );
+    assert_eq!(ctx.active_engine(), None);
+    assert_eq!(ctx.active_mode(), InputMode::English);
+
+    assert_eq!(ctx.cycle_active_engine(), Some(ENGINE_VI_TELEX));
+    assert_eq!(ctx.active_engine(), Some(ENGINE_VI_TELEX));
+
+    let launcher_reopen = ctx.apply_event(NiriEvent::WindowFocusChanged(None));
+    assert_eq!(
+        launcher_reopen,
+        ContextDelta {
+            focus_changed: false,
+            mode_changed: true,
+        }
+    );
+    assert_eq!(ctx.active_engine(), None);
+
+    let launcher_close = ctx.apply_event(NiriEvent::WindowFocusChanged(Some(WindowId(1))));
+    assert_eq!(
+        launcher_close,
+        ContextDelta {
+            focus_changed: true,
+            mode_changed: true,
+        }
+    );
+    assert_eq!(ctx.active_engine(), Some(ENGINE_ZH_PINYIN));
+
+    ctx.apply_event(NiriEvent::WindowFocusChanged(Some(WindowId(999))));
+    assert_eq!(ctx.active_engine(), Some(ENGINE_VI_TELEX));
+    assert_eq!(ctx.cycle_active_engine(), Some(ENGINE_ZH_PINYIN));
+    assert_eq!(ctx.active_engine(), Some(ENGINE_ZH_PINYIN));
+    assert_eq!(ctx.set_active_engine(None), Ok(true));
+    assert_eq!(ctx.active_engine(), None);
+    assert!(ctx.set_active_mode(InputMode::Vietnamese));
+    assert_eq!(ctx.active_engine(), Some(ENGINE_VI_TELEX));
+
+    ctx.apply_event(NiriEvent::WindowFocusChanged(Some(WindowId(1))));
+    ctx.apply_event(NiriEvent::WindowClosed(WindowId(1)));
+    assert_eq!(ctx.active_engine(), None);
+    ctx.apply_event(NiriEvent::WindowClosed(WindowId(2)));
+    assert_eq!(ctx.active_engine(), None);
+    ctx.apply_event(NiriEvent::WindowsChanged(vec![]));
+    assert_eq!(ctx.active_engine(), None);
+}
+
+#[test]
+fn p23_router_numpad_capslock_shift_backspace_repeat_and_deactivate() {
+    let kp_always = [
+        (55u16, '*'),
+        (74, '-'),
+        (78, '+'),
+        (96, '\n'),
+        (98, '/'),
+    ];
+    for (code, expected) in kp_always {
+        assert_eq!(evdev_to_ascii_with_num_lock(code, false, false, false), Some(expected));
+        assert_eq!(evdev_to_ascii_with_num_lock(code, true, false, false), Some(expected));
+        assert_eq!(evdev_to_ascii_with_num_lock(code, false, false, true), Some(expected));
+    }
+
+    let kp_numlock_dependent = [
+        (71u16, '7'),
+        (72, '8'),
+        (73, '9'),
+        (75, '4'),
+        (76, '5'),
+        (77, '6'),
+        (79, '1'),
+        (80, '2'),
+        (81, '3'),
+        (82, '0'),
+        (83, '.'),
+    ];
+    for (code, expected) in kp_numlock_dependent {
+        assert_eq!(evdev_to_ascii(code, false, false), Some(expected));
+        assert_eq!(evdev_to_ascii_with_num_lock(code, false, false, true), Some(expected));
+        assert_eq!(evdev_to_ascii_with_num_lock(code, false, false, false), None);
+        assert_eq!(evdev_to_ascii_with_num_lock(code, true, false, true), None);
+    }
+
+    let cfg = DaemonConfig {
+        enabled_engines: vec![ENGINE_VI_TELEX.to_string(), ENGINE_ZH_PINYIN.to_string()],
+        ..DaemonConfig::default()
+    };
+    let mut router = InputRouter::from_config(&cfg);
+    assert!(!router.caps_lock());
+    assert!(!router.num_lock());
+    router.set_caps_lock(true);
+    router.set_num_lock(true);
+    assert!(router.caps_lock());
+    assert!(router.num_lock());
+
+    let mut mod_lock_ops = Vec::new();
+    for lock_code in [EVDEV_CAPSLOCK, EVDEV_NUMLOCK] {
+        for mods in [ModifierMask::SUPER, ModifierMask::CTRL, ModifierMask::ALT] {
+            router.handle_key_for_engine(
+                lock_code,
+                1,
+                mods,
+                Some(ENGINE_VI_TELEX),
+                AppProfile::StandardVi,
+                &mut mod_lock_ops,
+            );
+            router.handle_key_for_engine(
+                lock_code,
+                0,
+                mods,
+                Some(ENGINE_VI_TELEX),
+                AppProfile::StandardVi,
+                &mut mod_lock_ops,
+            );
+        }
+    }
+    assert!(router.caps_lock());
+    assert!(router.num_lock());
+
+    let mut plain_lock_ops = Vec::new();
+    router.handle_key_for_engine(
+        EVDEV_CAPSLOCK,
+        1,
+        ModifierMask::NONE,
+        Some(ENGINE_VI_TELEX),
+        AppProfile::StandardVi,
+        &mut plain_lock_ops,
+    );
+    router.handle_key_for_engine(
+        EVDEV_CAPSLOCK,
+        0,
+        ModifierMask::NONE,
+        Some(ENGINE_VI_TELEX),
+        AppProfile::StandardVi,
+        &mut plain_lock_ops,
+    );
+    router.handle_key_for_engine(
+        EVDEV_NUMLOCK,
+        1,
+        ModifierMask::NONE,
+        Some(ENGINE_VI_TELEX),
+        AppProfile::StandardVi,
+        &mut plain_lock_ops,
+    );
+    router.handle_key_for_engine(
+        EVDEV_NUMLOCK,
+        0,
+        ModifierMask::NONE,
+        Some(ENGINE_VI_TELEX),
+        AppProfile::StandardVi,
+        &mut plain_lock_ops,
+    );
+    assert!(!router.caps_lock());
+    assert!(!router.num_lock());
+
+    let (_, mut kp_screen) = type_ascii_with_router(
+        &mut router,
+        "use",
+        InputMode::Vietnamese,
+        AppProfile::StandardVi,
+    );
+    assert_eq!(kp_screen, "ué");
+    let mut kp_enter_ops = Vec::new();
+    router.handle_key_for_engine(
+        96,
+        1,
+        ModifierMask::NONE,
+        Some(ENGINE_VI_TELEX),
+        AppProfile::StandardVi,
+        &mut kp_enter_ops,
+    );
+    router.handle_key_for_engine(
+        96,
+        2,
+        ModifierMask::NONE,
+        Some(ENGINE_VI_TELEX),
+        AppProfile::StandardVi,
+        &mut kp_enter_ops,
+    );
+    router.handle_key_for_engine(
+        96,
+        0,
+        ModifierMask::NONE,
+        Some(ENGINE_VI_TELEX),
+        AppProfile::StandardVi,
+        &mut kp_enter_ops,
+    );
+    assert_eq!(
+        kp_enter_ops,
+        vec![
+            OutputOp::VkDiff {
+                backspaces: 1,
+                text: "se\n".to_string(),
+                browser_safe: false,
+            },
+            OutputOp::VkKeyTap {
+                evdev_code: EVDEV_ENTER,
+                shift: false,
+            },
+        ]
+    );
+    apply_vk_ops(&kp_enter_ops, &mut kp_screen);
+    assert_eq!(kp_screen, "use\n\n");
+
+    let _ = type_ascii_with_router(
+        &mut router,
+        "soos",
+        InputMode::Vietnamese,
+        AppProfile::StandardVi,
+    );
+    let mut numlock_off_ops = Vec::new();
+    router.handle_key_for_engine(
+        75,
+        1,
+        ModifierMask::NONE,
+        Some(ENGINE_VI_TELEX),
+        AppProfile::StandardVi,
+        &mut numlock_off_ops,
+    );
+    router.handle_key_for_engine(
+        75,
+        0,
+        ModifierMask::NONE,
+        Some(ENGINE_VI_TELEX),
+        AppProfile::StandardVi,
+        &mut numlock_off_ops,
+    );
+    assert!(!router.is_composing());
+    assert_eq!(
+        numlock_off_ops,
+        vec![
+            OutputOp::UinputKey { code: 75, value: 1 },
+            OutputOp::UinputKey { code: 75, value: 0 },
+        ]
+    );
+
+    router.set_num_lock(true);
+    let mut shift_kpdot_ops = Vec::new();
+    router.handle_key_for_engine(
+        83,
+        1,
+        ModifierMask::SHIFT,
+        Some(ENGINE_VI_TELEX),
+        AppProfile::StandardVi,
+        &mut shift_kpdot_ops,
+    );
+    router.handle_key_for_engine(
+        83,
+        0,
+        ModifierMask::SHIFT,
+        Some(ENGINE_VI_TELEX),
+        AppProfile::StandardVi,
+        &mut shift_kpdot_ops,
+    );
+    assert_eq!(
+        shift_kpdot_ops,
+        vec![
+            OutputOp::UinputKey { code: 83, value: 1 },
+            OutputOp::UinputKey { code: 83, value: 0 },
+        ]
+    );
+
+    let (_, mut num_screen) = type_ascii_with_router(
+        &mut router,
+        "soos",
+        InputMode::Vietnamese,
+        AppProfile::StandardVi,
+    );
+    assert_eq!(num_screen, "số");
+    let mut kp1_ops = Vec::new();
+    router.handle_key_for_engine(
+        79,
+        1,
+        ModifierMask::NONE,
+        Some(ENGINE_VI_TELEX),
+        AppProfile::StandardVi,
+        &mut kp1_ops,
+    );
+    router.handle_key_for_engine(
+        79,
+        0,
+        ModifierMask::NONE,
+        Some(ENGINE_VI_TELEX),
+        AppProfile::StandardVi,
+        &mut kp1_ops,
+    );
+    apply_vk_ops(&kp1_ops, &mut num_screen);
+    assert_eq!(num_screen, "số1");
+
+    let mut zh_kpdot_idle_ops = Vec::new();
+    for code in [81u16, 83, 79, 75] {
+        router.handle_key_for_engine(
+            code,
+            1,
+            ModifierMask::NONE,
+            Some(ENGINE_ZH_PINYIN),
+            AppProfile::StandardVi,
+            &mut zh_kpdot_idle_ops,
+        );
+        router.handle_key_for_engine(
+            code,
+            0,
+            ModifierMask::NONE,
+            Some(ENGINE_ZH_PINYIN),
+            AppProfile::StandardVi,
+            &mut zh_kpdot_idle_ops,
+        );
+    }
+    assert_eq!(
+        zh_kpdot_idle_ops,
+        vec![
+            OutputOp::UinputKey { code: 81, value: 1 },
+            OutputOp::UinputKey { code: 81, value: 0 },
+            OutputOp::UinputKey { code: 83, value: 1 },
+            OutputOp::UinputKey { code: 83, value: 0 },
+            OutputOp::UinputKey { code: 79, value: 1 },
+            OutputOp::UinputKey { code: 79, value: 0 },
+            OutputOp::UinputKey { code: 75, value: 1 },
+            OutputOp::UinputKey { code: 75, value: 0 },
+        ]
+    );
+
+    let mut zh_kpdot_comp_ops = Vec::new();
+    for ch in "nihao".chars() {
+        let (code, _) = char_to_key(ch);
+        router.handle_key_for_engine(
+            code,
+            1,
+            ModifierMask::NONE,
+            Some(ENGINE_ZH_PINYIN),
+            AppProfile::StandardVi,
+            &mut zh_kpdot_comp_ops,
+        );
+        router.handle_key_for_engine(
+            code,
+            0,
+            ModifierMask::NONE,
+            Some(ENGINE_ZH_PINYIN),
+            AppProfile::StandardVi,
+            &mut zh_kpdot_comp_ops,
+        );
+    }
+    router.handle_key_for_engine(
+        83,
+        1,
+        ModifierMask::NONE,
+        Some(ENGINE_ZH_PINYIN),
+        AppProfile::StandardVi,
+        &mut zh_kpdot_comp_ops,
+    );
+    router.handle_key_for_engine(
+        83,
+        2,
+        ModifierMask::NONE,
+        Some(ENGINE_ZH_PINYIN),
+        AppProfile::StandardVi,
+        &mut zh_kpdot_comp_ops,
+    );
+    router.handle_key_for_engine(
+        83,
+        0,
+        ModifierMask::NONE,
+        Some(ENGINE_ZH_PINYIN),
+        AppProfile::StandardVi,
+        &mut zh_kpdot_comp_ops,
+    );
+    assert_eq!(
+        zh_kpdot_comp_ops,
+        vec![OutputOp::UnicodeCommit("你好.".to_string())]
+    );
+
+    let _ = type_ascii_with_router(
+        &mut router,
+        "xin ",
+        InputMode::Vietnamese,
+        AppProfile::StandardVi,
+    );
+    assert!(!router.is_composing());
+    let mut shift_bs_ops = Vec::new();
+    router.handle_key_for_engine(
+        EVDEV_BACKSPACE,
+        1,
+        ModifierMask::SHIFT,
+        Some(ENGINE_VI_TELEX),
+        AppProfile::StandardVi,
+        &mut shift_bs_ops,
+    );
+    router.handle_key_for_engine(
+        EVDEV_BACKSPACE,
+        2,
+        ModifierMask::SHIFT,
+        Some(ENGINE_VI_TELEX),
+        AppProfile::StandardVi,
+        &mut shift_bs_ops,
+    );
+    router.handle_key_for_engine(
+        EVDEV_BACKSPACE,
+        0,
+        ModifierMask::SHIFT,
+        Some(ENGINE_VI_TELEX),
+        AppProfile::StandardVi,
+        &mut shift_bs_ops,
+    );
+    assert_eq!(
+        shift_bs_ops,
+        vec![
+            OutputOp::UinputKey {
+                code: EVDEV_BACKSPACE,
+                value: 1,
+            },
+            OutputOp::UinputKey {
+                code: EVDEV_BACKSPACE,
+                value: 2,
+            },
+            OutputOp::UinputKey {
+                code: EVDEV_BACKSPACE,
+                value: 0,
+            },
+        ]
+    );
+
+    let mut zh_ops = Vec::new();
+    for ch in "nihao".chars() {
+        let (code, _) = char_to_key(ch);
+        router.handle_key_for_engine(
+            code,
+            1,
+            ModifierMask::NONE,
+            Some(ENGINE_ZH_PINYIN),
+            AppProfile::StandardVi,
+            &mut zh_ops,
+        );
+        router.handle_key_for_engine(
+            code,
+            0,
+            ModifierMask::NONE,
+            Some(ENGINE_ZH_PINYIN),
+            AppProfile::StandardVi,
+            &mut zh_ops,
+        );
+    }
+    assert!(zh_ops.is_empty());
+
+    let (key_1, _) = char_to_key('1');
+    router.handle_key_for_engine(
+        key_1,
+        1,
+        ModifierMask::NONE,
+        Some(ENGINE_ZH_PINYIN),
+        AppProfile::StandardVi,
+        &mut zh_ops,
+    );
+    router.handle_key_for_engine(
+        key_1,
+        2,
+        ModifierMask::NONE,
+        Some(ENGINE_ZH_PINYIN),
+        AppProfile::StandardVi,
+        &mut zh_ops,
+    );
+    router.handle_key_for_engine(
+        key_1,
+        0,
+        ModifierMask::NONE,
+        Some(ENGINE_ZH_PINYIN),
+        AppProfile::StandardVi,
+        &mut zh_ops,
+    );
+    assert_eq!(zh_ops, vec![OutputOp::UnicodeCommit("你好".to_string())]);
+
+    zh_ops.clear();
+    for ch in "nihao".chars() {
+        let (code, _) = char_to_key(ch);
+        router.handle_key_for_engine(
+            code,
+            1,
+            ModifierMask::NONE,
+            Some(ENGINE_ZH_PINYIN),
+            AppProfile::StandardVi,
+            &mut zh_ops,
+        );
+        router.handle_key_for_engine(
+            code,
+            0,
+            ModifierMask::NONE,
+            Some(ENGINE_ZH_PINYIN),
+            AppProfile::StandardVi,
+            &mut zh_ops,
+        );
+    }
+    router.handle_key_for_engine(
+        EVDEV_SPACE,
+        1,
+        ModifierMask::NONE,
+        Some(ENGINE_ZH_PINYIN),
+        AppProfile::StandardVi,
+        &mut zh_ops,
+    );
+    router.handle_key_for_engine(
+        EVDEV_SPACE,
+        2,
+        ModifierMask::NONE,
+        Some(ENGINE_ZH_PINYIN),
+        AppProfile::StandardVi,
+        &mut zh_ops,
+    );
+    router.handle_key_for_engine(
+        EVDEV_SPACE,
+        0,
+        ModifierMask::NONE,
+        Some(ENGINE_ZH_PINYIN),
+        AppProfile::StandardVi,
+        &mut zh_ops,
+    );
+    assert_eq!(zh_ops, vec![OutputOp::UnicodeCommit("你好".to_string())]);
+
+    zh_ops.clear();
+    for ch in "nihao".chars() {
+        let (code, _) = char_to_key(ch);
+        router.handle_key_for_engine(
+            code,
+            1,
+            ModifierMask::NONE,
+            Some(ENGINE_ZH_PINYIN),
+            AppProfile::StandardVi,
+            &mut zh_ops,
+        );
+        router.handle_key_for_engine(
+            code,
+            0,
+            ModifierMask::NONE,
+            Some(ENGINE_ZH_PINYIN),
+            AppProfile::StandardVi,
+            &mut zh_ops,
+        );
+    }
+    router.handle_key_for_engine(
+        79,
+        1,
+        ModifierMask::NONE,
+        Some(ENGINE_ZH_PINYIN),
+        AppProfile::StandardVi,
+        &mut zh_ops,
+    );
+    router.handle_key_for_engine(
+        79,
+        0,
+        ModifierMask::NONE,
+        Some(ENGINE_ZH_PINYIN),
+        AppProfile::StandardVi,
+        &mut zh_ops,
+    );
+    assert_eq!(zh_ops, vec![OutputOp::UnicodeCommit("你好".to_string())]);
+
+    let (key_a, _) = char_to_key('a');
+    let mut switch_ops = Vec::new();
+    router.handle_key_for_engine(
+        key_a,
+        1,
+        ModifierMask::NONE,
+        Some(ENGINE_ZH_PINYIN),
+        AppProfile::StandardVi,
+        &mut switch_ops,
+    );
+    router.deactivate_engine(
+        Some(ENGINE_ZH_PINYIN),
+        AppProfile::StandardVi,
+        &mut switch_ops,
+    );
+    router.handle_key_for_engine(
+        key_a,
+        2,
+        ModifierMask::NONE,
+        Some(ENGINE_VI_TELEX),
+        AppProfile::StandardVi,
+        &mut switch_ops,
+    );
+    router.handle_key_for_engine(
+        key_a,
+        0,
+        ModifierMask::NONE,
+        Some(ENGINE_VI_TELEX),
+        AppProfile::StandardVi,
+        &mut switch_ops,
+    );
+    assert!(
+        switch_ops.is_empty(),
+        "mid-hold engine switch must swallow repeats and keyup: {switch_ops:?}"
+    );
+
+    let (_, mut deact_screen) = type_ascii_with_router(
+        &mut router,
+        "use",
+        InputMode::Vietnamese,
+        AppProfile::BrowserSafe,
+    );
+    assert_eq!(deact_screen, "ué");
+    let mut deact_ops = Vec::new();
+    router.deactivate_engine(
+        Some(ENGINE_VI_TELEX),
+        AppProfile::BrowserSafe,
+        &mut deact_ops,
+    );
+    assert_eq!(
+        deact_ops,
+        vec![OutputOp::VkDiff {
+            backspaces: 1,
+            text: "se".to_string(),
+            browser_safe: true,
+        }]
+    );
+    apply_vk_ops(&deact_ops, &mut deact_screen);
+    assert_eq!(deact_screen, "use");
+    assert!(!router.is_composing());
+
+    let mut overlap_ops = Vec::new();
+    router.handle_key_for_engine(
+        key_a,
+        1,
+        ModifierMask::NONE,
+        Some(ENGINE_VI_TELEX),
+        AppProfile::StandardVi,
+        &mut overlap_ops,
+    );
+    overlap_ops.clear();
+    router.handle_key_for_engine(
+        key_a,
+        1,
+        ModifierMask::NONE,
+        None,
+        AppProfile::AutoEn,
+        &mut overlap_ops,
+    );
+    router.handle_key_for_engine(
+        key_a,
+        0,
+        ModifierMask::NONE,
+        None,
+        AppProfile::AutoEn,
+        &mut overlap_ops,
+    );
+    assert_eq!(
+        overlap_ops,
+        vec![
+            OutputOp::UinputKey {
+                code: key_a,
+                value: 1,
+            },
+            OutputOp::UinputKey {
+                code: key_a,
+                value: 0,
+            },
+        ]
+    );
+    assert!(!router.is_uinput_held(key_a));
+}
+
+#[test]
+fn p23_vk_modifier_restore_and_delivery_core_keymap_sync() {
+    let mut events = Vec::new();
+    let mut mods = VkModifierState::new();
+
+    let caps_only = PhysicalModState::from_shift_caps(false, true);
+    mods.set_after_keymap(caps_only, |op| events.push(op));
+    assert_eq!(
+        events,
+        vec![VkModOp::Modifiers {
+            depressed: 0,
+            locked: XKB_MOD_LOCK,
+        }]
+    );
+
+    events.clear();
+    mods.set_synthetic(true, LevelShift::Level3, |op| events.push(op));
+    mods.restore_physical(caps_only, |op| events.push(op));
+    assert_eq!(
+        events,
+        vec![
+            VkModOp::Key {
+                evdev_code: EVDEV_LEFTSHIFT,
+                state: 1,
+            },
+            VkModOp::Key {
+                evdev_code: EVDEV_RIGHTALT,
+                state: 1,
+            },
+            VkModOp::Modifiers {
+                depressed: (1 << 0) | LevelShift::Level3.xkb_mod_mask(),
+                locked: 0,
+            },
+            VkModOp::Key {
+                evdev_code: EVDEV_RIGHTALT,
+                state: 0,
+            },
+            VkModOp::Key {
+                evdev_code: EVDEV_LEFTSHIFT,
+                state: 0,
+            },
+            VkModOp::Modifiers {
+                depressed: 0,
+                locked: XKB_MOD_LOCK,
+            },
+        ]
+    );
+
+    events.clear();
+    let caps_and_shift = PhysicalModState::from_shift_caps(true, true);
+    mods.set_synthetic(false, LevelShift::Base, |op| events.push(op));
+    mods.restore_physical(caps_and_shift, |op| events.push(op));
+    assert_eq!(
+        events,
+        vec![
+            VkModOp::Modifiers {
+                depressed: 0,
+                locked: 0,
+            },
+            VkModOp::Modifiers {
+                depressed: ModifierMask::SHIFT.xkb_mods_depressed(),
+                locked: XKB_MOD_LOCK,
+            },
+        ]
+    );
+
+    events.clear();
+    let shift_only = PhysicalModState::from_shift_caps(true, false);
+    mods.set_synthetic(true, LevelShift::Base, |op| events.push(op));
+    mods.restore_physical(shift_only, |op| events.push(op));
+    assert_eq!(
+        events,
+        vec![
+            VkModOp::Key {
+                evdev_code: EVDEV_LEFTSHIFT,
+                state: 1,
+            },
+            VkModOp::Modifiers {
+                depressed: ModifierMask::SHIFT.xkb_mods_depressed(),
+                locked: 0,
+            },
+            VkModOp::Key {
+                evdev_code: EVDEV_LEFTSHIFT,
+                state: 0,
+            },
+            VkModOp::Modifiers {
+                depressed: ModifierMask::SHIFT.xkb_mods_depressed(),
+                locked: 0,
+            },
+        ]
+    );
+
+    events.clear();
+    mods.restore_physical(caps_and_shift, |op| events.push(op));
+    events.clear();
+    mods.on_drop(|op| events.push(op));
+    assert_eq!(
+        events,
+        vec![VkModOp::Modifiers {
+            depressed: 0,
+            locked: XKB_MOD_LOCK,
+        }]
+    );
+
+    #[derive(Default)]
+    struct MockStaticVk {
+        log: Vec<String>,
+    }
+
+    impl StaticVkBackend for MockStaticVk {
+        fn sync_keymap(&mut self, phys: PhysicalModState) -> Result<(), InjectorError> {
+            self.log
+                .push(format!("sync:{}:{}", phys.depressed_mask(), phys.locked_mask()));
+            Ok(())
+        }
+
+        fn emit_diff(
+            &mut self,
+            backspaces: usize,
+            text: &str,
+            phys: PhysicalModState,
+        ) -> Result<(), InjectorError> {
+            self.log.push(format!(
+                "diff:{backspaces}:{text}:{}:{}",
+                phys.depressed_mask(),
+                phys.locked_mask()
+            ));
+            Ok(())
+        }
+
+        fn emit_browser_safe_diff(
+            &mut self,
+            backspaces: usize,
+            text: &str,
+            _strategy: BrowserSafeStrategy,
+            phys: PhysicalModState,
+        ) -> Result<(), InjectorError> {
+            self.log.push(format!(
+                "bsdiff:{backspaces}:{text}:{}:{}",
+                phys.depressed_mask(),
+                phys.locked_mask()
+            ));
+            Ok(())
+        }
+
+        fn emit_key_tap(
+            &mut self,
+            evdev_code: u16,
+            shift: bool,
+            phys: PhysicalModState,
+        ) -> Result<(), InjectorError> {
+            self.log.push(format!(
+                "tap:{evdev_code}:{shift}:{}:{}",
+                phys.depressed_mask(),
+                phys.locked_mask()
+            ));
+            Ok(())
+        }
+
+        fn roundtrip(&mut self) -> Result<(), InjectorError> {
+            self.log.push("vi_rt".to_string());
+            Ok(())
+        }
+    }
+
+    struct MockUnicodeVk {
+        log: Vec<String>,
+    }
+
+    impl UnicodeVkBackend for MockUnicodeVk {
+        fn connect() -> Result<Self, InjectorError> {
+            Ok(Self {
+                log: vec!["u_connect".to_string()],
+            })
+        }
+
+        fn emit_text(&mut self, text: &str) -> Result<(), InjectorError> {
+            self.log.push(format!("u_emit:{text}"));
+            Ok(())
+        }
+
+        fn roundtrip(&mut self) -> Result<(), InjectorError> {
+            self.log.push("u_rt".to_string());
+            Ok(())
+        }
+    }
+
+    let mut core: DeliveryCore<MockStaticVk, MockUnicodeVk> =
+        DeliveryCore::new(MockStaticVk::default());
+    assert!(!core.is_vi_keymap_synced());
+
+    core.emit_vk_diff(0, "a", false, BrowserSafeStrategy::SpaceBackspace, caps_only)
+        .expect("first diff");
+    core.emit_vk_diff(1, "á", false, BrowserSafeStrategy::SpaceBackspace, caps_only)
+        .expect("second diff");
+    assert!(core.is_vi_keymap_synced());
+    assert_eq!(
+        core.vi_vk().log,
+        vec!["sync:0:2", "diff:0:a:0:2", "diff:1:á:0:2"]
+    );
+
+    core.on_uinput_key();
+    assert!(!core.is_vi_keymap_synced());
+    core.emit_vk_key_tap(EVDEV_ENTER, true, shift_only)
+        .expect("key tap after uinput");
+    assert!(core.is_vi_keymap_synced());
+    assert_eq!(
+        core.vi_vk().log[3..],
+        vec!["sync:1:0", "tap:28:true:1:0"]
+    );
+
+    core.emit_unicode_commit("你好", caps_and_shift)
+        .expect("unicode commit");
+    assert!(core.is_vi_keymap_synced());
+    assert_eq!(
+        core.unicode_vk().expect("lazy unicode vk").log,
+        vec!["u_connect", "u_emit:你好", "u_rt"]
+    );
+    assert_eq!(
+        core.vi_vk().log[5..],
+        vec!["vi_rt", "sync:1:2", "vi_rt"]
+    );
+
+    core.on_focus_changed();
+    assert!(!core.is_vi_keymap_synced());
+    core.emit_vk_diff(0, "b", false, BrowserSafeStrategy::SpaceBackspace, PhysicalModState::default())
+        .expect("diff after focus/overview close");
+    assert!(core.is_vi_keymap_synced());
+
+    core.on_engine_changed();
+    assert!(!core.is_vi_keymap_synced());
+
+    let mut barrier_core: DeliveryCore<MockStaticVk, MockUnicodeVk> =
+        DeliveryCore::new(MockStaticVk::default());
+    let mut batch = vec![
+        OutputOp::VkDiff {
+            backspaces: 1,
+            text: "se".to_string(),
+            browser_safe: false,
+        },
+        OutputOp::UinputKey {
+            code: EVDEV_LEFTCTRL,
+            value: 0,
+        },
+    ];
+    let mut uinput_log = Vec::new();
+    let summary = barrier_core
+        .dispatch_ops(
+            &mut batch,
+            BrowserSafeStrategy::SpaceBackspace,
+            caps_only,
+            |code, value| {
+                uinput_log.push((code, value));
+                Ok(())
+            },
+        )
+        .expect("dispatch_ops barrier");
+    assert_eq!(summary.vk_diffs, 1);
+    assert_eq!(summary.uinput_events, 1);
+    assert_eq!(uinput_log, vec![(EVDEV_LEFTCTRL, 0)]);
+    assert!(!barrier_core.is_vi_keymap_synced());
+    assert_eq!(
+        barrier_core.vi_vk().log,
+        vec!["sync:0:2", "diff:1:se:0:2", "vi_rt"]
     );
 }

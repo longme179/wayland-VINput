@@ -8,6 +8,7 @@ use wayland_vinput::injector::keymap::{
 use wayland_vinput::injector::unicode_kb::{
     MAX_UNICODE_SLOTS, UNICODE_EVDEV_SLOTS, build_unicode_keymap, plan_unicode_chunks,
 };
+use wayland_vinput::injector::virtual_kb::XKB_MOD_LOCK;
 use wayland_vinput::types::ModifierMask;
 
 #[repr(C)]
@@ -149,6 +150,10 @@ fn libxkbcommon_compiles_keymap_and_resolves_all_characters() {
     let shift_idx = harness.mod_index(c"Shift");
     assert_ne!(shift_idx, XKB_MOD_INVALID);
     assert_eq!(1u32 << shift_idx, ModifierMask::SHIFT.xkb_mods_depressed());
+
+    let lock_idx = harness.mod_index(c"Lock");
+    assert_ne!(lock_idx, XKB_MOD_INVALID);
+    assert_eq!(1u32 << lock_idx, XKB_MOD_LOCK);
 
     let ctrl_idx = harness.mod_index(c"Control");
     assert_eq!(1u32 << ctrl_idx, ModifierMask::CTRL.xkb_mods_depressed());
