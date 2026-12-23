@@ -466,6 +466,99 @@ class TestConfigStore(unittest.TestCase):
                 diag["candidates"]["unit"], config_store.CANDIDATES_UNIT
             )
 
+    def test_needs_candidate_ui_and_sync_candidates_service(self) -> None:
+        self.assertFalse(config_store.needs_candidate_ui([]))
+        self.assertFalse(config_store.needs_candidate_ui(["vi-telex"]))
+        self.assertTrue(config_store.needs_candidate_ui(["zh-pinyin"]))
+        self.assertTrue(config_store.needs_candidate_ui(["vi-telex", "zh-pinyin"]))
+
+        ok_proc = mock.Mock(returncode=0)
+        fail_proc = mock.Mock(returncode=1)
+
+        with mock.patch.object(
+            config_store.subprocess,
+            "run",
+            side_effect=[ok_proc, ok_proc],
+        ) as mock_run:
+            self.assertTrue(
+                config_store.sync_candidates_service(["vi-telex", "zh-pinyin"])
+            )
+            self.assertEqual(
+                [call.args[0] for call in mock_run.call_args_list],
+                [
+                    ["systemctl", "--user", "cat", config_store.CANDIDATES_UNIT],
+                    [
+                        "systemctl",
+                        "--user",
+                        "enable",
+                        "--now",
+                        config_store.CANDIDATES_UNIT,
+                    ],
+                ],
+            )
+
+        with mock.patch.object(
+            config_store.subprocess,
+            "run",
+            side_effect=[ok_proc, ok_proc],
+        ) as mock_run:
+            self.assertTrue(config_store.sync_candidates_service(["vi-telex"]))
+            self.assertEqual(
+                [call.args[0] for call in mock_run.call_args_list],
+                [
+                    ["systemctl", "--user", "cat", config_store.CANDIDATES_UNIT],
+                    [
+                        "systemctl",
+                        "--user",
+                        "disable",
+                        "--now",
+                        config_store.CANDIDATES_UNIT,
+                    ],
+                ],
+            )
+
+        with mock.patch.object(
+            config_store.subprocess,
+            "run",
+            return_value=fail_proc,
+        ) as mock_run:
+            self.assertFalse(
+                config_store.sync_candidates_service(["vi-telex", "zh-pinyin"])
+            )
+            self.assertEqual(mock_run.call_count, 1)
+            self.assertEqual(
+                mock_run.call_args.args[0],
+                ["systemctl", "--user", "cat", config_store.CANDIDATES_UNIT],
+            )
+
+        with mock.patch.object(
+            config_store.subprocess,
+            "run",
+            side_effect=[ok_proc, fail_proc],
+        ):
+            self.assertFalse(
+                config_store.sync_candidates_service(["vi-telex", "zh-pinyin"])
+            )
+
+        with mock.patch.object(
+            config_store.subprocess,
+            "run",
+            side_effect=OSError("systemctl missing"),
+        ):
+            self.assertFalse(
+                config_store.sync_candidates_service(["vi-telex", "zh-pinyin"])
+            )
+
+        with mock.patch.object(
+            config_store.subprocess,
+            "run",
+            side_effect=[
+                ok_proc,
+                config_store.subprocess.TimeoutExpired(cmd="systemctl", timeout=5.0),
+            ],
+        ):
+            self.assertFalse(config_store.sync_candidates_service(["vi-telex"]))
+
 
 class TestIpcClient(unittest.TestCase):
     def test_default_socket_path_precedence(self) -> None:
@@ -1679,8 +1772,23 @@ class TestGuiCssAndWindow(unittest.TestCase):
             thread.start()
             self.assertTrue(server_ready.wait(2.0))
             try:
-                with mock.patch.object(
-                    config_store, "find_niri_hotkey_conflict", return_value=None
+                sync_calls: list[list[str]] = []
+                sync_done = threading.Event()
+
+                def fake_sync(engines: list[str]) -> bool:
+                    sync_calls.append(list(engines))
+                    sync_done.set()
+                    return True
+
+                with (
+                    mock.patch.object(
+                        config_store, "find_niri_hotkey_conflict", return_value=None
+                    ),
+                    mock.patch.object(
+                        config_store,
+                        "sync_candidates_service",
+                        side_effect=fake_sync,
+                    ),
                 ):
                     win = wayland_vinput_gui.VinputWindow(
                         application=None,
@@ -1755,7 +1863,10 @@ class TestGuiCssAndWindow(unittest.TestCase):
                             "Toggle Vietnamese / English",
                         )
 
+                        sync_done.clear()
                         win.engine_switch_rows["zh-pinyin"].set_active(True)
+                        self.assertTrue(sync_done.wait(2.0))
+                        self.assertEqual(sync_calls[-1], ["vi-telex", "zh-pinyin"])
                         self.assertEqual(
                             received_cmds[-1],
                             {
@@ -1803,6 +1914,7 @@ class TestGuiCssAndWindow(unittest.TestCase):
                         self.assertEqual(win.focus_mode_label.get_label(), "English")
 
                         reject_next["enabled"] = True
+                        sync_calls_before_reject = len(sync_calls)
                         win.engine_switch_rows["zh-pinyin"].set_active(False)
                         self.assertEqual(
                             win.config.enabled_engines, ["vi-telex", "zh-pinyin"]
@@ -1810,6 +1922,7 @@ class TestGuiCssAndWindow(unittest.TestCase):
                         self.assertTrue(
                             win.engine_switch_rows["zh-pinyin"].get_active()
                         )
+                        self.assertEqual(len(sync_calls), sync_calls_before_reject)
 
                         diag_text = wayland_vinput_gui.format_diagnostics_text(
                             win._last_diagnostics,
@@ -1828,11 +1941,15 @@ class TestGuiCssAndWindow(unittest.TestCase):
                         connect_ipc=False,
                     )
                     try:
+                        sync_done.clear()
                         offline_win.engine_switch_rows["zh-pinyin"].set_active(True)
+                        self.assertTrue(sync_done.wait(2.0))
+                        self.assertEqual(sync_calls[-1], ["vi-telex", "zh-pinyin"])
                         saved_cfg = config_store.load_config(cfg_path)
                         self.assertEqual(
                             saved_cfg.enabled_engines, ["vi-telex", "zh-pinyin"]
                         )
+                        sync_calls_before_fail = len(sync_calls)
                         with mock.patch.object(
                             config_store,
                             "save_config_atomic",
@@ -1848,8 +1965,23 @@ class TestGuiCssAndWindow(unittest.TestCase):
                             self.assertTrue(
                                 offline_win.engine_switch_rows["zh-pinyin"].get_active()
                             )
+                            self.assertEqual(len(sync_calls), sync_calls_before_fail)
+
+                        sync_done.clear()
+                        offline_win.engine_switch_rows["zh-pinyin"].set_active(False)
+                        self.assertTrue(sync_done.wait(2.0))
+                        self.assertEqual(sync_calls[-1], ["vi-telex"])
+                        self.assertEqual(
+                            config_store.load_config(cfg_path).enabled_engines,
+                            ["vi-telex"],
+                        )
                     finally:
                         offline_win.destroy()
+                    with mock.patch.object(
+                        config_store, "collect_diagnostics"
+                    ) as mock_diag:
+                        offline_win._refresh_diagnostics()
+                        mock_diag.assert_not_called()
             finally:
                 stop_server.set()
                 thread.join(timeout=2.0)

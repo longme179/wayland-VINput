@@ -30,7 +30,7 @@ Typing Vietnamese on Wayland compositors (especially inside browsers like Chromi
 - **Accurate Telex engine**: Modern tone placement (`hoà`, `uý`, `tưởng`), free-order `đ` typing (`d-o-d-o-n-g-j` -> `động`, `d-o-o-n-g-d-j` -> `động`, `d-u-o-w-n-g-f-d` -> `đường`), live vowel shape switching (`t-o-w-o` -> `tô`, `t-o-o-w` -> `tơ`), stop-coda tone correction (`b-a-t-f-s` -> `bát`, `v-i-e-e-t-f-s` -> `viết`), 14,443-syllable Vietnamese dictionary, automatic English word restoration, mid-word double-key undo (`l-o-o-o-k` -> `look`, `t-u-r-r-n` -> `turn`), `Shift+Enter` / `Shift+Tab` preservation, and case-matching macros (`ko` -> `không`, `Ko` -> `Không`, `KO` -> `KHÔNG`).
 - **Smart per-window profiles (Niri)**: Automatically remembers `VI` / `EN` per window. Defaults terminals, IDEs, and games to English (`Auto-English`), protects browser address bars (`Browser-Safe`), and keeps chat/document apps in Vietnamese (`Standard VI`).
 - **Customizable Vi-En hotkey**: Switch with modifier-only taps (`Ctrl+Shift`, `Alt+Shift`, `Ctrl+Alt`, `Super+Shift`) or swallowed shortcuts (`Alt+Z`, `Ctrl+Space`, ``Alt+` ``, `F12`). Record any shortcut directly in Settings, with automatic Niri `config.kdl` conflict warnings.
-- **Native desktop companions**: Lightweight Rust system tray (`ksni`, ~7 MB RAM) with left-click toggle and right-click quick settings, an on-demand GTK4/libadwaita Settings app following [DESIGN.md](DESIGN.md) with an in-app **System / Light / Dark** appearance switcher, and a separate focus-free `Gtk4LayerShell` floating candidate popup (`wayland-vinput candidate-ui`) for multi-language engines.
+- **Native desktop companions**: Lightweight Rust system tray (`ksni`, ~7 MB RAM) with left-click toggle, right-click quick settings, and a brief click-through caret-anchored `VI` / `ZH` / `EN` mode indicator pill (`zwp_input_method_v2` with automatic `zwlr_layer_shell_v1` bottom-center fallback); an on-demand GTK4/libadwaita Settings app following [DESIGN.md](DESIGN.md) with an in-app **System / Light / Dark** appearance switcher; and a separate focus-free `Gtk4LayerShell` floating candidate popup (`wayland-vinput candidate-ui`) auto-managed when candidate engines are toggled in Settings.
 - **Modular multi-language architecture**: Vietnamese Telex (`vi-telex`) is isolated behind an `InputEngine` trait and enabled alone by default (`enabled_engines = ["vi-telex"]`), preserving identical `VI <-> EN` toggling, zero extra RAM, and zero candidate IPC traffic. Opt-in **Simplified Chinese Pinyin (`zh-pinyin`)** is included as a working reference engine with lazy `OnceLock` dictionary loading, `1–9` candidate selection, pagination, and a lazy `UnicodeVirtualKeyboard`. Forks and AI coding agents can add new languages without touching Vietnamese code — see [docs/ADDING_AN_ENGINE.md](docs/ADDING_AN_ENGINE.md).
 
 ### Interface Preview
@@ -169,8 +169,7 @@ systemctl --user daemon-reload
 systemctl --user disable --now fcitx5.service 2>/dev/null || true
 
 systemctl --user enable --now wayland-vinput.service wayland-vinput-tray.service
-# Optional: enable the floating candidate popup if you turn on Chinese (Pinyin)
-systemctl --user enable --now wayland-vinput-candidates.service
+# Optional: Settings automatically enables/disables wayland-vinput-candidates.service when you toggle Chinese (Pinyin)
 ```
 
 Optional cleanup if you migrated from `fcitx5`: remove `XMODIFIERS="@im=fcitx"` from your Niri config or `~/.config/environment.d/` so newly launched apps do not try to talk to Fcitx5.
@@ -200,7 +199,7 @@ wayland-vinput gui
 
 ### Everyday Usage
 
-- **Toggle Vietnamese / English**: Tap and release **`Ctrl+Shift`** (default), or left-click the **`VI` / `EN`** badge in your system tray.
+- **Toggle Vietnamese / English**: Tap and release **`Ctrl+Shift`** (default), or left-click the **`VI` / `EN`** badge in your system tray. A brief click-through `VI` / `ZH` / `EN` pill appears beside the live text cursor on `text-input-v3` apps (and bottom-center in terminals or XWayland) to confirm the new mode.
 - **Change the toggle hotkey**: Open **VINput Settings -> General -> Shortcuts**, click **Record...** to press any new shortcut (e.g. `Alt+Z`, `Ctrl+Space`, `Alt+Shift`, ``Alt+` ``, `F12`), or choose from **Presets**. Changes apply immediately and warn you if the shortcut conflicts with your Niri `config.kdl`.
 - **Emergency keyboard release**: Press **`Ctrl+Alt+Shift+Esc`** at any time to immediately ungrab all keyboards and stop the daemon. This safety shortcut cannot be overridden or suspended.
 - **Quick tray controls**: Right-click the tray icon to toggle VI/EN, switch the profile of the currently focused app, toggle Strict Telex Undo, open Settings, reload config, or restart the daemon.
@@ -211,7 +210,7 @@ wayland-vinput gui
   - Add any running app from **VINput Settings -> App Profiles -> Pick Window**.
 - **Macros (shorthand)**: Add pairs like `ko` -> `không` in **VINput Settings -> Macros**. Typing `ko `, `Ko `, or `KO ` automatically expands to `không `, `Không `, or `KHÔNG `.
 - **Switch Light / Dark appearance**: Open **VINput Settings -> General -> Appearance** and pick **System**, **Light**, or **Dark**. Your selection is saved separately in `~/.config/wayland-vinput/gui.json`.
-- **Enable Chinese (Pinyin) or multiple languages**: Open **VINput Settings -> General -> Input Languages** and turn on **Chinese (Pinyin)** (and enable `wayland-vinput-candidates.service` for the floating `1–9` popup). Your toggle hotkey then cycles `EN -> VI -> ZH -> EN`, the tray shows a `ZH` badge with direct language selection, and you can pick Hanzi with `1`–`9`, `Space`, mouse click, or page with `-`/`=` / `PageUp`/`PageDown` (`Enter` commits raw ASCII, `Esc` cancels). Leaving only `vi-telex` enabled keeps the exact 2-state `VI <-> EN` flow with zero extra RAM.
+- **Enable Chinese (Pinyin) or multiple languages**: Open **VINput Settings -> General -> Input Languages** and turn on **Chinese (Pinyin)**. Settings automatically enables and starts `wayland-vinput-candidates.service` for the floating `1–9` popup (and disables/stops it again when all candidate engines are turned off). Your toggle hotkey then cycles `EN -> VI -> ZH -> EN`, the tray and caret-anchored mode indicator show a `ZH` badge with direct language selection, and you can pick Hanzi with `1`–`9`, `Space`, mouse click, or page with `-`/`=` / `PageUp`/`PageDown` (`Enter` commits raw ASCII, `Esc` cancels). Leaving only `vi-telex` enabled keeps the exact 2-state `VI <-> EN` flow with zero extra RAM.
 
 ---
 
@@ -322,7 +321,7 @@ Gõ tiếng Việt trên Wayland (đặc biệt trên các trình duyệt nhân 
 - **Bộ gõ Telex chuẩn xác**: Bỏ dấu kiểu mới (`hoà`, `uý`, `tưởng`), hỗ trợ gõ chữ `đ` tự do toàn âm tiết (`d-o-d-o-n-g-j` -> `động`, `d-o-o-n-g-d-j` -> `động`, `d-u-o-w-n-g-f-d` -> `đường`), đổi nhanh dấu mũ và dấu móc (`t-o-w-o` -> `tô`, `t-o-o-w` -> `tơ`), sửa dấu nhầm sau vần tắc (`b-a-t-f-s` -> `bát`, `v-i-e-e-t-f-s` -> `viết`), từ điển 14.443 âm tiết tiếng Việt, tự khôi phục từ tiếng Anh chuẩn xác, hỗ trợ hoàn tác dấu ngay khi đang gõ (`l-o-o-o-k` -> `look`, `t-u-r-r-n` -> `turn`), giữ nguyên `Shift+Enter` / `Shift+Tab` để xuống dòng trong app chat, và hỗ trợ gõ tắt tự giữ chữ hoa (`ko` -> `không`, `Ko` -> `Không`, `KO` -> `KHÔNG`).
 - **Tự nhận diện ứng dụng theo cửa sổ (Niri)**: Nhớ riêng trạng thái `VI` / `EN` cho từng cửa sổ. Tự động chuyển sang tiếng Anh khi vào terminal, trình code hay game (`Auto-English`), chống nhảy chữ trên thanh địa chỉ trình duyệt (`Browser-Safe`), và bật sẵn tiếng Việt cho các ứng dụng nhắn tin/soạn thảo (`Standard VI`).
 - **Tự do đổi phím tắt chuyển VI-EN**: Hỗ trợ cả kiểu bấm thả phím bổ trợ (`Ctrl+Shift`, `Alt+Shift`, `Ctrl+Alt`, `Super+Shift`) lẫn tổ hợp phím nhấn không làm rò ký tự (`Alt+Z`, `Ctrl+Space`, ``Alt+` ``, `F12`). Có thể ghi phím trực tiếp trong cài đặt kèm cảnh báo nếu bị trùng phím tắt với `config.kdl` của Niri.
-- **Khay hệ thống, giao diện cài đặt và bảng ứng viên tách rời**: Icon khay hệ thống viết bằng Rust (`ksni`, ~7 MB RAM) hỗ trợ click chuột trái chuyển ngôn ngữ và chuột phải mở menu nhanh, cửa sổ cài đặt GTK4/libadwaita theo chuẩn [DESIGN.md](DESIGN.md) có nút chuyển **System / Light / Dark**, và bảng chọn ứng viên nổi `wayland-vinput candidate-ui` (`Gtk4LayerShell`, không cướp focus bàn phím) chỉ xuất hiện khi dùng ngôn ngữ có bảng chọn chữ.
+- **Khay hệ thống, huy hiệu báo chế độ gần con trỏ, cài đặt và bảng ứng viên tách rời**: Icon khay hệ thống viết bằng Rust (`ksni`, ~7 MB RAM) hỗ trợ click chuột trái chuyển ngôn ngữ, chuột phải mở menu nhanh, và tự hiện huy hiệu `VI` / `ZH` / `EN` xuyên chuột ngay cạnh con trỏ văn bản khi đổi chế độ (`zwp_input_method_v2`, tự lùi về đáy màn hình bằng `zwlr_layer_shell_v1` trong terminal hoặc XWayland); cửa sổ cài đặt GTK4/libadwaita theo chuẩn [DESIGN.md](DESIGN.md) có nút chuyển **System / Light / Dark**; và bảng chọn ứng viên nổi `wayland-vinput candidate-ui` (`Gtk4LayerShell`, không cướp focus bàn phím) tự động bật/tắt theo bộ gõ đã chọn trong Settings.
 - **Kiến trúc modular đa ngôn ngữ, cô lập tuyệt đối tiếng Việt**: Bộ gõ Telex (`vi-telex`) được cô lập hoàn toàn và bật mặc định duy nhất (`enabled_engines = ["vi-telex"]`), giữ nguyên 100% thao tác đảo `VI <-> EN`, không nạp thêm từ điển vào RAM và không phát thêm gói tin IPC khi gõ tiếng Việt. Dự án kèm sẵn bộ gõ **Tiếng Trung giản thể Pinyin (`zh-pinyin`)** nạp từ điển lười biếng bằng `OnceLock` (chọn chữ bằng phím `1–9`, `Space`, click chuột hoặc lật trang `-`/`=`) làm engine mẫu. Người fork và AI coding agent có thể thêm ngôn ngữ mới an toàn theo hướng dẫn tại [docs/ADDING_AN_ENGINE.md](docs/ADDING_AN_ENGINE.md).
 
 ### Xem nhanh giao diện
@@ -455,8 +454,7 @@ systemctl --user daemon-reload
 systemctl --user disable --now fcitx5.service 2>/dev/null || true
 
 systemctl --user enable --now wayland-vinput.service wayland-vinput-tray.service
-# Tùy chọn: bật thêm bảng chọn ứng viên nổi nếu bạn sử dụng Tiếng Trung (Pinyin)
-systemctl --user enable --now wayland-vinput-candidates.service
+# Settings sẽ tự bật/tắt wayland-vinput-candidates.service khi bạn bật/tắt Tiếng Trung (Pinyin)
 ```
 
 Nếu trước đây bạn có khai báo `XMODIFIERS="@im=fcitx"` trong cấu hình Niri hoặc `~/.config/environment.d/`, bạn có thể xóa dòng đó đi cho sạch hệ thống.
@@ -482,7 +480,7 @@ wayland-vinput gui
 
 ### Hướng dẫn sử dụng hằng ngày
 
-- **Chuyển nhanh tiếng Việt / tiếng Anh**: Bấm rồi thả tổ hợp **`Ctrl+Shift`** (mặc định), hoặc bấm chuột trái vào biểu tượng **`VI` / `EN`** trên khay hệ thống.
+- **Chuyển nhanh tiếng Việt / tiếng Anh**: Bấm rồi thả tổ hợp **`Ctrl+Shift`** (mặc định), hoặc bấm chuột trái vào biểu tượng **`VI` / `EN`** trên khay hệ thống. Huy hiệu `VI` / `ZH` / `EN` xuyên chuột sẽ hiện nhanh ngay cạnh con trỏ văn bản (hoặc ở giữa phía dưới màn hình với terminal/XWayland) để báo chế độ mới.
 - **Đổi phím tắt theo thói quen của bạn**: Mở **VINput Settings -> General -> Shortcuts**, bấm **Record...** rồi nhấn tổ hợp muốn dùng (ví dụ `Alt+Z` kiểu EVKey/UniKey, `Ctrl+Space`, `Alt+Shift`, ``Alt+` ``, `F12`), hoặc chọn nhanh trong **Presets**. Phím tắt có hiệu lực ngay lập tức và sẽ báo nhẹ nếu trùng với phím tắt sẵn có trong `config.kdl` của Niri.
 - **Phím thoát khẩn cấp nhả bàn phím**: Luôn có tổ hợp an toàn **`Ctrl+Alt+Shift+Esc`** để nhả toàn bộ bàn phím và dừng daemon ngay lập tức nếu gặp sự cố. Tổ hợp này không thể bị ghi đè.
 - **Cài đặt nhanh bằng chuột phải trên Tray**: Chuột phải vào icon `VI` / `EN` để bật/tắt tiếng Việt, đổi profile cho đúng cửa sổ đang mở, bật/tắt Strict Telex Undo, mở Settings, tải lại cấu hình hoặc khởi động lại daemon.
@@ -493,7 +491,7 @@ wayland-vinput gui
   - Bạn có thể thêm nhanh bất kỳ ứng dụng nào đang mở bằng nút **Pick Window** trong mục **App Profiles**.
 - **Từ gõ tắt (Macros)**: Thêm các cặp viết tắt như `ko` -> `không` trong mục **Macros**. Bộ gõ tự động giữ đúng kiểu chữ hoa khi bạn gõ `ko `, `Ko `, hay `KO `.
 - **Đổi giao diện Sáng / Tối**: Mở **VINput Settings -> General -> Appearance** rồi chọn **System**, **Light**, hoặc **Dark**. Lựa chọn này được lưu riêng trong `~/.config/wayland-vinput/gui.json`.
-- **Bật thêm Tiếng Trung (Pinyin) hoặc đa ngôn ngữ**: Mở **VINput Settings -> General -> Input Languages** rồi bật **Chinese (Pinyin)** (kèm bật `wayland-vinput-candidates.service` để hiển thị bảng chọn chữ nổi `1–9`). Khi bật từ 2 bộ gõ trở lên, phím tắt sẽ xoay vòng `EN -> VI -> ZH -> EN`, khay hệ thống hiển thị thêm huy hiệu `ZH` cùng menu chọn trực tiếp ngôn ngữ, và bạn có thể chọn chữ Hán bằng phím `1`–`9`, `Space`, click chuột hoặc lật trang bằng `-`/`=` / `PageUp`/`PageDown` (`Enter` xuất chữ Latin gốc, `Esc` hủy). Nếu chỉ giữ nguyên `vi-telex`, toàn bộ thao tác `VI <-> EN` và mức RAM giữ nguyên không đổi.
+- **Bật thêm Tiếng Trung (Pinyin) hoặc đa ngôn ngữ**: Mở **VINput Settings -> General -> Input Languages** rồi bật **Chinese (Pinyin)**. Settings sẽ tự động chạy `systemctl --user enable --now wayland-vinput-candidates.service` để bật bảng chọn chữ nổi `1–9` (và tự tắt bằng `disable --now` khi bạn tắt hết các bộ gõ có bảng ứng viên). Khi bật từ 2 bộ gõ trở lên, phím tắt sẽ xoay vòng `EN -> VI -> ZH -> EN`, khay hệ thống cùng huy hiệu cạnh con trỏ hiển thị thêm `ZH`, và bạn có thể chọn chữ Hán bằng phím `1`–`9`, `Space`, click chuột hoặc lật trang bằng `-`/`=` / `PageUp`/`PageDown` (`Enter` xuất chữ Latin gốc, `Esc` hủy). Nếu chỉ giữ nguyên `vi-telex`, toàn bộ thao tác `VI <-> EN` và mức RAM giữ nguyên không đổi.
 
 ---
 

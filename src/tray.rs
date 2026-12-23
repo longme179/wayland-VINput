@@ -15,6 +15,7 @@ use ksni::{Category, Icon, ToolTip};
 use rustix::event::{EventfdFlags, PollFd, PollFlags, Timespec, eventfd, poll};
 use rustix::io::Errno;
 
+use crate::caret_popup::{CaretModePopup, should_show_mode_popup};
 use crate::cli::launch_gui;
 use crate::engines::{ENGINE_VI_TELEX, ENGINE_ZH_PINYIN, EngineRegistry};
 use crate::hotkey::ToggleHotkey;
@@ -105,14 +106,18 @@ impl TrayState {
 
     pub fn badge_kind(&self) -> BadgeKind {
         match self.active_state() {
-            Some(state) => match resolved_active_engine(state) {
-                Some(ENGINE_VI_TELEX) => BadgeKind::Vietnamese,
-                Some(ENGINE_ZH_PINYIN) => BadgeKind::Chinese,
-                Some(_) => BadgeKind::Vietnamese,
-                None => BadgeKind::English,
-            },
+            Some(state) => badge_kind_for_state(state),
             None => BadgeKind::Offline,
         }
+    }
+}
+
+pub(crate) fn badge_kind_for_state(state: &IpcStateEvent) -> BadgeKind {
+    match resolved_active_engine(state) {
+        Some(ENGINE_VI_TELEX) => BadgeKind::Vietnamese,
+        Some(ENGINE_ZH_PINYIN) => BadgeKind::Chinese,
+        Some(_) => BadgeKind::Vietnamese,
+        None => BadgeKind::English,
     }
 }
 
@@ -507,7 +512,42 @@ impl ksni::Tray for TrayState {
     }
 }
 
-fn sd_rounded_box(x: f32, y: f32, half_w: f32, half_h: f32, radius: f32) -> f32 {
+#[derive(Clone, Copy)]
+pub(crate) struct BadgePalette {
+    pub fill_rgb: [f32; 3],
+    pub rim_rgb: [f32; 3],
+    pub glyph_rgb: [f32; 3],
+    pub rim_width_px: f32,
+    pub rim_strength: f32,
+}
+
+pub(crate) fn badge_palette(kind: BadgeKind) -> BadgePalette {
+    match kind {
+        BadgeKind::Vietnamese | BadgeKind::Chinese => BadgePalette {
+            fill_rgb: [0.0, 113.0, 227.0],
+            rim_rgb: [255.0, 255.0, 255.0],
+            glyph_rgb: [255.0, 255.0, 255.0],
+            rim_width_px: 1.6,
+            rim_strength: 0.22,
+        },
+        BadgeKind::English => BadgePalette {
+            fill_rgb: [72.0, 72.0, 74.0],
+            rim_rgb: [255.0, 255.0, 255.0],
+            glyph_rgb: [255.0, 255.0, 255.0],
+            rim_width_px: 1.6,
+            rim_strength: 0.16,
+        },
+        BadgeKind::Offline => BadgePalette {
+            fill_rgb: [44.0, 44.0, 46.0],
+            rim_rgb: [99.0, 99.0, 102.0],
+            glyph_rgb: [174.0, 174.0, 178.0],
+            rim_width_px: 2.2,
+            rim_strength: 1.0,
+        },
+    }
+}
+
+pub(crate) fn sd_rounded_box(x: f32, y: f32, half_w: f32, half_h: f32, radius: f32) -> f32 {
     let qx = x.abs() - (half_w - radius);
     let qy = y.abs() - (half_h - radius);
     qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - radius
@@ -527,7 +567,7 @@ fn sd_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
     (pax - bax * h).hypot(pay - bay * h)
 }
 
-fn glyph_distance(kind: BadgeKind, x: f32, y: f32) -> f32 {
+pub(crate) fn glyph_distance(kind: BadgeKind, x: f32, y: f32) -> f32 {
     let (segments, half_width): (&[(f32, f32, f32, f32)], f32) = match kind {
         BadgeKind::Vietnamese => (
             &[
@@ -573,7 +613,7 @@ fn glyph_distance(kind: BadgeKind, x: f32, y: f32) -> f32 {
     min_dist - half_width
 }
 
-fn lerp_rgb(base: [f32; 3], overlay: [f32; 3], alpha: f32) -> [f32; 3] {
+pub(crate) fn lerp_rgb(base: [f32; 3], overlay: [f32; 3], alpha: f32) -> [f32; 3] {
     let t = alpha.clamp(0.0, 1.0);
     [
         base[0] + (overlay[0] - base[0]) * t,
@@ -582,7 +622,7 @@ fn lerp_rgb(base: [f32; 3], overlay: [f32; 3], alpha: f32) -> [f32; 3] {
     ]
 }
 
-fn to_u8_channel(v: f32) -> u8 {
+pub(crate) fn to_u8_channel(v: f32) -> u8 {
     v.clamp(0.0, 255.0).round() as u8
 }
 
@@ -599,30 +639,7 @@ pub fn render_badge_icon(kind: BadgeKind, size: i32) -> Icon {
     let mut data = vec![0u8; dim * dim * 4];
     let inv_size = 2.0 / (size as f32);
     let px_unit = inv_size;
-
-    let (fill_rgb, rim_rgb, glyph_rgb, rim_width_px, rim_strength) = match kind {
-        BadgeKind::Vietnamese | BadgeKind::Chinese => (
-            [0.0, 113.0, 227.0],
-            [255.0, 255.0, 255.0],
-            [255.0, 255.0, 255.0],
-            1.6,
-            0.22,
-        ),
-        BadgeKind::English => (
-            [72.0, 72.0, 74.0],
-            [255.0, 255.0, 255.0],
-            [255.0, 255.0, 255.0],
-            1.6,
-            0.16,
-        ),
-        BadgeKind::Offline => (
-            [44.0, 44.0, 46.0],
-            [99.0, 99.0, 102.0],
-            [174.0, 174.0, 178.0],
-            2.2,
-            1.0,
-        ),
-    };
+    let palette = badge_palette(kind);
 
     for py in 0..dim {
         let y = (py as f32 + 0.5) * inv_size - 1.0;
@@ -635,28 +652,28 @@ pub fn render_badge_icon(kind: BadgeKind, size: i32) -> Icon {
                 continue;
             }
 
-            let mut rgb = fill_rgb;
+            let mut rgb = palette.fill_rgb;
             let rim_band = match kind {
                 BadgeKind::Offline => {
-                    let inner_border_sd = badge_sd + rim_width_px * px_unit;
+                    let inner_border_sd = badge_sd + palette.rim_width_px * px_unit;
                     (0.5 + inner_border_sd / px_unit).clamp(0.0, 1.0)
                 }
                 BadgeKind::Vietnamese | BadgeKind::Chinese | BadgeKind::English => {
-                    let edge_factor =
-                        ((badge_sd + rim_width_px * px_unit) / (rim_width_px * px_unit))
-                            .clamp(0.0, 1.0);
+                    let edge_factor = ((badge_sd + palette.rim_width_px * px_unit)
+                        / (palette.rim_width_px * px_unit))
+                        .clamp(0.0, 1.0);
                     let top_bias = if y < 0.0 { 1.0 } else { 0.55 };
-                    edge_factor * rim_strength * top_bias
+                    edge_factor * palette.rim_strength * top_bias
                 }
             };
             if rim_band > 0.0 {
-                rgb = lerp_rgb(rgb, rim_rgb, rim_band);
+                rgb = lerp_rgb(rgb, palette.rim_rgb, rim_band);
             }
 
             let glyph_sd = glyph_distance(kind, x, y);
             let glyph_alpha = (0.5 - glyph_sd / px_unit).clamp(0.0, 1.0);
             if glyph_alpha > 0.0 {
-                rgb = lerp_rgb(rgb, glyph_rgb, glyph_alpha);
+                rgb = lerp_rgb(rgb, palette.glyph_rgb, glyph_alpha);
             }
 
             let offset = (py * dim + px) * 4;
@@ -745,30 +762,119 @@ impl Drop for ShutdownSignal {
     }
 }
 
+struct TrayPollResult {
+    wake: bool,
+    stream_ready: bool,
+    poll_err: bool,
+}
+
+fn compute_poll_timeout(deadline: Option<Instant>, now: Instant) -> Option<Timespec> {
+    deadline.map(|target| {
+        let remaining = target.saturating_duration_since(now);
+        Timespec::try_from(remaining).unwrap_or(Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        })
+    })
+}
+
+fn poll_with_popup(
+    wake_fd: BorrowedFd<'_>,
+    stream_fd: Option<BorrowedFd<'_>>,
+    deadline: Option<Instant>,
+    popup: &mut Option<CaretModePopup>,
+) -> TrayPollResult {
+    let mut wayland_guard = None;
+    if let Some(p) = popup.as_mut() {
+        p.reconcile_timeout(Instant::now());
+        match p.prepare_read() {
+            Some(guard) => wayland_guard = Some(guard),
+            None => {
+                eprintln!("wayland-vinput tray: disabling mode popup after Wayland error");
+                *popup = None;
+            }
+        }
+    }
+
+    let effective_deadline = match (
+        deadline,
+        popup.as_ref().and_then(CaretModePopup::hide_deadline),
+    ) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    let timeout = compute_poll_timeout(effective_deadline, Instant::now());
+
+    let socket_flags = PollFlags::IN | PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL;
+    let wl_dead_flags = PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL;
+
+    let (wake, stream_ready, wl_revents, poll_err) = {
+        let mut fds = Vec::with_capacity(3);
+        fds.push(PollFd::from_borrowed_fd(wake_fd, PollFlags::IN));
+        let stream_idx = stream_fd.map(|fd| {
+            let idx = fds.len();
+            fds.push(PollFd::from_borrowed_fd(fd, PollFlags::IN));
+            idx
+        });
+        let wl_idx = wayland_guard.as_ref().map(|guard| {
+            let idx = fds.len();
+            fds.push(PollFd::from_borrowed_fd(
+                guard.connection_fd(),
+                PollFlags::IN,
+            ));
+            idx
+        });
+
+        match poll(&mut fds, timeout.as_ref()) {
+            Ok(_) => {
+                let wake = fds[0].revents().contains(PollFlags::IN);
+                let stream_ready =
+                    stream_idx.is_some_and(|i| fds[i].revents().intersects(socket_flags));
+                let wl_revents = wl_idx.map_or(PollFlags::empty(), |i| fds[i].revents());
+                (wake, stream_ready, wl_revents, false)
+            }
+            Err(Errno::INTR) => (false, false, PollFlags::empty(), false),
+            Err(_) => (false, false, PollFlags::empty(), true),
+        }
+    };
+
+    if let Some(guard) = wayland_guard {
+        if wl_revents.intersects(wl_dead_flags) {
+            drop(guard);
+            eprintln!("wayland-vinput tray: disabling mode popup after Wayland hangup");
+            *popup = None;
+        } else if let Some(p) = popup.as_mut()
+            && !p.finish_read(guard, wl_revents.contains(PollFlags::IN))
+        {
+            eprintln!("wayland-vinput tray: disabling mode popup after Wayland read failure");
+            *popup = None;
+        }
+    }
+
+    if let Some(p) = popup.as_mut() {
+        p.reconcile_timeout(Instant::now());
+    }
+
+    TrayPollResult {
+        wake,
+        stream_ready,
+        poll_err,
+    }
+}
+
 fn wait_for_reconnect_or_wake(
     wake_fd: BorrowedFd<'_>,
     delay: Duration,
     should_stop: &dyn Fn() -> bool,
+    popup: &mut Option<CaretModePopup>,
 ) {
     let deadline = Instant::now() + delay;
-    while !should_stop() {
-        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+    while !should_stop() && Instant::now() < deadline {
+        let outcome = poll_with_popup(wake_fd, None, Some(deadline), popup);
+        if outcome.wake || outcome.poll_err {
             break;
-        };
-        let timeout = Timespec::try_from(remaining).unwrap_or(Timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        });
-        let mut fds = [PollFd::from_borrowed_fd(wake_fd, PollFlags::IN)];
-        match poll(&mut fds, Some(&timeout)) {
-            Ok(0) => break,
-            Ok(_) => {
-                if fds[0].revents().contains(PollFlags::IN) {
-                    break;
-                }
-            }
-            Err(Errno::INTR) => continue,
-            Err(_) => break,
         }
     }
 }
@@ -778,11 +884,11 @@ fn stream_ipc_events(
     wake_fd: BorrowedFd<'_>,
     should_stop: &dyn Fn() -> bool,
     was_online: &mut bool,
-    on_update: &mut impl FnMut(Option<IpcStateEvent>),
+    popup: &mut Option<CaretModePopup>,
+    on_update: &mut impl FnMut(Option<IpcStateEvent>, &mut Option<CaretModePopup>),
 ) {
     let mut read_buf = Vec::with_capacity(512);
     let mut chunk = [0u8; 2048];
-    let socket_flags = PollFlags::IN | PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL;
 
     loop {
         if should_stop() {
@@ -806,7 +912,7 @@ fn stream_ipc_events(
                                 match serde_json::from_str::<IpcStateEvent>(trimmed) {
                                     Ok(event) => {
                                         *was_online = true;
-                                        on_update(Some(event));
+                                        on_update(Some(event), popup);
                                     }
                                     Err(err) => {
                                         eprintln!(
@@ -835,31 +941,25 @@ fn stream_ipc_events(
             return;
         }
 
-        let mut fds = [
-            PollFd::from_borrowed_fd(wake_fd, PollFlags::IN),
-            PollFd::from_borrowed_fd(stream.as_fd(), PollFlags::IN),
-        ];
-        match poll(&mut fds, None) {
-            Ok(_) => {
-                if fds[0].revents().contains(PollFlags::IN) || should_stop() {
-                    return;
-                }
-                if !fds[1].revents().intersects(socket_flags) {
-                    continue;
-                }
+        loop {
+            let outcome = poll_with_popup(wake_fd, Some(stream.as_fd()), None, popup);
+            if outcome.wake || should_stop() || outcome.poll_err {
+                return;
             }
-            Err(Errno::INTR) => continue,
-            Err(_) => return,
+            if outcome.stream_ready {
+                break;
+            }
         }
     }
 }
 
-pub fn watch_ipc_until_stopped(
+fn watch_ipc_with_popup(
     socket_path: &Path,
     wake_fd: BorrowedFd<'_>,
     reconnect_delay: Duration,
     should_stop: &dyn Fn() -> bool,
-    mut on_update: impl FnMut(Option<IpcStateEvent>),
+    popup: &mut Option<CaretModePopup>,
+    mut on_update: impl FnMut(Option<IpcStateEvent>, &mut Option<CaretModePopup>),
 ) {
     let mut was_online = false;
     while !should_stop() {
@@ -873,18 +973,19 @@ pub fn watch_ipc_until_stopped(
                         wake_fd,
                         should_stop,
                         &mut was_online,
+                        popup,
                         &mut on_update,
                     );
                 }
                 if was_online && !should_stop() {
                     was_online = false;
-                    on_update(None);
+                    on_update(None, popup);
                 }
             }
             Err(_) => {
                 if was_online && !should_stop() {
                     was_online = false;
-                    on_update(None);
+                    on_update(None, popup);
                 }
             }
         }
@@ -892,8 +993,26 @@ pub fn watch_ipc_until_stopped(
         if should_stop() {
             break;
         }
-        wait_for_reconnect_or_wake(wake_fd, reconnect_delay, should_stop);
+        wait_for_reconnect_or_wake(wake_fd, reconnect_delay, should_stop, popup);
     }
+}
+
+pub fn watch_ipc_until_stopped(
+    socket_path: &Path,
+    wake_fd: BorrowedFd<'_>,
+    reconnect_delay: Duration,
+    should_stop: &dyn Fn() -> bool,
+    mut on_update: impl FnMut(Option<IpcStateEvent>),
+) {
+    let mut no_popup = None;
+    watch_ipc_with_popup(
+        socket_path,
+        wake_fd,
+        reconnect_delay,
+        should_stop,
+        &mut no_popup,
+        |event, _| on_update(event),
+    );
 }
 
 pub fn run_tray(socket_path: Option<&Path>) -> io::Result<()> {
@@ -909,15 +1028,45 @@ pub fn run_tray(socket_path: Option<&Path>) -> io::Result<()> {
         .spawn()
         .map_err(|err| io::Error::other(format!("failed to start StatusNotifierItem tray: {err}")))?;
 
+    let mut popup = match CaretModePopup::connect() {
+        Ok(popup) => popup,
+        Err(err) => {
+            eprintln!("wayland-vinput tray: mode indicator popup disabled: {err}");
+            None
+        }
+    };
+    let mut prev_raw: Option<IpcStateEvent> = None;
     let mut last_state: Option<IpcStateEvent> = None;
     let should_stop = || signal.is_stopped() || handle.is_closed();
 
-    watch_ipc_until_stopped(
+    watch_ipc_with_popup(
         &resolved_socket,
         signal.as_fd(),
         RECONNECT_DELAY,
         &should_stop,
-        |mut next_state| {
+        &mut popup,
+        |next_raw, popup| {
+            if let Some(p) = popup.as_mut() {
+                match next_raw.as_ref() {
+                    Some(event) => {
+                        if event.candidate.is_some() {
+                            p.hide();
+                        } else if let Some(badge) = should_show_mode_popup(prev_raw.as_ref(), event)
+                        {
+                            p.show(badge, Instant::now());
+                        } else if prev_raw
+                            .as_ref()
+                            .is_some_and(|prev| prev.window_id != event.window_id)
+                        {
+                            p.hide();
+                        }
+                    }
+                    None => p.hide(),
+                }
+            }
+            prev_raw = next_raw.clone();
+
+            let mut next_state = next_raw;
             if let Some(ev) = next_state.as_mut() {
                 ev.candidate = None;
             }

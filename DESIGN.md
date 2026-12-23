@@ -97,6 +97,13 @@ Depth rules:
 - Candidate strip renders up to 9 flat clickable `6px` buttons (`.vinput-cand-item`) holding monospace index (`11px`, weight `700`) and candidate text (`15px`, weight `400`, `use_markup=False`). The selected item uses `--vinput-accent-solid` (`#0071e3`) with `#ffffff` ink at weight `600`.
 - Syncs theme live from `gui.json` via `Gio.FileMonitor` and `Adw.StyleManager`, and hides (`set_visible(False)`) whenever no candidate state is active.
 
+### Caret-anchored mode indicator pill (`src/caret_popup.rs`)
+
+- Rendered by `wayland-vinput tray` for `1.1s` whenever the active language changes on the focused window, hiding immediately on window switch or when a candidate popup opens.
+- Sized at `46x26` logical px (`8px` corner radius) and rasterized at `2x` HiDPI (`92x52` physical px) into pre-allocated premultiplied `ARGB8888` `wl_shm` buffers with an empty Wayland input region (100% click-through).
+- Uses solid `#0071E3` fill for `VI` and `ZH`, solid `#48484A` Graphite fill for `EN`, a subtle `1px` inner highlight rim, and centered white SDF vector glyphs shared with the tray badge.
+- Anchors beside the live text cursor via `zwp_input_method_v2::get_input_popup_surface` (with no keyboard grab) whenever a `text-input-v3` surface is active, and falls back to a bottom-center `zwlr_layer_shell_v1` overlay (`Layer::Overlay`, `KeyboardInteractivity::None`, `48px` bottom margin, exclusive zone `0`) in terminals or XWayland apps.
+
 ### App icon
 
 `packaging/wayland-vinput.svg` uses a flat solid `#0071E3` squircle (`rx="28"`), a subtle inner `#FFFFFF` stroke at `0.18` opacity, and a centered white `VI` wordmark with no gradient definitions.

@@ -1,3 +1,4 @@
+pub mod caret_popup;
 pub mod cli;
 pub mod config;
 pub mod context;

@@ -7,6 +7,7 @@ import copy
 from dataclasses import dataclass
 from pathlib import Path
 import sys
+import threading
 
 GUI_DIR = Path(__file__).resolve().parent
 if str(GUI_DIR) not in sys.path:
@@ -489,6 +490,9 @@ class VinputWindow(Adw.ApplicationWindow):
         self._capture_timeout_source_id: int | None = None
         self._restart_refresh_source_id: int | None = None
         self._restart_cancellable: Gio.Cancellable | None = None
+        self._candidates_sync_lock = threading.Lock()
+        self._pending_candidates_engines: list[str] | None = None
+        self._candidates_sync_running: bool = False
 
         self._current_page_id: str | None = None
         self._active_profile_tab: str = "auto-en"
@@ -535,6 +539,8 @@ class VinputWindow(Adw.ApplicationWindow):
         ui_common.sync_theme_class(self, self._style_manager, is_dark)
 
     def _on_style_dark_changed(self, _manager: Adw.StyleManager, _pspec: object) -> None:
+        if self._destroyed:
+            return
         self._sync_theme_class()
 
     def _sync_theme_segmented(self) -> None:
@@ -1718,6 +1724,9 @@ class VinputWindow(Adw.ApplicationWindow):
     def _cleanup_ipc(self) -> None:
         self._cancel_capture_timeout()
         self._cancel_restart_tasks()
+        if self._dark_handler_id is not None:
+            self._style_manager.disconnect(self._dark_handler_id)
+            self._dark_handler_id = None
         self._capture_lease.release()
         self._recorder.cancel()
         self._remove_watch()
@@ -1725,14 +1734,17 @@ class VinputWindow(Adw.ApplicationWindow):
         self._watcher.close()
 
     def _on_close_request(self, _window: Gtk.Window) -> bool:
+        self._destroyed = True
         self._cleanup_ipc()
         return False
 
+    def destroy(self) -> None:
+        self._destroyed = True
+        self._cleanup_ipc()
+        super().destroy()
+
     def _on_destroy(self, _window: Gtk.Window) -> None:
         self._destroyed = True
-        if self._dark_handler_id is not None:
-            self._style_manager.disconnect(self._dark_handler_id)
-            self._dark_handler_id = None
         self._cleanup_ipc()
 
     def _persist_and_reload(
@@ -1836,6 +1848,7 @@ class VinputWindow(Adw.ApplicationWindow):
             self._sync_config_controls()
             self._update_live_mode_ui()
             self._refresh_hotkey_ui()
+            self._sync_candidates_service_async(next_engines)
             self._show_toast(
                 f"{display_name} {state_label} (saved; daemon offline)"
             )
@@ -1853,7 +1866,38 @@ class VinputWindow(Adw.ApplicationWindow):
 
         self._apply_ipc_event(reply)
         self._refresh_hotkey_ui()
+        self._sync_candidates_service_async(list(self.config.enabled_engines))
         self._show_toast(f"{display_name} {state_label}")
+
+    def _sync_candidates_service_async(self, enabled_engines: list[str]) -> None:
+        snapshot = list(enabled_engines)
+        with self._candidates_sync_lock:
+            self._pending_candidates_engines = snapshot
+            if self._candidates_sync_running:
+                return
+            self._candidates_sync_running = True
+
+        def worker() -> None:
+            try:
+                while True:
+                    with self._candidates_sync_lock:
+                        target = self._pending_candidates_engines
+                        self._pending_candidates_engines = None
+                        if target is None:
+                            self._candidates_sync_running = False
+                            return
+                    config_store.sync_candidates_service(target)
+                    if not self._destroyed:
+                        GLib.idle_add(self._refresh_diagnostics)
+            finally:
+                with self._candidates_sync_lock:
+                    self._candidates_sync_running = False
+
+        try:
+            threading.Thread(target=worker, daemon=False).start()
+        except RuntimeError:
+            with self._candidates_sync_lock:
+                self._candidates_sync_running = False
 
     def _on_reload_clicked(self, _btn: Gtk.Button) -> None:
         if self._recorder.active or self._capture_lease.is_active:
@@ -2214,6 +2258,8 @@ class VinputWindow(Adw.ApplicationWindow):
         self.sim_output_view.get_buffer().set_text(output.rstrip("\n"))
 
     def _refresh_diagnostics(self, show_toast: bool = False) -> None:
+        if self._destroyed:
+            return
         diag = config_store.collect_diagnostics(self.socket_path, self.config_path)
         self._last_diagnostics = diag
 

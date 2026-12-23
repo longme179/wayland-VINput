@@ -67,6 +67,7 @@ ENGINE_SPECS: tuple[tuple[str, str, str, str], ...] = (
 )
 VALID_ENGINES: tuple[str, ...] = tuple(spec[0] for spec in ENGINE_SPECS)
 DEFAULT_ENABLED_ENGINES: tuple[str, ...] = ("vi-telex",)
+CANDIDATE_ENGINES: frozenset[str] = frozenset({"zh-pinyin"})
 _ENGINE_SPEC_BY_ID: dict[str, tuple[str, str, str, str]] = {
     spec[0]: spec for spec in ENGINE_SPECS
 }
@@ -211,6 +212,10 @@ def engine_display_name(engine_id: str | None) -> str:
     if spec is not None:
         return spec[2]
     return engine_id
+
+
+def needs_candidate_ui(enabled_engines: list[str]) -> bool:
+    return any(engine_id in CANDIDATE_ENGINES for engine_id in enabled_engines)
 
 
 def _parse_toggle_hotkey(raw: str) -> tuple[tuple[str, ...], _HotkeyKeyDef | None]:
@@ -689,6 +694,35 @@ def _query_systemd_unit(unit: str) -> dict:
             info["pid"] = pid_val
             info["rss_kb"] = _read_proc_rss_kb(pid_val)
     return info
+
+
+def sync_candidates_service(enabled_engines: list[str]) -> bool:
+    want_active = needs_candidate_ui(enabled_engines)
+    try:
+        cat_proc = subprocess.run(
+            ["systemctl", "--user", "cat", CANDIDATES_UNIT],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if cat_proc.returncode != 0:
+        return False
+
+    action = "enable" if want_active else "disable"
+    try:
+        proc = subprocess.run(
+            ["systemctl", "--user", action, "--now", CANDIDATES_UNIT],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return proc.returncode == 0
 
 
 def format_rss_kb(rss_kb: int | None) -> str:

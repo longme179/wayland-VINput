@@ -13,9 +13,13 @@ use std::time::{Duration, Instant};
 use ksni::menu::{MenuItem, RadioGroup};
 use ksni::{Category, Tray};
 use rustix::event::{EventfdFlags, eventfd};
+use wayland_vinput::caret_popup::{
+    CaretModePopup, PILL_BUFFER_HEIGHT, PILL_BUFFER_WIDTH, render_pill_argb8888,
+    should_show_mode_popup,
+};
 use wayland_vinput::cli::{Command, launch_gui, parse_args, resolve_gui_script};
 use wayland_vinput::config::BrowserSafeStrategy;
-use wayland_vinput::engines::{ENGINE_VI_TELEX, ENGINE_ZH_PINYIN};
+use wayland_vinput::engines::{CandidateState, ENGINE_VI_TELEX, ENGINE_ZH_PINYIN};
 use wayland_vinput::ipc::{IpcCommand, IpcServer, IpcStateEvent};
 use wayland_vinput::tray::{BadgeKind, TrayState, render_badge_icon, watch_ipc_until_stopped};
 use wayland_vinput::types::AppProfile;
@@ -915,4 +919,139 @@ fn tray_multi_engine_metadata_badge_and_radio_menu_dispatch() {
     stop.store(true, Ordering::Relaxed);
     server_thread.join().expect("server thread");
     let _ = fs::remove_file(&sock_path);
+}
+
+#[test]
+fn should_show_mode_popup_filters_startup_window_switches_and_candidates() {
+    let vi_win1 = IpcStateEvent {
+        enabled: true,
+        mode: "telex".to_string(),
+        profile: AppProfile::StandardVi,
+        app_id: "helium".to_string(),
+        window_id: Some(1),
+        restore_double_tone_undo: false,
+        browser_safe_strategy: BrowserSafeStrategy::SpaceBackspace,
+        toggle_hotkey: "ctrl+shift".to_string(),
+        active_engine: Some(ENGINE_VI_TELEX.to_string()),
+        enabled_engines: vec![ENGINE_VI_TELEX.to_string(), ENGINE_ZH_PINYIN.to_string()],
+        candidate: None,
+    };
+
+    let mut zh_win1 = vi_win1.clone();
+    zh_win1.mode = ENGINE_ZH_PINYIN.to_string();
+    zh_win1.active_engine = Some(ENGINE_ZH_PINYIN.to_string());
+
+    let mut en_win1 = vi_win1.clone();
+    en_win1.enabled = false;
+    en_win1.active_engine = None;
+
+    let mut en_win2 = en_win1.clone();
+    en_win2.window_id = Some(2);
+    en_win2.app_id = "kitty".to_string();
+
+    let mut zh_with_candidate = zh_win1.clone();
+    zh_with_candidate.candidate = Some(CandidateState {
+        engine_id: ENGINE_ZH_PINYIN.to_string(),
+        preedit: "ni".to_string(),
+        candidates: vec!["你".to_string()],
+        selected: 0,
+        page: 0,
+        total_pages: 1,
+    });
+
+    assert_eq!(should_show_mode_popup(None, &vi_win1), None);
+    assert_eq!(should_show_mode_popup(Some(&vi_win1), &en_win2), None);
+    assert_eq!(should_show_mode_popup(Some(&vi_win1), &vi_win1), None);
+    assert_eq!(
+        should_show_mode_popup(Some(&vi_win1), &zh_win1),
+        Some(BadgeKind::Chinese)
+    );
+    assert_eq!(
+        should_show_mode_popup(Some(&zh_win1), &en_win1),
+        Some(BadgeKind::English)
+    );
+    assert_eq!(
+        should_show_mode_popup(Some(&en_win1), &vi_win1),
+        Some(BadgeKind::Vietnamese)
+    );
+    assert_eq!(
+        should_show_mode_popup(Some(&vi_win1), &zh_with_candidate),
+        None
+    );
+
+    let mut vi_global = vi_win1.clone();
+    vi_global.window_id = None;
+    let mut en_global = en_win1.clone();
+    en_global.window_id = None;
+    assert_eq!(
+        should_show_mode_popup(Some(&en_global), &vi_global),
+        Some(BadgeKind::Vietnamese)
+    );
+}
+
+#[test]
+fn render_pill_argb8888_produces_premultiplied_bgra_pills_with_distinct_glyphs() {
+    assert!(render_pill_argb8888(BadgeKind::Vietnamese, 0, 52).is_empty());
+    assert!(render_pill_argb8888(BadgeKind::Vietnamese, 92, 0).is_empty());
+    assert!(render_pill_argb8888(BadgeKind::Vietnamese, -4, 52).is_empty());
+
+    let w = PILL_BUFFER_WIDTH as usize;
+    let h = PILL_BUFFER_HEIGHT as usize;
+    let expected_len = w * h * 4;
+
+    let vi = render_pill_argb8888(BadgeKind::Vietnamese, PILL_BUFFER_WIDTH, PILL_BUFFER_HEIGHT);
+    let zh = render_pill_argb8888(BadgeKind::Chinese, PILL_BUFFER_WIDTH, PILL_BUFFER_HEIGHT);
+    let en = render_pill_argb8888(BadgeKind::English, PILL_BUFFER_WIDTH, PILL_BUFFER_HEIGHT);
+
+    let pixel_at = |buf: &[u8], x: usize, y: usize| -> u32 {
+        let offset = (y * w + x) * 4;
+        u32::from_ne_bytes([
+            buf[offset],
+            buf[offset + 1],
+            buf[offset + 2],
+            buf[offset + 3],
+        ])
+    };
+
+    for buf in [&vi, &zh, &en] {
+        assert_eq!(buf.len(), expected_len);
+        for (cx, cy) in [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)] {
+            assert_eq!(pixel_at(buf, cx, cy), 0);
+        }
+        for chunk in buf.chunks_exact(4) {
+            let px = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            let a = (px >> 24) & 0xFF;
+            let r = (px >> 16) & 0xFF;
+            let g = (px >> 8) & 0xFF;
+            let b = px & 0xFF;
+            assert!(r <= a && g <= a && b <= a);
+        }
+        let has_bright_glyph = buf.chunks_exact(4).any(|chunk| {
+            let px = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            let a = (px >> 24) & 0xFF;
+            let r = (px >> 16) & 0xFF;
+            let g = (px >> 8) & 0xFF;
+            let b = px & 0xFF;
+            a == 0xFF && r >= 250 && g >= 250 && b >= 250
+        });
+        assert!(has_bright_glyph);
+    }
+
+    assert_eq!(pixel_at(&vi, 14, h / 2), 0xFF00_71E3);
+    assert_eq!(pixel_at(&zh, 14, h / 2), 0xFF00_71E3);
+    assert_eq!(pixel_at(&en, 14, h / 2), 0xFF48_484A);
+
+    assert_ne!(vi, zh);
+    assert_ne!(vi, en);
+    assert_ne!(zh, en);
+}
+
+#[test]
+fn caret_mode_popup_connect_returns_ok_none_without_wayland_display() {
+    let _guard = ENV_MUTEX.lock().expect("env mutex");
+    let _restore_display = EnvRestore::set("WAYLAND_DISPLAY", None);
+    let _restore_socket = EnvRestore::set("WAYLAND_SOCKET", None);
+
+    let popup = CaretModePopup::connect().expect("headless connect must not error");
+    assert!(popup.is_none());
 }
