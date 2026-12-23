@@ -1,8 +1,10 @@
 use std::collections::{BTreeMap, HashMap};
 use std::env;
+use std::ffi::OsString;
 use std::fmt;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Write};
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -32,6 +34,7 @@ const DEFAULT_AUTO_EN_APPS: &[&str] = &[
     "steam",
     "steam_app_*",
     "gamescope",
+    "io.github.longme179.WaylandVinput",
 ];
 
 const DEFAULT_BROWSER_SAFE_APPS: &[&str] = &[
@@ -247,7 +250,58 @@ pub fn serialize_config(cfg: &DaemonConfig) -> Result<String, ConfigError> {
     toml::to_string_pretty(&dto).map_err(ConfigError::Serialize)
 }
 
-pub fn save_config_atomic(path: &Path, cfg: &DaemonConfig) -> Result<(), ConfigError> {
+struct ConfigFileLock {
+    file: File,
+}
+
+impl ConfigFileLock {
+    fn acquire(path: &Path) -> Result<Self, ConfigError> {
+        let file_name = path.file_name().ok_or_else(|| {
+            ConfigError::Io(io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("invalid config file path: {}", path.display()),
+            ))
+        })?;
+        let parent = match path.parent() {
+            Some(dir) if !dir.as_os_str().is_empty() => {
+                fs::create_dir_all(dir).map_err(ConfigError::Io)?;
+                dir
+            }
+            _ => Path::new("."),
+        };
+        let mut lock_name = OsString::from(".");
+        lock_name.push(file_name);
+        lock_name.push(".lock");
+        let lock_path = parent.join(lock_name);
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(ConfigError::Io)?;
+        loop {
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+            if rc == 0 {
+                return Ok(Self { file });
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() != ErrorKind::Interrupted {
+                return Err(ConfigError::Io(err));
+            }
+        }
+    }
+}
+
+impl Drop for ConfigFileLock {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+fn save_config_atomic_unlocked(path: &Path, cfg: &DaemonConfig) -> Result<(), ConfigError> {
     let serialized = serialize_config(cfg)?;
     let file_name = path.file_name().ok_or_else(|| {
         ConfigError::Io(io::Error::new(
@@ -288,6 +342,30 @@ pub fn save_config_atomic(path: &Path, cfg: &DaemonConfig) -> Result<(), ConfigE
     }
 
     Ok(())
+}
+
+pub fn save_config_atomic(path: &Path, cfg: &DaemonConfig) -> Result<(), ConfigError> {
+    let _lock = ConfigFileLock::acquire(path)?;
+    save_config_atomic_unlocked(path, cfg)
+}
+
+pub fn update_config_atomic<F>(
+    path: &Path,
+    fallback: &DaemonConfig,
+    mutate: F,
+) -> Result<DaemonConfig, ConfigError>
+where
+    F: FnOnce(&mut DaemonConfig),
+{
+    let _lock = ConfigFileLock::acquire(path)?;
+    let mut cfg = match fs::read_to_string(path) {
+        Ok(raw) => parse_config_str(&raw).unwrap_or_else(|_| fallback.clone()),
+        Err(err) if err.kind() == ErrorKind::NotFound => fallback.clone(),
+        Err(err) => return Err(ConfigError::Io(err)),
+    };
+    mutate(&mut cfg);
+    save_config_atomic_unlocked(path, &cfg)?;
+    Ok(cfg)
 }
 
 pub fn parse_config_str(raw: &str) -> Result<DaemonConfig, ConfigError> {

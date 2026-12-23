@@ -6,7 +6,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use wayland_vinput::cli::{Command, exec_candidate_ui, launch_gui, parse_args, usage};
-use wayland_vinput::engine::{BackspaceOutcome, MacroTable, TelexEngine, TextDiff};
+use wayland_vinput::config::load_config;
+use wayland_vinput::engine::{BackspaceOutcome, TelexEngine, TextDiff};
+use wayland_vinput::engines::zh_pinyin::ZhPinyinEngine;
+use wayland_vinput::engines::{
+    CandidateState, ENGINE_VI_TELEX, ENGINE_ZH_PINYIN, EngineAction, EngineKey, EngineRegistry,
+    InputEngine,
+};
 use wayland_vinput::injector::keymap::build_xkb_keymap;
 use wayland_vinput::injector::virtual_kb::VirtualKeyboard;
 use wayland_vinput::ipc::{
@@ -207,10 +213,7 @@ fn run(cmd: Command) -> Result<(), String> {
             }
             Ok(())
         }
-        Command::Simulate { keystrokes } => {
-            run_simulate(&keystrokes);
-            Ok(())
-        }
+        Command::Simulate { keystrokes, engine } => run_simulate(&keystrokes, &engine),
     }
 }
 
@@ -221,8 +224,28 @@ fn apply_diff(screen: &mut String, diff: &TextDiff) {
     screen.push_str(&diff.text);
 }
 
-fn run_simulate(keystrokes: &str) {
-    let mut engine = TelexEngine::new(MacroTable::new());
+fn run_simulate(keystrokes: &str, engine_id: &str) -> Result<(), String> {
+    let cfg = load_config(None).unwrap_or_default();
+    match engine_id {
+        ENGINE_VI_TELEX => {
+            run_simulate_telex(
+                keystrokes,
+                TelexEngine::with_options(cfg.macro_table(), cfg.restore_double_tone_undo),
+            );
+            Ok(())
+        }
+        ENGINE_ZH_PINYIN => {
+            run_simulate_zh_pinyin(keystrokes);
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown input engine '{other}' (available: {})",
+            EngineRegistry::known_ids().join(", ")
+        )),
+    }
+}
+
+fn run_simulate_telex(keystrokes: &str, mut engine: TelexEngine) {
     let mut screen = String::new();
     let mut rest = keystrokes;
 
@@ -251,6 +274,131 @@ fn run_simulate(keystrokes: &str) {
             "key={:?} bs={} text={:?} -> {:?}",
             ch, diff.backspaces, diff.text, screen
         );
+    }
+
+    println!("final: {screen}");
+}
+
+fn next_sim_token(rest: &str) -> (EngineKey, String, Option<char>, &str) {
+    const NAMED_TOKENS: [(&str, EngineKey, Option<char>); 10] = [
+        ("<BS>", EngineKey::Backspace, None),
+        ("<ESC>", EngineKey::Escape, None),
+        ("<ENTER>", EngineKey::Enter { shift: false }, Some('\n')),
+        ("<TAB>", EngineKey::Tab { shift: false }, Some('\t')),
+        ("<PGUP>", EngineKey::PageUp, None),
+        ("<PGDN>", EngineKey::PageDown, None),
+        ("<UP>", EngineKey::Up, None),
+        ("<DOWN>", EngineKey::Down, None),
+        ("<LEFT>", EngineKey::Left, None),
+        ("<RIGHT>", EngineKey::Right, None),
+    ];
+    for (prefix, key, passthrough) in NAMED_TOKENS {
+        if let Some(after) = rest.strip_prefix(prefix) {
+            return (key, prefix.to_string(), passthrough, after);
+        }
+    }
+
+    let mut chars = rest.chars();
+    let ch = chars.next().expect("non-empty slice");
+    let after = chars.as_str();
+    match ch {
+        '\x08' => (EngineKey::Backspace, "<BS>".to_string(), None, after),
+        '\x1b' => (EngineKey::Escape, "<ESC>".to_string(), None, after),
+        '\n' | '\r' => (
+            EngineKey::Enter { shift: false },
+            "<ENTER>".to_string(),
+            Some('\n'),
+            after,
+        ),
+        '\t' => (
+            EngineKey::Tab { shift: false },
+            "<TAB>".to_string(),
+            Some('\t'),
+            after,
+        ),
+        ' ' => (EngineKey::Space, format!("{ch:?}"), Some(' '), after),
+        other => (EngineKey::Char(other), format!("{other:?}"), Some(other), after),
+    }
+}
+
+fn format_candidates_summary(state: &CandidateState) -> String {
+    let items: Vec<String> = state
+        .candidates
+        .iter()
+        .enumerate()
+        .map(|(idx, cand)| {
+            if idx == state.selected {
+                format!("[{}:{}]", idx + 1, cand)
+            } else {
+                format!("{}:{}", idx + 1, cand)
+            }
+        })
+        .collect();
+    if state.total_pages > 0 {
+        format!(
+            "preedit={:?} page={}/{} ({})",
+            state.preedit,
+            state.page + 1,
+            state.total_pages,
+            items.join(" ")
+        )
+    } else {
+        format!("preedit={:?} (no candidates)", state.preedit)
+    }
+}
+
+fn run_simulate_zh_pinyin(keystrokes: &str) {
+    let mut engine = ZhPinyinEngine::new();
+    let mut screen = String::new();
+    let mut rest = keystrokes;
+
+    while !rest.is_empty() {
+        let (key, label, passthrough_ch, after) = next_sim_token(rest);
+        rest = after;
+
+        let action = engine.handle_key(key);
+        let mut action_desc = String::new();
+        match action {
+            EngineAction::CommitUnicode(text) => {
+                screen.push_str(&text);
+                action_desc = format!("commit={text:?}");
+            }
+            EngineAction::EmitDiff(diff) => {
+                apply_diff(&mut screen, &diff);
+                action_desc = format!("bs={} text={:?}", diff.backspaces, diff.text);
+            }
+            EngineAction::EmitDiffAndKeyTap { diff, .. } => {
+                apply_diff(&mut screen, &diff);
+                action_desc = format!("bs={} text={:?}", diff.backspaces, diff.text);
+            }
+            EngineAction::PassThrough => {
+                if key == EngineKey::Backspace {
+                    screen.pop();
+                } else if let Some(ch) = passthrough_ch {
+                    screen.push(ch);
+                }
+                action_desc = "pass".to_string();
+            }
+            EngineAction::Swallow => {}
+        }
+
+        match engine.candidate_state() {
+            Some(cand) => {
+                let summary = format_candidates_summary(&cand);
+                if action_desc.is_empty() {
+                    println!("key={label} {summary} -> {screen:?}");
+                } else {
+                    println!("key={label} {action_desc} {summary} -> {screen:?}");
+                }
+            }
+            None => {
+                if action_desc.is_empty() {
+                    println!("key={label} cleared -> {screen:?}");
+                } else {
+                    println!("key={label} {action_desc} -> {screen:?}");
+                }
+            }
+        }
     }
 
     println!("final: {screen}");

@@ -324,6 +324,10 @@ class CandidateWindow(Gtk.Window):
             return
 
         self.badge_label.set_label(payload["badge"])
+        if payload["engine_id"] == "zh-pinyin":
+            self.badge_label.add_css_class("badge-zh")
+        else:
+            self.badge_label.remove_css_class("badge-zh")
         self.preedit_label.set_label(payload["preedit"])
 
         page_text = payload["page_label"]
@@ -547,6 +551,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
+    ui_common.init_adwaita_cleanly()
     app = CandidateApplication(
         socket_path=args.socket,
         config_path=args.config,

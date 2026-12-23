@@ -11,7 +11,7 @@ Every new engine must preserve five invariants.
 1. **Frozen Vietnamese core.** Do not edit `src/engines/vi_telex/*`, `src/injector/keymap.rs`, or `src/injector/virtual_kb.rs`.
 2. **Dual Wayland delivery.** Vietnamese Telex exclusively uses the static 8-level XKB `VirtualKeyboard`. Engines emitting arbitrary Unicode scripts (Hanzi, Kana, Hangul, Cyrillic, symbols) return `EngineAction::CommitUnicode(String)`. `DeliveryDispatcher` connects a separate `UnicodeVirtualKeyboard` lazily on the first Unicode commit and marks `vi_keymap_synced = false` so returning to Vietnamese re-syncs the static keymap once.
 3. **Lazy dictionaries (`OnceLock`).** Load dictionaries or frequency tables inside `std::sync::OnceLock` on first keystroke of that engine. Default `enabled_engines = ["vi-telex"]` must allocate zero bytes for disabled languages.
-4. **Zero candidate IPC for non-candidate engines.** Set `uses_candidates: false` for direct-rewrite engines. `wayland-vinput daemon` stays single-threaded pure Rust with no GUI libraries, and `wayland-vinput candidate-ui` renders candidate popups in a separate layer-shell process over Unix socket JSONL.
+4. **Zero candidate IPC for non-candidate engines.** Set `uses_candidates: false` for direct-rewrite engines. `wayland-vinput daemon` stays single-threaded pure Rust with no GUI libraries, and `wayland-vinput tray` (`wayland-vinput-tray.service`) renders candidate popups natively through `src/overlay/` over Unix socket JSONL with no separate candidate service required (`wayland-vinput candidate-ui` remains an optional standalone GTK4 fallback).
 5. **Opt-in default.** Keep `DaemonConfig::default().enabled_engines` equal to `vec!["vi-telex".to_string()]`. Single-engine users keep binary `VI <-> EN` toggling, while multi-engine users cycle `EN -> engine[0] -> engine[1] -> ... -> EN`.
 
 ## File Boundary Map
@@ -31,7 +31,7 @@ Every new engine must preserve five invariants.
 | 1 | `src/engines/<lang_id>/mod.rs` | Implement `DESCRIPTOR: EngineDescriptor` and `impl InputEngine for <YourEngine>`. |
 | 2 | `src/engines/mod.rs` | Export `pub mod <lang_id>;`, add a factory fn, and add one entry to `REGISTERED_ENGINES` (`KNOWN_DESCRIPTORS` and `KNOWN_IDS` derive automatically at compile time). |
 | 3 | `data/<lang_id>.txt` (optional) | Embed compact dictionary via `include_str!` and parse lazily inside `OnceLock`. |
-| 4 | `src/tray.rs` (optional) | Add a vector glyph arm in `BadgeKind` if you want a dedicated 2-letter tray badge (tray menus and tooltips already read `EngineRegistry::descriptor_for(id)` automatically). |
+| 4 | `src/tray.rs` and `src/overlay/render.rs` (optional) | Add a vector glyph arm in `BadgeKind` (and an optional semantic badge color in `src/overlay/render.rs`) if you want a dedicated 2-letter tray and overlay badge (tray menus and tooltips already read `EngineRegistry::descriptor_for(id)` automatically). |
 | 5 | `gui/config_store.py` (optional) | Add one `(id, badge, display_name, subtitle)` tuple to `ENGINE_SPECS` so the Settings GUI shows the toggle row and HeaderBar segment. |
 | 6 | `tests/engine_<lang_id>.rs` | Add unit and `InputRouter` interleaved tests (`tests/engine_contract.rs` automatically runs generic lifecycle and ASCII fuzz tests against every entry in `REGISTERED_ENGINES`). |
 

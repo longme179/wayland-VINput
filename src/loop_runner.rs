@@ -10,7 +10,7 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
 
 use crate::config::{
-    BrowserSafeStrategy, DaemonConfig, default_config_path, load_config, save_config_atomic,
+    BrowserSafeStrategy, DaemonConfig, default_config_path, load_config, update_config_atomic,
 };
 use crate::context::{NiriEvent, NiriIpc, WindowContext};
 use crate::engines::EngineRegistry;
@@ -493,9 +493,7 @@ fn persist_config_update(
             return false;
         }
     };
-    let mut updated_cfg = ctx.context.config().clone();
-    mutate(&mut updated_cfg);
-    if let Err(err) = save_config_atomic(&target_path, &updated_cfg) {
+    if let Err(err) = update_config_atomic(&target_path, ctx.context.config(), mutate) {
         let msg = err.to_string();
         eprintln!("warning: ipc failed to persist {label}: {msg}");
         send_ipc_error(ctx.ipc_server, client_id, msg);

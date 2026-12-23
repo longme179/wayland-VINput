@@ -1,12 +1,12 @@
 [Desktop Entry]
 Type=Application
 Name=VINput Settings
-GenericName=Vietnamese Input Settings
-Comment=Configure wayland-vinput Telex input daemon, app profiles, and macros
+GenericName=Wayland Input Method Settings
+Comment=Configure wayland-vinput Vietnamese Telex and Chinese Pinyin engines, app profiles, and macros
 Exec=wayland-vinput gui
 Icon=wayland-vinput
 Terminal=false
 Categories=Settings;Utility;
-Keywords=vietnamese;telex;ime;keyboard;vinput;
+Keywords=vietnamese;telex;chinese;pinyin;ime;input;keyboard;wayland;vinput;
 StartupNotify=true
 StartupWMClass=io.github.longme179.WaylandVinput

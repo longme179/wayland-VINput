@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
 use std::thread;
 
+use crate::engines::{ENGINE_VI_TELEX, EngineRegistry};
+
 pub const DEFAULT_DELAY_MS: u64 = 2000;
 pub const DEFAULT_BENCH_ITERS: usize = 100;
 
@@ -60,11 +62,12 @@ pub enum Command {
     },
     Simulate {
         keystrokes: String,
+        engine: String,
     },
 }
 
 pub fn usage() -> &'static str {
-    "Usage:\n  wayland-vinput [daemon [--config <path>] [--socket <path>] [--stats] [--duration-secs <n>]]\n  wayland-vinput status [--socket <path>]\n  wayland-vinput toggle [--socket <path>]\n  wayland-vinput on [--socket <path>]\n  wayland-vinput off [--socket <path>]\n  wayland-vinput watch [--socket <path>]\n  wayland-vinput reload [--socket <path>]\n  wayland-vinput tray [--socket <path>]\n  wayland-vinput gui [--socket <path>]\n  wayland-vinput candidate-ui [--socket <path>]\n  wayland-vinput --dump-xkb\n  wayland-vinput --poc-type <text> [--delay-ms <ms>] [--backspaces <n>]\n  wayland-vinput --bench-vk [--iters <n>] [--delay-ms <ms>]\n  wayland-vinput --passthrough-test [--stats] [--duration-secs <n>]\n  wayland-vinput --simulate <keystrokes>"
+    "Usage:\n  wayland-vinput [daemon [--config <path>] [--socket <path>] [--stats] [--duration-secs <n>]]\n  wayland-vinput status [--socket <path>]\n  wayland-vinput toggle [--socket <path>]\n  wayland-vinput on [--socket <path>]\n  wayland-vinput off [--socket <path>]\n  wayland-vinput watch [--socket <path>]\n  wayland-vinput reload [--socket <path>]\n  wayland-vinput tray [--socket <path>]\n  wayland-vinput gui [--socket <path>]\n  wayland-vinput candidate-ui [--socket <path>]\n  wayland-vinput --dump-xkb\n  wayland-vinput --poc-type <text> [--delay-ms <ms>] [--backspaces <n>]\n  wayland-vinput --bench-vk [--iters <n>] [--delay-ms <ms>]\n  wayland-vinput --passthrough-test [--stats] [--duration-secs <n>]\n  wayland-vinput --simulate [--engine <vi-telex|zh-pinyin>] [--] <keystrokes>"
 }
 
 const GUI_SCRIPT_REL_PATH: &str = "gui/wayland_vinput_gui.py";
@@ -444,14 +447,48 @@ where
             })
         }
         "--simulate" => {
-            let keystrokes = args
-                .next()
-                .ok_or_else(|| format!("missing <keystrokes> after --simulate\n{}", usage()))?;
-            if let Some(extra) = args.next() {
-                return Err(format!("unexpected argument: {extra}\n{}", usage()));
+            let mut keystrokes: Option<String> = None;
+            let mut engine: Option<String> = None;
+            let mut end_of_opts = false;
+
+            while let Some(arg) = args.next() {
+                if !end_of_opts && arg == "--" {
+                    end_of_opts = true;
+                    continue;
+                }
+                if !end_of_opts && arg == "--engine" {
+                    if engine.is_some() {
+                        return Err(format!("duplicate --engine flag\n{}", usage()));
+                    }
+                    let raw = args
+                        .next()
+                        .ok_or_else(|| format!("missing engine id after --engine\n{}", usage()))?;
+                    let trimmed = raw.trim();
+                    if !EngineRegistry::is_known_engine(trimmed) {
+                        return Err(format!(
+                            "unknown input engine '{trimmed}' (available: {})",
+                            EngineRegistry::known_ids().join(", ")
+                        ));
+                    }
+                    engine = Some(trimmed.to_string());
+                } else if keystrokes.is_none() {
+                    if !end_of_opts && arg.starts_with("--") {
+                        return Err(format!("unknown flag: {arg}\n{}", usage()));
+                    }
+                    keystrokes = Some(arg);
+                } else {
+                    return Err(format!("unexpected argument: {arg}\n{}", usage()));
+                }
             }
-            Ok(Command::Simulate { keystrokes })
+
+            let keystrokes = keystrokes
+                .ok_or_else(|| format!("missing <keystrokes> after --simulate\n{}", usage()))?;
+            Ok(Command::Simulate {
+                keystrokes,
+                engine: engine.unwrap_or_else(|| ENGINE_VI_TELEX.to_string()),
+            })
         }
+        "--engine" => Err(format!("--engine requires --simulate\n{}", usage())),
         "-h" | "--help" => Ok(Command::Help),
         other => Err(format!("unknown command: {other}\n{}", usage())),
     }

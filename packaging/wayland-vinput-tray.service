@@ -1,5 +1,5 @@
 [Unit]
-Description=StatusNotifierItem tray icon and quick settings for wayland-vinput
+Description=StatusNotifierItem tray icon, quick settings, and Wayland overlay for wayland-vinput
 PartOf=graphical-session.target
 After=graphical-session.target wayland-vinput.service
 Wants=wayland-vinput.service

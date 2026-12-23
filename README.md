@@ -1,7 +1,7 @@
 <div align="center">
   <img src="packaging/wayland-vinput.svg" alt="VINput icon" width="76" height="76" />
   <h1>wayland-vinput (VINput)</h1>
-  <p>Standalone, low-latency Vietnamese Telex input method for Wayland (built for Niri), pairing a single-threaded Rust daemon with a lightweight system tray and a clean GTK4/libadwaita settings app.</p>
+  <p>Standalone, low-latency Vietnamese Telex and Chinese Pinyin input method for Wayland (built for Niri), pairing a single-threaded Rust daemon with a unified Rust tray and native Wayland overlay plus a clean GTK4/libadwaita settings app.</p>
   <p><strong><a href="#english">English</a></strong> &nbsp;|&nbsp; <strong><a href="#tiếng-việt">Tiếng Việt</a></strong></p>
 </div>
 
@@ -30,8 +30,8 @@ Typing Vietnamese on Wayland compositors (especially inside browsers like Chromi
 - **Accurate Telex engine**: Modern tone placement (`hoà`, `uý`, `tưởng`), free-order `đ` typing (`d-o-d-o-n-g-j` -> `động`, `d-o-o-n-g-d-j` -> `động`, `d-u-o-w-n-g-f-d` -> `đường`), live vowel shape switching (`t-o-w-o` -> `tô`, `t-o-o-w` -> `tơ`), stop-coda tone correction (`b-a-t-f-s` -> `bát`, `v-i-e-e-t-f-s` -> `viết`), 14,443-syllable Vietnamese dictionary, automatic English word restoration, mid-word double-key undo (`l-o-o-o-k` -> `look`, `t-u-r-r-n` -> `turn`), `Shift+Enter` / `Shift+Tab` preservation, and case-matching macros (`ko` -> `không`, `Ko` -> `Không`, `KO` -> `KHÔNG`).
 - **Smart per-window profiles (Niri)**: Automatically remembers `VI` / `EN` per window. Defaults terminals, IDEs, and games to English (`Auto-English`), protects browser address bars (`Browser-Safe`), and keeps chat/document apps in Vietnamese (`Standard VI`).
 - **Customizable Vi-En hotkey**: Switch with modifier-only taps (`Ctrl+Shift`, `Alt+Shift`, `Ctrl+Alt`, `Super+Shift`) or swallowed shortcuts (`Alt+Z`, `Ctrl+Space`, ``Alt+` ``, `F12`). Record any shortcut directly in Settings, with automatic Niri `config.kdl` conflict warnings.
-- **Native desktop companions**: Lightweight Rust system tray (`ksni`, ~7 MB RAM) with left-click toggle, right-click quick settings, and a brief click-through caret-anchored `VI` / `ZH` / `EN` mode indicator pill (`zwp_input_method_v2` with automatic `zwlr_layer_shell_v1` bottom-center fallback); an on-demand GTK4/libadwaita Settings app following [DESIGN.md](DESIGN.md) with an in-app **System / Light / Dark** appearance switcher; and a separate focus-free `Gtk4LayerShell` floating candidate popup (`wayland-vinput candidate-ui`) auto-managed when candidate engines are toggled in Settings.
-- **Modular multi-language architecture**: Vietnamese Telex (`vi-telex`) is isolated behind an `InputEngine` trait and enabled alone by default (`enabled_engines = ["vi-telex"]`), preserving identical `VI <-> EN` toggling, zero extra RAM, and zero candidate IPC traffic. Opt-in **Simplified Chinese Pinyin (`zh-pinyin`)** is included as a working reference engine with lazy `OnceLock` dictionary loading, `1–9` candidate selection, pagination, and a lazy `UnicodeVirtualKeyboard`. Forks and AI coding agents can add new languages without touching Vietnamese code — see [docs/ADDING_AN_ENGINE.md](docs/ADDING_AN_ENGINE.md).
+- **Unified native Rust tray and overlay**: Lightweight Rust system tray (`wayland-vinput-tray.service`, `ksni`) with left-click toggle, right-click quick settings, and a built-in native Wayland overlay (`src/overlay/`) that renders both the brief click-through mode pill (`VI` in Apple blue `#0071E3`, `ZH` in Apple crimson `#C9342B`, `EN` in graphite) and the Pango/Cairo Chinese Pinyin `1-9` candidate popup. Uses 3-tier positioning (native `text-input-v3` caret via `zwp_input_method_v2` -> near-cursor Wayland pointer probe -> bottom-center `zwlr_layer_shell_v1` fallback) with hover and mouse-click selection, requiring zero separate Python candidate daemon and keeping RAM low. An on-demand GTK4/libadwaita Settings app following [DESIGN.md](DESIGN.md) provides an in-app **System / Light / Dark** appearance switcher synced live to the native overlay.
+- **Modular multi-language architecture**: Vietnamese Telex (`vi-telex`) is isolated behind an `InputEngine` trait and enabled alone by default (`enabled_engines = ["vi-telex"]`), preserving binary `VI <-> EN` toggling, zero extra RAM, and zero candidate IPC traffic. Opt-in **Simplified Chinese Pinyin (`zh-pinyin`)** is included as a working reference engine with lazy `OnceLock` dictionary loading, `1-9` candidate selection, pagination, and a lazy `UnicodeVirtualKeyboard`. Contributors and AI coding agents can add new languages without touching Vietnamese code. See [docs/ADDING_AN_ENGINE.md](docs/ADDING_AN_ENGINE.md).
 
 ### Interface Preview
 
@@ -65,7 +65,7 @@ Typing Vietnamese on Wayland compositors (especially inside browsers like Chromi
         <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/sandbox-light.png" />
         <img src="docs/screenshots/sandbox-dark.png" alt="Live Typing Sandbox, Telex trace, and System Health" width="100%" />
       </picture><br />
-      <sub><strong>Sandbox &amp; Health</strong> · Live test pad, Telex engine trace, and service status</sub>
+      <sub><strong>Sandbox &amp; Health</strong> · Live test pad, VI Telex / ZH Pinyin engine trace, and unified service status</sub>
     </td>
   </tr>
   <tr>
@@ -73,9 +73,9 @@ Typing Vietnamese on Wayland compositors (especially inside browsers like Chromi
       <picture>
         <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/candidates-dark.png" />
         <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/candidates-light.png" />
-        <img src="docs/screenshots/candidates-dark.png" alt="Floating Chinese Pinyin candidate popup on Wayland layer-shell" width="520" />
+        <img src="docs/screenshots/candidates-dark.png" alt="Native Wayland Chinese Pinyin candidate popup" width="520" />
       </picture><br />
-      <sub><strong>Floating Candidate Popup</strong> · Opt-in Simplified Chinese (<code>zh-pinyin</code>) overlay via <code>Gtk4LayerShell</code> (never steals focus)</sub>
+      <sub><strong>Native Candidate Popup</strong> · Opt-in Simplified Chinese (<code>zh-pinyin</code>) rendered inside <code>wayland-vinput-tray.service</code> with 3-tier caret and near-cursor positioning (never steals focus)</sub>
     </td>
   </tr>
 </table>
@@ -86,7 +86,7 @@ Typing Vietnamese on Wayland compositors (especially inside browsers like Chromi
 
 - **Linux with Wayland**: Designed for **Niri** (`NIRI_SOCKET` enables per-window profiles and memory). Works on other Wayland compositors that support `zwp_virtual_keyboard_v1` in global mode.
 - **Rust 1.85+** (Rust 2024 edition) and `cargo` to compile the daemon and tray.
-- **Optional (Settings GUI & Candidate Popup)**: `python3`, `PyGObject`, `GTK 4`, and `libadwaita 1.x` (plus `gtk4-layer-shell` if you enable the floating Chinese Pinyin candidate popup). The daemon and tray run purely in Rust without Python or GTK.
+- **Optional (Settings GUI)**: `python3`, `PyGObject`, `GTK 4`, and `libadwaita 1.x`. The daemon, tray, mode pill, and Chinese Pinyin candidate popup all run natively in Rust without Python or GTK (`libcairo` and `libpangocairo` are loaded lazily via `dlopen` only when a candidate popup renders).
 - **Kernel access**: `/dev/uinput` and membership in the `input` group (configured in Step 4 below).
 
 ---
@@ -99,15 +99,15 @@ Choose the command for your distribution:
 
 - **Fedora (42, 43, 44)**:
   ```sh
-  sudo dnf install git rust cargo python3-gobject gtk4 libadwaita gtk4-layer-shell
+  sudo dnf install git rust cargo python3-gobject gtk4 libadwaita
   ```
 - **Arch Linux / CachyOS**:
   ```sh
-  sudo pacman -S git rust python-gobject gtk4 libadwaita gtk4-layer-shell
+  sudo pacman -S git rust python-gobject gtk4 libadwaita
   ```
 - **Ubuntu / Debian**:
   ```sh
-  sudo apt install git build-essential python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 gir1.2-gtk4layershell-1.0
+  sudo apt install git build-essential python3-gi gir1.2-gtk-4.0 gir1.2-adw-1
   ```
   If your distro ships an older Rust compiler (< 1.85), install Rust 1.85+ via [rustup.rs](https://rustup.rs):
   ```sh
@@ -162,14 +162,16 @@ Install the systemd user services, disable conflicting IMEs (such as `fcitx5` or
 ```sh
 install -Dm644 packaging/wayland-vinput.service ~/.config/systemd/user/wayland-vinput.service
 install -Dm644 packaging/wayland-vinput-tray.service ~/.config/systemd/user/wayland-vinput-tray.service
-install -Dm644 packaging/wayland-vinput-candidates.service ~/.config/systemd/user/wayland-vinput-candidates.service
 systemctl --user daemon-reload
 
 # Stop conflicting IME if you used fcitx5 before (skip if not installed)
 systemctl --user disable --now fcitx5.service 2>/dev/null || true
 
+# Clean up legacy 3rd candidate service if upgrading from an older version
+systemctl --user disable --now wayland-vinput-candidates.service 2>/dev/null || true
+rm -f ~/.config/systemd/user/wayland-vinput-candidates.service
+
 systemctl --user enable --now wayland-vinput.service wayland-vinput-tray.service
-# Optional: Settings automatically enables/disables wayland-vinput-candidates.service when you toggle Chinese (Pinyin)
 ```
 
 Optional cleanup if you migrated from `fcitx5`: remove `XMODIFIERS="@im=fcitx"` from your Niri config or `~/.config/environment.d/` so newly launched apps do not try to talk to Fcitx5.
@@ -199,18 +201,18 @@ wayland-vinput gui
 
 ### Everyday Usage
 
-- **Toggle Vietnamese / English**: Tap and release **`Ctrl+Shift`** (default), or left-click the **`VI` / `EN`** badge in your system tray. A brief click-through `VI` / `ZH` / `EN` pill appears beside the live text cursor on `text-input-v3` apps (and bottom-center in terminals or XWayland) to confirm the new mode.
+- **Toggle input language**: Tap and release **`Ctrl+Shift`** (default), or left-click the **`VI` / `ZH` / `EN`** badge in your system tray. A brief click-through mode pill (`VI` in blue, `ZH` in crimson `#C9342B`, `EN` in graphite) appears beside the live text cursor on `text-input-v3` apps, near the pointer on terminals and XWayland apps, or bottom-center as a fallback.
 - **Change the toggle hotkey**: Open **VINput Settings -> General -> Shortcuts**, click **Record...** to press any new shortcut (e.g. `Alt+Z`, `Ctrl+Space`, `Alt+Shift`, ``Alt+` ``, `F12`), or choose from **Presets**. Changes apply immediately and warn you if the shortcut conflicts with your Niri `config.kdl`.
 - **Emergency keyboard release**: Press **`Ctrl+Alt+Shift+Esc`** at any time to immediately ungrab all keyboards and stop the daemon. This safety shortcut cannot be overridden or suspended.
 - **Quick tray controls**: Right-click the tray icon to toggle VI/EN, switch the profile of the currently focused app, toggle Strict Telex Undo, open Settings, reload config, or restart the daemon.
 - **App profiles**:
-  - `Auto-English`: Starts in English for terminals, editors, and games (`kitty`, `foot`, `alacritty`, `code`, `steam_app_*`, etc.). You can still toggle to VI manually for that window.
+  - `Auto-English`: Starts in English for terminals, editors, games, and VINput Settings (`kitty`, `foot`, `alacritty`, `code`, `steam_app_*`, `io.github.longme179.WaylandVinput`, etc.). You can still toggle to VI manually for that window.
   - `Browser-Safe`: Prevents Chromium/Firefox omnibox autocomplete from eating diacritics.
   - `Standard VI`: Always starts in Vietnamese Telex mode.
   - Add any running app from **VINput Settings -> App Profiles -> Pick Window**.
-- **Macros (shorthand)**: Add pairs like `ko` -> `không` in **VINput Settings -> Macros**. Typing `ko `, `Ko `, or `KO ` automatically expands to `không `, `Không `, or `KHÔNG `.
-- **Switch Light / Dark appearance**: Open **VINput Settings -> General -> Appearance** and pick **System**, **Light**, or **Dark**. Your selection is saved separately in `~/.config/wayland-vinput/gui.json`.
-- **Enable Chinese (Pinyin) or multiple languages**: Open **VINput Settings -> General -> Input Languages** and turn on **Chinese (Pinyin)**. Settings automatically enables and starts `wayland-vinput-candidates.service` for the floating `1–9` popup (and disables/stops it again when all candidate engines are turned off). Your toggle hotkey then cycles `EN -> VI -> ZH -> EN`, the tray and caret-anchored mode indicator show a `ZH` badge with direct language selection, and you can pick Hanzi with `1`–`9`, `Space`, mouse click, or page with `-`/`=` / `PageUp`/`PageDown` (`Enter` commits raw ASCII, `Esc` cancels). Leaving only `vi-telex` enabled keeps the exact 2-state `VI <-> EN` flow with zero extra RAM.
+- **Macros (shorthand)**: Add lowercase ASCII triggers like `ko` -> `không` in **VINput Settings -> Macros**. Typing `ko `, `Ko `, or `KO ` automatically expands to `không `, `Không `, or `KHÔNG `.
+- **Switch Light / Dark appearance**: Open **VINput Settings -> General -> Appearance** and pick **System**, **Light**, or **Dark**. Your selection is saved separately in `~/.config/wayland-vinput/gui.json` and updates the native overlay live.
+- **Enable Chinese (Pinyin) or multiple languages**: Open **VINput Settings -> General -> Input Languages** and turn on **Chinese (Pinyin)**. No extra background service is required because `wayland-vinput-tray.service` renders the candidate card natively near the caret or pointer. Your toggle hotkey then cycles `EN -> VI -> ZH -> EN`, the tray, mode pill, and Settings header show the crimson `ZH` badge, and you can pick Hanzi with `1`-`9`, `Space`, mouse click, or page with `-`/`=` / `PageUp`/`PageDown` (`Enter` commits raw ASCII, `Esc` cancels). Leaving only `vi-telex` enabled keeps the exact 2-state `VI <-> EN` flow with zero extra RAM.
 
 ---
 
@@ -248,9 +250,10 @@ wayland-vinput on                  # Switch focused window to Vietnamese
 wayland-vinput off                 # Switch focused window to English
 wayland-vinput reload              # Reload config.toml without restarting
 wayland-vinput watch               # Stream live state JSONL events (for Quickshell / Waybar)
-wayland-vinput gui                 # Open GTK4/libadwaita Settings window
-wayland-vinput candidate-ui        # Run floating Gtk4LayerShell candidate popup
-wayland-vinput --simulate "nhungw" # Test Telex engine output offline
+wayland-vinput gui                                   # Open GTK4/libadwaita Settings window
+wayland-vinput candidate-ui                          # Optional standalone GTK4 candidate popup fallback
+wayland-vinput --simulate "nhungw"                   # Test VI Telex offline (loads config.toml macros)
+wayland-vinput --simulate "nihao1" --engine zh-pinyin # Test ZH Pinyin offline with candidate trace
 ```
 
 Pass `--socket <path>` to target a custom Unix socket (default: `$XDG_RUNTIME_DIR/wayland-vinput.sock`, override with `WAYLAND_VINPUT_SOCKET`).
@@ -290,7 +293,8 @@ Connect to `$XDG_RUNTIME_DIR/wayland-vinput.sock` (mode `0600`). The daemon imme
 ### Uninstall
 
 ```sh
-systemctl --user disable --now wayland-vinput-candidates.service wayland-vinput-tray.service wayland-vinput.service
+systemctl --user disable --now wayland-vinput-tray.service wayland-vinput.service 2>/dev/null || true
+systemctl --user disable --now wayland-vinput-candidates.service 2>/dev/null || true
 rm -f ~/.config/systemd/user/wayland-vinput.service ~/.config/systemd/user/wayland-vinput-tray.service ~/.config/systemd/user/wayland-vinput-candidates.service
 systemctl --user daemon-reload
 rm -f ~/.local/bin/wayland-vinput ~/.local/share/applications/wayland-vinput.desktop ~/.local/share/icons/hicolor/scalable/apps/wayland-vinput.svg
@@ -321,8 +325,8 @@ Gõ tiếng Việt trên Wayland (đặc biệt trên các trình duyệt nhân 
 - **Bộ gõ Telex chuẩn xác**: Bỏ dấu kiểu mới (`hoà`, `uý`, `tưởng`), hỗ trợ gõ chữ `đ` tự do toàn âm tiết (`d-o-d-o-n-g-j` -> `động`, `d-o-o-n-g-d-j` -> `động`, `d-u-o-w-n-g-f-d` -> `đường`), đổi nhanh dấu mũ và dấu móc (`t-o-w-o` -> `tô`, `t-o-o-w` -> `tơ`), sửa dấu nhầm sau vần tắc (`b-a-t-f-s` -> `bát`, `v-i-e-e-t-f-s` -> `viết`), từ điển 14.443 âm tiết tiếng Việt, tự khôi phục từ tiếng Anh chuẩn xác, hỗ trợ hoàn tác dấu ngay khi đang gõ (`l-o-o-o-k` -> `look`, `t-u-r-r-n` -> `turn`), giữ nguyên `Shift+Enter` / `Shift+Tab` để xuống dòng trong app chat, và hỗ trợ gõ tắt tự giữ chữ hoa (`ko` -> `không`, `Ko` -> `Không`, `KO` -> `KHÔNG`).
 - **Tự nhận diện ứng dụng theo cửa sổ (Niri)**: Nhớ riêng trạng thái `VI` / `EN` cho từng cửa sổ. Tự động chuyển sang tiếng Anh khi vào terminal, trình code hay game (`Auto-English`), chống nhảy chữ trên thanh địa chỉ trình duyệt (`Browser-Safe`), và bật sẵn tiếng Việt cho các ứng dụng nhắn tin/soạn thảo (`Standard VI`).
 - **Tự do đổi phím tắt chuyển VI-EN**: Hỗ trợ cả kiểu bấm thả phím bổ trợ (`Ctrl+Shift`, `Alt+Shift`, `Ctrl+Alt`, `Super+Shift`) lẫn tổ hợp phím nhấn không làm rò ký tự (`Alt+Z`, `Ctrl+Space`, ``Alt+` ``, `F12`). Có thể ghi phím trực tiếp trong cài đặt kèm cảnh báo nếu bị trùng phím tắt với `config.kdl` của Niri.
-- **Khay hệ thống, huy hiệu báo chế độ gần con trỏ, cài đặt và bảng ứng viên tách rời**: Icon khay hệ thống viết bằng Rust (`ksni`, ~7 MB RAM) hỗ trợ click chuột trái chuyển ngôn ngữ, chuột phải mở menu nhanh, và tự hiện huy hiệu `VI` / `ZH` / `EN` xuyên chuột ngay cạnh con trỏ văn bản khi đổi chế độ (`zwp_input_method_v2`, tự lùi về đáy màn hình bằng `zwlr_layer_shell_v1` trong terminal hoặc XWayland); cửa sổ cài đặt GTK4/libadwaita theo chuẩn [DESIGN.md](DESIGN.md) có nút chuyển **System / Light / Dark**; và bảng chọn ứng viên nổi `wayland-vinput candidate-ui` (`Gtk4LayerShell`, không cướp focus bàn phím) tự động bật/tắt theo bộ gõ đã chọn trong Settings.
-- **Kiến trúc modular đa ngôn ngữ, cô lập tuyệt đối tiếng Việt**: Bộ gõ Telex (`vi-telex`) được cô lập hoàn toàn và bật mặc định duy nhất (`enabled_engines = ["vi-telex"]`), giữ nguyên 100% thao tác đảo `VI <-> EN`, không nạp thêm từ điển vào RAM và không phát thêm gói tin IPC khi gõ tiếng Việt. Dự án kèm sẵn bộ gõ **Tiếng Trung giản thể Pinyin (`zh-pinyin`)** nạp từ điển lười biếng bằng `OnceLock` (chọn chữ bằng phím `1–9`, `Space`, click chuột hoặc lật trang `-`/`=`) làm engine mẫu. Người fork và AI coding agent có thể thêm ngôn ngữ mới an toàn theo hướng dẫn tại [docs/ADDING_AN_ENGINE.md](docs/ADDING_AN_ENGINE.md).
+- **Khay hệ thống và lớp phủ Wayland thuần Rust hợp nhất**: Dịch vụ `wayland-vinput-tray.service` (`ksni`) vừa hiển thị icon khay hệ thống (chuột trái chuyển ngôn ngữ, chuột phải mở menu nhanh), vừa tự vẽ cả huy hiệu báo chế độ (`VI` xanh dương `#0071E3`, `ZH` đỏ thẫm `#C9342B`, `EN` xám than) lẫn bảng chọn chữ tiếng Trung `1-9` bằng Pango/Cairo ngay trong `src/overlay/`. Cơ chế định vị 3 tầng (gắn trực tiếp cạnh con trỏ `text-input-v3` qua `zwp_input_method_v2` -> tự dò tọa độ con trỏ chuột khi dùng terminal/XWayland -> lùi về giữa đáy màn hình bằng `zwlr_layer_shell_v1`) hỗ trợ rê chuột và click chọn chữ mà không cần chạy thêm tiến trình Python nền riêng, tiết kiệm đáng kể RAM. Cửa sổ cài đặt GTK4/libadwaita theo [DESIGN.md](DESIGN.md) chỉ chạy khi bạn mở và đồng bộ tức thì giao diện **System / Light / Dark** sang lớp phủ Rust.
+- **Kiến trúc modular đa ngôn ngữ, cô lập tuyệt đối tiếng Việt**: Bộ gõ Telex (`vi-telex`) được cô lập hoàn toàn và bật mặc định duy nhất (`enabled_engines = ["vi-telex"]`), giữ nguyên thao tác đảo `VI <-> EN`, không nạp thêm từ điển vào RAM và không phát gói tin bảng ứng viên khi gõ tiếng Việt. Dự án kèm sẵn bộ gõ **Tiếng Trung giản thể Pinyin (`zh-pinyin`)** nạp từ điển lười biếng bằng `OnceLock` (chọn chữ bằng phím `1-9`, `Space`, click chuột hoặc lật trang `-`/`=`). Người đóng góp và AI coding agent có thể thêm ngôn ngữ mới an toàn theo hướng dẫn tại [docs/ADDING_AN_ENGINE.md](docs/ADDING_AN_ENGINE.md).
 
 ### Xem nhanh giao diện
 
@@ -356,7 +360,7 @@ Gõ tiếng Việt trên Wayland (đặc biệt trên các trình duyệt nhân 
         <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/sandbox-light.png" />
         <img src="docs/screenshots/sandbox-dark.png" alt="Gõ thử Sandbox và tình trạng hệ thống" width="100%" />
       </picture><br />
-      <sub><strong>Gõ thử &amp; Chẩn đoán</strong> · Ô gõ thử trực tiếp, trace bộ gõ Telex và tình trạng service</sub>
+      <sub><strong>Gõ thử &amp; Chẩn đoán</strong> · Ô gõ thử trực tiếp, trace bộ gõ VI Telex / ZH Pinyin và tình trạng service</sub>
     </td>
   </tr>
   <tr>
@@ -364,9 +368,9 @@ Gõ tiếng Việt trên Wayland (đặc biệt trên các trình duyệt nhân 
       <picture>
         <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/candidates-dark.png" />
         <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/candidates-light.png" />
-        <img src="docs/screenshots/candidates-dark.png" alt="Bảng chọn chữ ứng viên tiếng Trung Pinyin nổi trên Wayland" width="520" />
+        <img src="docs/screenshots/candidates-dark.png" alt="Bảng chọn chữ tiếng Trung Pinyin thuần Rust trên Wayland" width="520" />
       </picture><br />
-      <sub><strong>Bảng ứng viên nổi (<code>candidate-ui</code>)</strong> · Bộ gõ mẫu Tiếng Trung Pinyin (<code>zh-pinyin</code>) bằng <code>Gtk4LayerShell</code>, không cướp focus bàn phím</sub>
+      <sub><strong>Bảng ứng viên thuần Rust</strong> · Bộ gõ Tiếng Trung Pinyin (<code>zh-pinyin</code>) tích hợp thẳng trong <code>wayland-vinput-tray.service</code>, tự bám con trỏ văn bản hoặc gần con trỏ chuột (không cướp focus)</sub>
     </td>
   </tr>
 </table>
@@ -377,7 +381,7 @@ Gõ tiếng Việt trên Wayland (đặc biệt trên các trình duyệt nhân 
 
 - **Linux chạy Wayland**: Tối ưu cho **Niri** (dùng `NIRI_SOCKET` để tự nhận diện từng cửa sổ). Vẫn chạy được ở chế độ toàn cục trên các compositor Wayland khác có hỗ trợ `zwp_virtual_keyboard_v1`.
 - **Rust 1.85+** (edition 2024) và `cargo` để biên dịch từ mã nguồn.
-- **Tùy chọn (chỉ cần nếu dùng Settings GUI hoặc bảng ứng viên nổi)**: `python3`, `PyGObject`, `GTK 4`, và `libadwaita 1.x` (thêm `gtk4-layer-shell` nếu muốn bật bảng chọn ứng viên cho tiếng Trung Pinyin). Phần daemon gõ phím và icon tray chạy thuần Rust, không cần Python hay GTK.
+- **Tùy chọn (chỉ cần khi mở cửa sổ Settings GUI)**: `python3`, `PyGObject`, `GTK 4`, và `libadwaita 1.x`. Toàn bộ daemon gõ phím, icon khay hệ thống, huy hiệu báo chế độ và bảng ứng viên tiếng Trung đều chạy thuần Rust, không cần Python hay GTK (`libcairo` và `libpangocairo` chỉ được nạp lười qua `dlopen` khi bạn mở bảng ứng viên).
 - **Quyền truy cập bàn phím**: Module kernel `uinput` và tài khoản thuộc nhóm `input` (có hướng dẫn cụ thể ở Bước 4).
 
 ---
@@ -390,15 +394,15 @@ Chọn lệnh tương ứng với bản phân phối Linux bạn đang dùng:
 
 - **Fedora (42, 43, 44)**:
   ```sh
-  sudo dnf install git rust cargo python3-gobject gtk4 libadwaita gtk4-layer-shell
+  sudo dnf install git rust cargo python3-gobject gtk4 libadwaita
   ```
 - **Arch Linux / CachyOS**:
   ```sh
-  sudo pacman -S git rust python-gobject gtk4 libadwaita gtk4-layer-shell
+  sudo pacman -S git rust python-gobject gtk4 libadwaita
   ```
 - **Ubuntu / Debian**:
   ```sh
-  sudo apt install git build-essential python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 gir1.2-gtk4layershell-1.0
+  sudo apt install git build-essential python3-gi gir1.2-gtk-4.0 gir1.2-adw-1
   ```
   Nếu bản Ubuntu/Debian của bạn có `rustc` cũ hơn 1.85, hãy cài Rust mới nhất qua [rustup.rs](https://rustup.rs):
   ```sh
@@ -447,14 +451,16 @@ sudo usermod -aG input "$USER"
 ```sh
 install -Dm644 packaging/wayland-vinput.service ~/.config/systemd/user/wayland-vinput.service
 install -Dm644 packaging/wayland-vinput-tray.service ~/.config/systemd/user/wayland-vinput-tray.service
-install -Dm644 packaging/wayland-vinput-candidates.service ~/.config/systemd/user/wayland-vinput-candidates.service
 systemctl --user daemon-reload
 
 # Tắt fcitx5 nếu trước đó bạn đang dùng để tránh xung đột bộ gõ
 systemctl --user disable --now fcitx5.service 2>/dev/null || true
 
+# Dọn service bảng ứng viên cũ nếu bạn nâng cấp từ bản trước
+systemctl --user disable --now wayland-vinput-candidates.service 2>/dev/null || true
+rm -f ~/.config/systemd/user/wayland-vinput-candidates.service
+
 systemctl --user enable --now wayland-vinput.service wayland-vinput-tray.service
-# Settings sẽ tự bật/tắt wayland-vinput-candidates.service khi bạn bật/tắt Tiếng Trung (Pinyin)
 ```
 
 Nếu trước đây bạn có khai báo `XMODIFIERS="@im=fcitx"` trong cấu hình Niri hoặc `~/.config/environment.d/`, bạn có thể xóa dòng đó đi cho sạch hệ thống.
@@ -480,18 +486,18 @@ wayland-vinput gui
 
 ### Hướng dẫn sử dụng hằng ngày
 
-- **Chuyển nhanh tiếng Việt / tiếng Anh**: Bấm rồi thả tổ hợp **`Ctrl+Shift`** (mặc định), hoặc bấm chuột trái vào biểu tượng **`VI` / `EN`** trên khay hệ thống. Huy hiệu `VI` / `ZH` / `EN` xuyên chuột sẽ hiện nhanh ngay cạnh con trỏ văn bản (hoặc ở giữa phía dưới màn hình với terminal/XWayland) để báo chế độ mới.
+- **Chuyển nhanh ngôn ngữ**: Bấm rồi thả tổ hợp **`Ctrl+Shift`** (mặc định), hoặc bấm chuột trái vào biểu tượng **`VI` / `ZH` / `EN`** trên khay hệ thống. Huy hiệu báo chế độ (`VI` xanh dương, `ZH` đỏ thẫm `#C9342B`, `EN` xám than) hiện xuyên chuột ngay cạnh con trỏ văn bản trên ứng dụng `text-input-v3`, hoặc gần con trỏ chuột trong terminal/XWayland, rồi tự ẩn sau 1,1 giây.
 - **Đổi phím tắt theo thói quen của bạn**: Mở **VINput Settings -> General -> Shortcuts**, bấm **Record...** rồi nhấn tổ hợp muốn dùng (ví dụ `Alt+Z` kiểu EVKey/UniKey, `Ctrl+Space`, `Alt+Shift`, ``Alt+` ``, `F12`), hoặc chọn nhanh trong **Presets**. Phím tắt có hiệu lực ngay lập tức và sẽ báo nhẹ nếu trùng với phím tắt sẵn có trong `config.kdl` của Niri.
 - **Phím thoát khẩn cấp nhả bàn phím**: Luôn có tổ hợp an toàn **`Ctrl+Alt+Shift+Esc`** để nhả toàn bộ bàn phím và dừng daemon ngay lập tức nếu gặp sự cố. Tổ hợp này không thể bị ghi đè.
 - **Cài đặt nhanh bằng chuột phải trên Tray**: Chuột phải vào icon `VI` / `EN` để bật/tắt tiếng Việt, đổi profile cho đúng cửa sổ đang mở, bật/tắt Strict Telex Undo, mở Settings, tải lại cấu hình hoặc khởi động lại daemon.
 - **Phân loại ứng dụng thông minh (App Profiles)**:
-  - `Auto-English`: Tự chuyển sang tiếng Anh khi vào terminal, IDE hoặc game (`kitty`, `foot`, `alacritty`, `code`, `steam_app_*`...). Khi cần gõ tiếng Việt ngay trong cửa sổ đó, bạn chỉ cần bấm phím tắt chuyển sang `VI`.
+  - `Auto-English`: Tự chuyển sang tiếng Anh khi vào terminal, IDE, game và chính cửa sổ VINput Settings (`kitty`, `foot`, `alacritty`, `code`, `steam_app_*`, `io.github.longme179.WaylandVinput`...). Khi cần gõ tiếng Việt ngay trong cửa sổ đó, bạn chỉ cần bấm phím tắt chuyển sang `VI`.
   - `Browser-Safe`: Dùng cơ chế gõ an toàn cho trình duyệt (Helium, Chrome, Chromium, Firefox, Zen...) để thanh địa chỉ và gợi ý tìm kiếm không làm hỏng dấu.
   - `Standard VI`: Luôn mở sẵn tiếng Việt (phù hợp cho Telegram, ứng dụng ghi chú, soạn thảo).
   - Bạn có thể thêm nhanh bất kỳ ứng dụng nào đang mở bằng nút **Pick Window** trong mục **App Profiles**.
-- **Từ gõ tắt (Macros)**: Thêm các cặp viết tắt như `ko` -> `không` trong mục **Macros**. Bộ gõ tự động giữ đúng kiểu chữ hoa khi bạn gõ `ko `, `Ko `, hay `KO `.
-- **Đổi giao diện Sáng / Tối**: Mở **VINput Settings -> General -> Appearance** rồi chọn **System**, **Light**, hoặc **Dark**. Lựa chọn này được lưu riêng trong `~/.config/wayland-vinput/gui.json`.
-- **Bật thêm Tiếng Trung (Pinyin) hoặc đa ngôn ngữ**: Mở **VINput Settings -> General -> Input Languages** rồi bật **Chinese (Pinyin)**. Settings sẽ tự động chạy `systemctl --user enable --now wayland-vinput-candidates.service` để bật bảng chọn chữ nổi `1–9` (và tự tắt bằng `disable --now` khi bạn tắt hết các bộ gõ có bảng ứng viên). Khi bật từ 2 bộ gõ trở lên, phím tắt sẽ xoay vòng `EN -> VI -> ZH -> EN`, khay hệ thống cùng huy hiệu cạnh con trỏ hiển thị thêm `ZH`, và bạn có thể chọn chữ Hán bằng phím `1`–`9`, `Space`, click chuột hoặc lật trang bằng `-`/`=` / `PageUp`/`PageDown` (`Enter` xuất chữ Latin gốc, `Esc` hủy). Nếu chỉ giữ nguyên `vi-telex`, toàn bộ thao tác `VI <-> EN` và mức RAM giữ nguyên không đổi.
+- **Từ gõ tắt (Macros)**: Thêm các từ khóa chữ cái ASCII viết thường như `ko` -> `không` trong mục **Macros**. Bộ gõ tự động giữ đúng kiểu chữ hoa khi bạn gõ `ko `, `Ko `, hay `KO `.
+- **Đổi giao diện Sáng / Tối**: Mở **VINput Settings -> General -> Appearance** rồi chọn **System**, **Light**, hoặc **Dark**. Lựa chọn này được lưu riêng trong `~/.config/wayland-vinput/gui.json` và tự cập nhật ngay cho lớp phủ Wayland.
+- **Bật thêm Tiếng Trung (Pinyin) hoặc đa ngôn ngữ**: Mở **VINput Settings -> General -> Input Languages** rồi bật **Chinese (Pinyin)**. Không cần cài thêm service thứ ba vì `wayland-vinput-tray.service` đã dựng sẵn bảng chọn chữ ngay trong tiến trình Rust. Phím tắt khi đó xoay vòng `EN -> VI -> ZH -> EN`, khay hệ thống, huy hiệu báo chế độ và thanh tiêu đề Settings hiển thị màu đỏ thẫm `ZH`, và bạn có thể chọn chữ Hán bằng phím `1`-`9`, `Space`, click chuột hoặc lật trang bằng `-`/`=` / `PageUp`/`PageDown` (`Enter` xuất chữ Latin gốc, `Esc` hủy). Nếu chỉ giữ nguyên `vi-telex`, toàn bộ thao tác `VI <-> EN` và mức RAM giữ nguyên không đổi.
 
 ---
 
@@ -529,9 +535,10 @@ wayland-vinput on                  # Bật tiếng Việt cho cửa sổ đang m
 wayland-vinput off                 # Chuyển sang tiếng Anh cho cửa sổ đang mở
 wayland-vinput reload              # Tải lại config.toml không cần khởi động lại daemon
 wayland-vinput watch               # Theo dõi luồng sự kiện JSONL liên tục (dùng cho Quickshell / Waybar)
-wayland-vinput gui                 # Mở cửa sổ cài đặt
-wayland-vinput candidate-ui        # Chạy bảng chọn ứng viên nổi Gtk4LayerShell
-wayland-vinput --simulate "nhungw" # Chạy thử bộ gõ Telex ngay trong terminal
+wayland-vinput gui                                   # Mở cửa sổ cài đặt
+wayland-vinput candidate-ui                          # Bảng ứng viên GTK4 độc lập (tùy chọn dự phòng)
+wayland-vinput --simulate "nhungw"                   # Chạy thử VI Telex (tự nạp macro trong config.toml)
+wayland-vinput --simulate "nihao1" --engine zh-pinyin # Chạy thử ZH Pinyin kèm danh sách chữ ứng viên
 ```
 
 Thêm `--socket <đường_dẫn>` nếu muốn trỏ tới Unix socket khác (mặc định: `$XDG_RUNTIME_DIR/wayland-vinput.sock`, hoặc biến môi trường `WAYLAND_VINPUT_SOCKET`).
@@ -571,7 +578,8 @@ Daemon mở Unix socket quyền `0600` tại `$XDG_RUNTIME_DIR/wayland-vinput.so
 ### Gỡ cài đặt hoàn toàn
 
 ```sh
-systemctl --user disable --now wayland-vinput-candidates.service wayland-vinput-tray.service wayland-vinput.service
+systemctl --user disable --now wayland-vinput-tray.service wayland-vinput.service 2>/dev/null || true
+systemctl --user disable --now wayland-vinput-candidates.service 2>/dev/null || true
 rm -f ~/.config/systemd/user/wayland-vinput.service ~/.config/systemd/user/wayland-vinput-tray.service ~/.config/systemd/user/wayland-vinput-candidates.service
 systemctl --user daemon-reload
 rm -f ~/.local/bin/wayland-vinput ~/.local/share/applications/wayland-vinput.desktop ~/.local/share/icons/hicolor/scalable/apps/wayland-vinput.svg

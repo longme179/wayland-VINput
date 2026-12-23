@@ -2747,3 +2747,153 @@ fn p23_hotkey_capture_bypass_solo_mod_cancel_uinput_sync_and_disconnect_release(
     drop(server);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn p24_cli_simulate_supports_engine_flag_config_loading_and_zh_pinyin() {
+    assert_eq!(
+        parse_slice(&["--simulate", "nhungw"]),
+        Ok(Command::Simulate {
+            keystrokes: "nhungw".to_string(),
+            engine: ENGINE_VI_TELEX.to_string(),
+        })
+    );
+    assert_eq!(
+        parse_slice(&["--simulate", "nhungw", "--engine", "vi-telex"]),
+        Ok(Command::Simulate {
+            keystrokes: "nhungw".to_string(),
+            engine: ENGINE_VI_TELEX.to_string(),
+        })
+    );
+    assert_eq!(
+        parse_slice(&["--simulate", "--engine", "zh-pinyin", "nihao1"]),
+        Ok(Command::Simulate {
+            keystrokes: "nihao1".to_string(),
+            engine: ENGINE_ZH_PINYIN.to_string(),
+        })
+    );
+    assert_eq!(
+        parse_slice(&["--simulate", "nihao1", "--engine", "zh-pinyin"]),
+        Ok(Command::Simulate {
+            keystrokes: "nihao1".to_string(),
+            engine: ENGINE_ZH_PINYIN.to_string(),
+        })
+    );
+    assert_eq!(
+        parse_slice(&["--simulate", "-"]),
+        Ok(Command::Simulate {
+            keystrokes: "-".to_string(),
+            engine: ENGINE_VI_TELEX.to_string(),
+        })
+    );
+    assert_eq!(
+        parse_slice(&["--simulate", "--", "--engine"]),
+        Ok(Command::Simulate {
+            keystrokes: "--engine".to_string(),
+            engine: ENGINE_VI_TELEX.to_string(),
+        })
+    );
+    assert_eq!(
+        parse_slice(&["--simulate", "--engine", "zh-pinyin", "--", "--foo"]),
+        Ok(Command::Simulate {
+            keystrokes: "--foo".to_string(),
+            engine: ENGINE_ZH_PINYIN.to_string(),
+        })
+    );
+
+    assert!(parse_slice(&["--simulate"]).is_err());
+    assert!(parse_slice(&["--simulate", "--"]).is_err());
+    assert!(parse_slice(&["--simulate", "--", "abc", "--engine", "zh-pinyin"]).is_err());
+    assert!(parse_slice(&["--simulate", "--engine", "zh-pinyin"]).is_err());
+    assert!(parse_slice(&["--simulate", "abc", "--engine"]).is_err());
+    assert!(parse_slice(&["--simulate", "abc", "--engine", "bogus"]).is_err());
+    assert!(
+        parse_slice(&["--simulate", "abc", "--engine", "vi-telex", "--engine", "zh-pinyin"])
+            .is_err()
+    );
+    assert!(parse_slice(&["--engine", "zh-pinyin"]).is_err());
+
+    let bin = env!("CARGO_BIN_EXE_wayland-vinput");
+
+    let xdg_dir = unique_temp_path("sim-cfg", "dir");
+    let cfg_dir = xdg_dir.join("wayland-vinput");
+    fs::create_dir_all(&cfg_dir).expect("create sim xdg dir");
+    fs::write(
+        cfg_dir.join("config.toml"),
+        "restore_double_tone_undo = true\n[macros]\nko = \"không\"\n",
+    )
+    .expect("write sim config");
+
+    let vi_out = ProcessCommand::new(bin)
+        .args(["--simulate", "ko coffee ", "--engine", "vi-telex"])
+        .env("XDG_CONFIG_HOME", &xdg_dir)
+        .output()
+        .expect("run vi-telex simulate with config");
+    assert!(vi_out.status.success());
+    let vi_stdout = String::from_utf8(vi_out.stdout).expect("UTF-8 vi stdout");
+    assert!(
+        vi_stdout.contains("final: không coffee "),
+        "expected config macro and restore_double_tone_undo in output:\n{vi_stdout}"
+    );
+
+    fs::write(cfg_dir.join("config.toml"), "default_profile = [\n")
+        .expect("write malformed config");
+    let fallback_out = ProcessCommand::new(bin)
+        .args(["--simulate", "nhungw "])
+        .env("XDG_CONFIG_HOME", &xdg_dir)
+        .output()
+        .expect("run simulate with malformed config fallback");
+    assert!(fallback_out.status.success());
+    let fallback_stdout = String::from_utf8(fallback_out.stdout).expect("UTF-8 fallback stdout");
+    assert!(fallback_stdout.contains("final: nhưng "));
+
+    let zh_out = ProcessCommand::new(bin)
+        .args([
+            "--simulate",
+            "--engine",
+            "zh-pinyin",
+            "nihao1,shi=-1nihao<ENTER>ni<BS>",
+        ])
+        .env("XDG_CONFIG_HOME", &xdg_dir)
+        .output()
+        .expect("run zh-pinyin simulate");
+    assert!(zh_out.status.success());
+    let zh_stdout = String::from_utf8(zh_out.stdout).expect("UTF-8 zh stdout");
+    assert!(zh_stdout.contains("preedit=\"ni'hao\""), "stdout:\n{zh_stdout}");
+    assert!(zh_stdout.contains("commit=\"你好\""), "stdout:\n{zh_stdout}");
+    assert!(zh_stdout.contains("commit=\"，\""), "stdout:\n{zh_stdout}");
+    assert!(zh_stdout.contains("page=2/"), "stdout:\n{zh_stdout}");
+    assert!(zh_stdout.contains("page=1/"), "stdout:\n{zh_stdout}");
+    assert!(zh_stdout.contains("commit=\"nihao\""), "stdout:\n{zh_stdout}");
+    assert!(zh_stdout.contains("key=<BS>"), "stdout:\n{zh_stdout}");
+    assert!(zh_stdout.contains("final: 你好，"), "stdout:\n{zh_stdout}");
+
+    let zh_space = ProcessCommand::new(bin)
+        .args(["--simulate", "nihao ", "--engine", "zh-pinyin"])
+        .output()
+        .expect("run zh-pinyin space commit");
+    assert!(zh_space.status.success());
+    let zh_space_stdout = String::from_utf8(zh_space.stdout).expect("UTF-8 zh space stdout");
+    assert!(
+        zh_space_stdout.contains("final: 你好"),
+        "stdout:\n{zh_space_stdout}"
+    );
+
+    let bad_eng = ProcessCommand::new(bin)
+        .args(["--simulate", "abc", "--engine", "unknown"])
+        .output()
+        .expect("run unknown engine");
+    assert!(!bad_eng.status.success());
+    let bad_stderr = String::from_utf8(bad_eng.stderr).expect("UTF-8 bad stderr");
+    assert!(
+        bad_stderr.contains("unknown input engine"),
+        "stderr:\n{bad_stderr}"
+    );
+
+    let orphan_eng = ProcessCommand::new(bin)
+        .args(["--engine", "zh-pinyin"])
+        .output()
+        .expect("run orphan --engine");
+    assert!(!orphan_eng.status.success());
+
+    let _ = fs::remove_dir_all(&xdg_dir);
+}

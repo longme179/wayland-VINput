@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 import copy
 from dataclasses import dataclass
 from pathlib import Path
+import queue
+import signal
 import sys
 import threading
 
@@ -19,14 +21,28 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango
 
+try:
+    gi.require_version("GLibUnix", "2.0")
+    from gi.repository import GLibUnix
+except (ImportError, ValueError):
+    GLibUnix = None
+
 import config_store
 import ipc_client
 import ui_common
 
-APP_ID = "io.github.longme179.WaylandVinput"
+APP_ID = config_store.SETTINGS_APP_ID
 RECONNECT_INTERVAL_MS = 1500
 HOTKEY_CAPTURE_TIMEOUT_SEC = 30
 DEFAULT_SIMULATE_INPUT = "nhungw loook turrn "
+SIM_ENGINE_OPTIONS: tuple[tuple[str, str], ...] = (
+    ("vi-telex", "VI Telex"),
+    ("zh-pinyin", "ZH Pinyin"),
+)
+DEFAULT_SIMULATE_INPUTS: dict[str, str] = {
+    "vi-telex": DEFAULT_SIMULATE_INPUT,
+    "zh-pinyin": "nihao1 shijie1",
+}
 
 PAGES: tuple[tuple[str, str, str], ...] = (
     ("general", "General", "preferences-system-symbolic"),
@@ -72,19 +88,20 @@ PROFILE_TABS: tuple[tuple[str, str, str], ...] = (
     ),
 )
 
-_GDK_MODIFIER_BY_NAME: dict[str, str] = {
-    "Control_L": "ctrl",
-    "Control_R": "ctrl",
-    "Alt_L": "alt",
-    "Alt_R": "alt",
-    "Meta_L": "alt",
-    "Meta_R": "alt",
-    "Shift_L": "shift",
-    "Shift_R": "shift",
-    "Super_L": "super",
-    "Super_R": "super",
-    "Hyper_L": "super",
-    "Hyper_R": "super",
+_GDK_MODIFIER_SIDE_BY_NAME: dict[str, tuple[str, str]] = {
+    "Control_L": ("ctrl", "L"),
+    "Control_R": ("ctrl", "R"),
+    "Alt_L": ("alt", "L"),
+    "Alt_R": ("alt", "R"),
+    "Meta_L": ("alt", "L"),
+    "Meta_R": ("alt", "R"),
+    "ISO_Level3_Shift": ("alt", "R"),
+    "Shift_L": ("shift", "L"),
+    "Shift_R": ("shift", "R"),
+    "Super_L": ("super", "L"),
+    "Super_R": ("super", "R"),
+    "Hyper_L": ("super", "L"),
+    "Hyper_R": ("super", "R"),
 }
 
 _GDK_KEY_NAME_TO_CANONICAL: dict[str, str] = {
@@ -92,11 +109,13 @@ _GDK_KEY_NAME_TO_CANONICAL: dict[str, str] = {
     "Tab": "tab",
     "ISO_Left_Tab": "tab",
     "Return": "enter",
-    "KP_Enter": "enter",
     "BackSpace": "backspace",
     "Escape": "esc",
     "grave": "grave",
     "asciitilde": "grave",
+    "dead_grave": "grave",
+    "dead_tilde": "grave",
+    "dead_perispomeni": "grave",
     "minus": "minus",
     "underscore": "minus",
     "equal": "equal",
@@ -177,22 +196,25 @@ def gdk_modifiers_from_state(state: Gdk.ModifierType) -> set[str]:
 class ShortcutRecorder:
     def __init__(self) -> None:
         self.active: bool = False
-        self._pressed_mods: set[str] = set()
+        self._pressed_mod_sides: set[tuple[str, str]] = set()
         self._chord_mods: set[str] = set()
         self._poisoned: bool = False
 
     def start(self) -> None:
         self.active = True
-        self._pressed_mods.clear()
+        self._pressed_mod_sides.clear()
         self._chord_mods.clear()
         self._poisoned = False
 
     def cancel(self) -> RecorderResult:
         self.active = False
-        self._pressed_mods.clear()
+        self._pressed_mod_sides.clear()
         self._chord_mods.clear()
         self._poisoned = False
         return RecorderResult(kind="cancel")
+
+    def _pressed_canonical_mods(self) -> set[str]:
+        return {mod for mod, _side in self._pressed_mod_sides}
 
     @staticmethod
     def _ordered_mod_keycaps(mods: set[str]) -> tuple[str, ...]:
@@ -210,19 +232,19 @@ class ShortcutRecorder:
         if not self.active:
             return RecorderResult(kind="none")
 
-        mod = _GDK_MODIFIER_BY_NAME.get(key_name)
-        if mod is not None:
-            if not self._pressed_mods:
+        mod_side = _GDK_MODIFIER_SIDE_BY_NAME.get(key_name)
+        if mod_side is not None:
+            if not self._pressed_mod_sides:
                 self._chord_mods.clear()
                 self._poisoned = False
-            self._pressed_mods.add(mod)
-            self._chord_mods.add(mod)
+            self._pressed_mod_sides.add(mod_side)
+            self._chord_mods.add(mod_side[0])
             return RecorderResult(
                 kind="preview",
                 keycaps=self._ordered_mod_keycaps(self._chord_mods),
             )
 
-        effective_mods = set(self._pressed_mods)
+        effective_mods = self._pressed_canonical_mods()
         if extra_mods:
             effective_mods.update(extra_mods)
 
@@ -231,7 +253,7 @@ class ShortcutRecorder:
             return self.cancel()
 
         if canonical_key is None:
-            if self._pressed_mods:
+            if self._pressed_mod_sides:
                 self._poisoned = True
             return RecorderResult(kind="error", message=f"Unsupported key: {key_name}")
 
@@ -241,12 +263,12 @@ class ShortcutRecorder:
         try:
             canonical = config_store.normalize_toggle_hotkey(candidate)
         except ValueError as err:
-            if self._pressed_mods:
+            if self._pressed_mod_sides:
                 self._poisoned = True
             return RecorderResult(kind="error", message=str(err))
 
         self.active = False
-        self._pressed_mods.clear()
+        self._pressed_mod_sides.clear()
         self._chord_mods.clear()
         self._poisoned = False
         return RecorderResult(
@@ -259,12 +281,12 @@ class ShortcutRecorder:
         if not self.active:
             return RecorderResult(kind="none")
 
-        mod = _GDK_MODIFIER_BY_NAME.get(key_name)
-        if mod is None:
+        mod_side = _GDK_MODIFIER_SIDE_BY_NAME.get(key_name)
+        if mod_side is None:
             return RecorderResult(kind="none")
 
-        self._pressed_mods.discard(mod)
-        if self._pressed_mods:
+        self._pressed_mod_sides.discard(mod_side)
+        if self._pressed_mod_sides:
             if self._poisoned:
                 return RecorderResult(kind="none")
             return RecorderResult(
@@ -336,17 +358,17 @@ def hotkey_mode_subtitle(hotkey: str) -> str:
 
 
 def format_macro_preview(trigger: str, replacement: str) -> str:
-    clean_trigger = trigger.strip()
+    clean_trigger = trigger.strip().lower()
     clean_replacement = replacement.strip()
     if not clean_trigger or not clean_replacement:
         return "ko → không · Ko → Không · KO → KHÔNG"
-    low_t = clean_trigger.lower()
-    low_r = clean_replacement
-    cap_t = low_t[:1].upper() + low_t[1:]
+    cap_t = clean_trigger[:1].upper() + clean_trigger[1:]
     cap_r = clean_replacement[:1].upper() + clean_replacement[1:]
+    if len(clean_trigger) == 1:
+        return f"{clean_trigger} → {clean_replacement} · {cap_t} → {cap_r}"
     up_t = clean_trigger.upper()
     up_r = clean_replacement.upper()
-    return f"{low_t} → {low_r} · {cap_t} → {cap_r} · {up_t} → {up_r}"
+    return f"{clean_trigger} → {clean_replacement} · {cap_t} → {cap_r} · {up_t} → {up_r}"
 
 
 def format_service_summary(service: dict) -> str:
@@ -370,14 +392,12 @@ def format_diagnostics_text(
 ) -> str:
     daemon = diag.get("daemon", {})
     tray = diag.get("tray", {})
-    candidates = diag.get("candidates", {})
     hotkey_text = safe_format_hotkey_label(toggle_hotkey)
     lines = [
         "VINput Diagnostics",
         f"Active hotkey: {hotkey_text} ({toggle_hotkey})",
         f"Daemon service: {format_service_summary(daemon)}",
-        f"Tray service: {format_service_summary(tray)}",
-        f"Candidate popup: {format_service_summary(candidates)}",
+        f"Tray & overlay service: {format_service_summary(tray)}",
         f"Socket: {diag.get('socket_path', '')} ({'present' if diag.get('socket_exists') else 'missing'})",
         f"Config: {diag.get('config_path', '')} ({'present' if diag.get('config_exists') else 'defaults'})",
     ]
@@ -466,6 +486,9 @@ class VinputWindow(Adw.ApplicationWindow):
             socket_path if socket_path is not None else ipc_client.default_socket_path()
         )
         self.config: config_store.DaemonConfig = self._load_initial_config()
+        self._last_config_stat: tuple[int, int, int] | None = (
+            config_store.stat_config_file(self.config_path)
+        )
         self._ui_theme: str = config_store.load_gui_theme(self.gui_prefs_path)
 
         self._style_manager = Adw.StyleManager.get_default()
@@ -480,6 +503,8 @@ class VinputWindow(Adw.ApplicationWindow):
         self._syncing_controls: bool = False
         self._watcher = ipc_client.AsyncSocketWatcher(self.socket_path)
         self._capture_lease = ipc_client.HotkeyCaptureLease(self.socket_path)
+        self._lease_requested: bool = False
+        self._lease_gen: int = 0
         self._recorder = ShortcutRecorder()
         self._recorder_error_msg: str | None = None
         self._conflict_cache_gen: int = 0
@@ -490,12 +515,33 @@ class VinputWindow(Adw.ApplicationWindow):
         self._capture_timeout_source_id: int | None = None
         self._restart_refresh_source_id: int | None = None
         self._restart_cancellable: Gio.Cancellable | None = None
-        self._candidates_sync_lock = threading.Lock()
-        self._pending_candidates_engines: list[str] | None = None
-        self._candidates_sync_running: bool = False
+        self._restart_req_id: int = 0
+        self._config_monitor: Gio.FileMonitor | None = None
+
+        self._diag_req_id: int = 0
+        self._diag_callbacks: list[Callable[[dict], None]] = []
+        self._diag_show_toast: bool = False
+        self._picker_req_id: int = 0
+        self._sim_req_id: int = 0
+        self._mode_req_id: int = 0
+        self._config_gen: int = 0
+        self._pending_config_writes: int = 0
+        self._io_queue: queue.Queue[Callable[[], None] | None] = queue.Queue()
+        self._io_stopped: bool = False
+        self._io_worker = threading.Thread(
+            target=self._run_io_worker,
+            daemon=True,
+        )
+        self._io_worker.start()
+        self._reads_lock = threading.Lock()
+        self._inflight_reads: int = 0
+        self._reads_idle = threading.Event()
+        self._reads_idle.set()
 
         self._current_page_id: str | None = None
         self._active_profile_tab: str = "auto-en"
+        self._active_sim_engine: str = "vi-telex"
+        self.sim_engine_buttons: dict[str, Gtk.Button] = {}
         self._nav_rows: dict[str, Gtk.ListBoxRow] = {}
         self._row_meta: dict[Gtk.ListBoxRow, tuple[str, str]] = {}
         self.profile_tab_buttons: dict[str, Gtk.Button] = {}
@@ -510,7 +556,11 @@ class VinputWindow(Adw.ApplicationWindow):
         self._apply_theme_preference(self._ui_theme, persist=False)
         self._install_key_capture_controller()
         self._sync_all_config_views()
+        self._update_profile_add_state()
+        self._update_macro_preview()
+        self._sync_sim_engine_buttons()
         self._update_live_mode_ui()
+        self._setup_config_monitor()
         self._refresh_diagnostics()
         self.select_page("general")
 
@@ -519,6 +569,135 @@ class VinputWindow(Adw.ApplicationWindow):
         self.connect("destroy", self._on_destroy)
         if connect_ipc:
             self._connect_ipc()
+
+    def _run_io_worker(self) -> None:
+        while True:
+            task = self._io_queue.get()
+            try:
+                if task is None:
+                    return
+                task()
+            finally:
+                self._io_queue.task_done()
+
+    def _enqueue_io(self, task: Callable[[], None]) -> None:
+        if self._io_stopped:
+            return
+        self._io_queue.put(task)
+
+    def _spawn_read_task(self, task: Callable[[], None]) -> None:
+        with self._reads_lock:
+            self._inflight_reads += 1
+            self._reads_idle.clear()
+
+        def _wrapped() -> None:
+            try:
+                task()
+            finally:
+                with self._reads_lock:
+                    self._inflight_reads -= 1
+                    if self._inflight_reads == 0:
+                        self._reads_idle.set()
+
+        threading.Thread(target=_wrapped, daemon=True).start()
+
+    def flush_background_tasks(self, timeout: float = 2.0) -> None:
+        import time
+
+        deadline = time.monotonic() + timeout
+        ctx = GLib.MainContext.default()
+        while time.monotonic() < deadline:
+            remaining = max(0.0, deadline - time.monotonic())
+            self._reads_idle.wait(timeout=min(remaining, 0.05))
+            if self._io_queue.unfinished_tasks > 0:
+                time.sleep(0.005)
+                continue
+            drained = False
+            while ctx.pending():
+                ctx.iteration(False)
+                drained = True
+            if (
+                self._reads_idle.is_set()
+                and self._io_queue.unfinished_tasks == 0
+                and not ctx.pending()
+            ):
+                if not drained:
+                    return
+        while ctx.pending():
+            ctx.iteration(False)
+
+    def _begin_config_op(self) -> int:
+        self._config_gen += 1
+        self._pending_config_writes += 1
+        return self._config_gen
+
+    def _finish_config_op(self, gen: int) -> bool:
+        if self._pending_config_writes > 0:
+            self._pending_config_writes -= 1
+        is_latest = (
+            not self._destroyed
+            and gen == self._config_gen
+            and self._pending_config_writes == 0
+        )
+        if is_latest:
+            self._last_ipc_event = None
+        return is_latest
+
+    def _setup_config_monitor(self) -> None:
+        if self._config_monitor is not None or self._destroyed:
+            return
+        parent = self.config_path.parent
+        try:
+            parent.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            return
+        if not parent.is_dir():
+            return
+        try:
+            monitor = Gio.File.new_for_path(str(parent)).monitor_directory(
+                Gio.FileMonitorFlags.WATCH_MOVES, None
+            )
+        except GLib.Error:
+            return
+        monitor.connect("changed", self._on_config_file_changed)
+        self._config_monitor = monitor
+
+    def _on_config_file_changed(
+        self,
+        _monitor: Gio.FileMonitor,
+        changed_file: Gio.File | None,
+        other_file: Gio.File | None,
+        _event_type: Gio.FileMonitorEvent,
+    ) -> None:
+        target_name = self.config_path.name
+        matched = (
+            changed_file is not None and changed_file.get_basename() == target_name
+        ) or (other_file is not None and other_file.get_basename() == target_name)
+        if matched and not self._destroyed:
+            self._reload_external_config_if_changed()
+
+    def _reload_external_config_if_changed(self, force: bool = False) -> bool:
+        if self._destroyed or self._pending_config_writes > 0:
+            return False
+        current_stat = config_store.stat_config_file(self.config_path)
+        if not force and current_stat == self._last_config_stat:
+            return False
+        if current_stat is None:
+            self._last_config_stat = None
+            return False
+        try:
+            fresh = config_store.load_config(self.config_path)
+        except (OSError, ValueError):
+            self._last_config_stat = current_stat
+            return False
+        self._last_config_stat = current_stat
+        self.config = fresh
+        self._invalidate_conflict_cache()
+        if self._live_state is not None:
+            self._sync_config_from_ipc_state(self._live_state)
+        self._sync_all_config_views()
+        self._update_macro_preview()
+        return True
 
     @contextmanager
     def _suppressing_control_signals(self) -> Iterator[None]:
@@ -574,8 +753,10 @@ class VinputWindow(Adw.ApplicationWindow):
         _window: Gtk.Window,
         _pspec: object,
     ) -> None:
+        if self._destroyed:
+            return
         if not self.is_active() and (
-            self._recorder.active or self._capture_lease.is_active
+            self._recorder.active or self._lease_requested or self._capture_lease.is_active
         ):
             self._stop_hotkey_recording()
 
@@ -614,7 +795,7 @@ class VinputWindow(Adw.ApplicationWindow):
         brand_box.add_css_class("vinput-brand-box")
         brand_title = Gtk.Label(label="VINput", xalign=0.0)
         brand_title.add_css_class("vinput-brand-title")
-        brand_subtitle = Gtk.Label(label="Wayland Telex", xalign=0.0)
+        brand_subtitle = Gtk.Label(label="Wayland Input", xalign=0.0)
         brand_subtitle.add_css_class("vinput-brand-subtitle")
         brand_box.append(brand_title)
         brand_box.append(brand_subtitle)
@@ -953,8 +1134,9 @@ class VinputWindow(Adw.ApplicationWindow):
 
         add_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         self.profile_add_entry = Gtk.Entry()
-        self.profile_add_entry.set_placeholder_text("app_id or glob*")
+        self.profile_add_entry.set_placeholder_text("app_id or prefix*")
         self.profile_add_entry.set_hexpand(True)
+        self.profile_add_entry.connect("changed", self._update_profile_add_state)
         self.profile_add_entry.connect("activate", self._on_add_active_profile_pattern)
         self.profile_add_btn = Gtk.Button(label="Add")
         self.profile_add_btn.add_css_class("vinput-btn-secondary")
@@ -962,6 +1144,13 @@ class VinputWindow(Adw.ApplicationWindow):
         add_bar.append(self.profile_add_entry)
         add_bar.append(self.profile_add_btn)
         header_inner.append(add_bar)
+
+        self.profile_validation_label = Gtk.Label(label="", xalign=0.0)
+        self.profile_validation_label.set_use_markup(False)
+        self.profile_validation_label.add_css_class("vinput-advisory-text")
+        self.profile_validation_label.set_wrap(True)
+        self.profile_validation_label.set_visible(False)
+        header_inner.append(self.profile_validation_label)
 
         header_row.set_child(header_inner)
         self.active_profile_group.add(header_row)
@@ -978,8 +1167,8 @@ class VinputWindow(Adw.ApplicationWindow):
 
         inputs_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         self.macro_trigger_entry = Gtk.Entry()
-        self.macro_trigger_entry.set_placeholder_text("Trigger")
-        self.macro_trigger_entry.set_width_chars(11)
+        self.macro_trigger_entry.set_placeholder_text("Trigger (a-z)")
+        self.macro_trigger_entry.set_width_chars(12)
         self.macro_trigger_entry.connect("changed", self._update_macro_preview)
         self.macro_trigger_entry.connect("activate", self._on_add_macro_clicked)
 
@@ -992,15 +1181,22 @@ class VinputWindow(Adw.ApplicationWindow):
         self.macro_replacement_entry.connect("changed", self._update_macro_preview)
         self.macro_replacement_entry.connect("activate", self._on_add_macro_clicked)
 
-        add_macro_btn = Gtk.Button(label="Add")
-        add_macro_btn.add_css_class("vinput-btn-primary")
-        add_macro_btn.connect("clicked", self._on_add_macro_clicked)
+        self.macro_add_btn = Gtk.Button(label="Add")
+        self.macro_add_btn.add_css_class("vinput-btn-primary")
+        self.macro_add_btn.connect("clicked", self._on_add_macro_clicked)
 
         inputs_row.append(self.macro_trigger_entry)
         inputs_row.append(arrow_lbl)
         inputs_row.append(self.macro_replacement_entry)
-        inputs_row.append(add_macro_btn)
+        inputs_row.append(self.macro_add_btn)
         composer_card.append(inputs_row)
+
+        self.macro_validation_label = Gtk.Label(label="", xalign=0.0)
+        self.macro_validation_label.set_use_markup(False)
+        self.macro_validation_label.add_css_class("vinput-advisory-text")
+        self.macro_validation_label.set_wrap(True)
+        self.macro_validation_label.set_visible(False)
+        composer_card.append(self.macro_validation_label)
 
         self.macro_preview_label = Gtk.Label(
             label=format_macro_preview("", ""),
@@ -1038,7 +1234,7 @@ class VinputWindow(Adw.ApplicationWindow):
         sandbox_title = Gtk.Label(label="Live Typing Area", xalign=0.0)
         sandbox_title.add_css_class("vinput-card-title")
         sandbox_sub = Gtk.Label(
-            label="Test Vietnamese Telex input, double-key undo, and Shift+Enter directly",
+            label="Test Vietnamese Telex, Chinese Pinyin, double-key undo, and Shift+Enter directly",
             xalign=0.0,
         )
         sandbox_sub.add_css_class("vinput-card-subtitle")
@@ -1056,13 +1252,13 @@ class VinputWindow(Adw.ApplicationWindow):
         self.sandbox_view = Gtk.TextView()
         self.sandbox_view.add_css_class("vinput-sandbox-view")
         self.sandbox_view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
-        self.sandbox_view.set_top_margin(8)
-        self.sandbox_view.set_bottom_margin(8)
-        self.sandbox_view.set_left_margin(10)
-        self.sandbox_view.set_right_margin(10)
+        self.sandbox_view.set_top_margin(10)
+        self.sandbox_view.set_bottom_margin(12)
+        self.sandbox_view.set_left_margin(12)
+        self.sandbox_view.set_right_margin(12)
 
         self.sandbox_placeholder = Gtk.Label(
-            label="Type Vietnamese here to test (nhungw, loook, turrn, Shift+Enter)...",
+            label="Type here to test (nhungw, loook, turrn, or switch to ZH for Pinyin)...",
             xalign=0.0,
             yalign=0.0,
         )
@@ -1089,28 +1285,47 @@ class VinputWindow(Adw.ApplicationWindow):
         sim_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         sim_card.add_css_class("vinput-inset-card")
 
+        sim_header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         sim_titles = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-        sim_title = Gtk.Label(label="Telex Engine Trace", xalign=0.0)
+        sim_titles.set_hexpand(True)
+        sim_title = Gtk.Label(label="Engine Trace", xalign=0.0)
         sim_title.add_css_class("vinput-card-title")
         sim_sub = Gtk.Label(
-            label="Inspect step-by-step Telex diff traces using wayland-vinput --simulate",
+            label="Inspect step-by-step engine traces using wayland-vinput --simulate",
             xalign=0.0,
         )
         sim_sub.add_css_class("vinput-card-subtitle")
         sim_titles.append(sim_title)
         sim_titles.append(sim_sub)
-        sim_card.append(sim_titles)
+
+        sim_engine_segmented = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
+        sim_engine_segmented.set_homogeneous(True)
+        sim_engine_segmented.add_css_class("vinput-theme-segmented")
+        sim_engine_segmented.set_valign(Gtk.Align.CENTER)
+        for eng_id, eng_label in SIM_ENGINE_OPTIONS:
+            eng_btn = Gtk.Button(label=eng_label)
+            eng_btn.add_css_class("vinput-theme-seg")
+            eng_btn.connect(
+                "clicked",
+                lambda _b, eid=eng_id: self.select_simulate_engine(eid),
+            )
+            sim_engine_segmented.append(eng_btn)
+            self.sim_engine_buttons[eng_id] = eng_btn
+
+        sim_header.append(sim_titles)
+        sim_header.append(sim_engine_segmented)
+        sim_card.append(sim_header)
 
         sim_controls = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         self.sim_entry = Gtk.Entry()
         self.sim_entry.set_text(DEFAULT_SIMULATE_INPUT)
         self.sim_entry.set_hexpand(True)
         self.sim_entry.connect("activate", self._on_simulate_clicked)
-        sim_btn = Gtk.Button(label="Simulate")
-        sim_btn.add_css_class("vinput-btn-primary")
-        sim_btn.connect("clicked", self._on_simulate_clicked)
+        self.sim_btn = Gtk.Button(label="Simulate")
+        self.sim_btn.add_css_class("vinput-btn-primary")
+        self.sim_btn.connect("clicked", self._on_simulate_clicked)
         sim_controls.append(self.sim_entry)
-        sim_controls.append(sim_btn)
+        sim_controls.append(self.sim_btn)
         sim_card.append(sim_controls)
 
         self.sim_output_view = Gtk.TextView()
@@ -1119,20 +1334,20 @@ class VinputWindow(Adw.ApplicationWindow):
         self.sim_output_view.set_cursor_visible(False)
         self.sim_output_view.set_monospace(True)
         self.sim_output_view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
-        self.sim_output_view.set_top_margin(8)
-        self.sim_output_view.set_bottom_margin(8)
-        self.sim_output_view.set_left_margin(10)
-        self.sim_output_view.set_right_margin(10)
+        self.sim_output_view.set_top_margin(10)
+        self.sim_output_view.set_bottom_margin(16)
+        self.sim_output_view.set_left_margin(12)
+        self.sim_output_view.set_right_margin(12)
         self.sim_output_view.get_buffer().set_text(
-            "Click Simulate to inspect the Telex engine diff trace."
+            "Click Simulate to inspect the engine trace."
         )
 
         self.sim_scroller = Gtk.ScrolledWindow()
         self.sim_scroller.add_css_class("vinput-trace-frame")
-        self.sim_scroller.set_min_content_height(104)
-        self.sim_scroller.set_max_content_height(200)
+        self.sim_scroller.set_min_content_height(120)
+        self.sim_scroller.set_max_content_height(240)
         self.sim_scroller.set_propagate_natural_height(True)
-        self.sim_scroller.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        self.sim_scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         self.sim_scroller.set_child(self.sim_output_view)
         sim_card.append(self.sim_scroller)
         page.append(sim_card)
@@ -1165,20 +1380,12 @@ class VinputWindow(Adw.ApplicationWindow):
         health_group.add(self.diag_daemon_row)
 
         self.diag_tray_row = Adw.ActionRow(use_markup=False)
-        self.diag_tray_row.set_title("Tray Service")
+        self.diag_tray_row.set_title("Tray & Overlay")
         self.diag_tray_badge = Gtk.Label(label="Unknown")
         self.diag_tray_badge.add_css_class("vinput-status-tag")
         self.diag_tray_badge.set_valign(Gtk.Align.CENTER)
         self.diag_tray_row.add_suffix(self.diag_tray_badge)
         health_group.add(self.diag_tray_row)
-
-        self.diag_candidates_row = Adw.ActionRow(use_markup=False)
-        self.diag_candidates_row.set_title("Candidate Popup")
-        self.diag_candidates_badge = Gtk.Label(label="Unknown")
-        self.diag_candidates_badge.add_css_class("vinput-status-tag")
-        self.diag_candidates_badge.set_valign(Gtk.Align.CENTER)
-        self.diag_candidates_row.add_suffix(self.diag_candidates_badge)
-        health_group.add(self.diag_candidates_row)
 
         self.diag_socket_row = Adw.ActionRow(use_markup=False)
         self.diag_socket_row.set_title("IPC Socket")
@@ -1219,7 +1426,7 @@ class VinputWindow(Adw.ApplicationWindow):
         return page
 
     def _activate_page(self, page_id: str, page_title: str) -> None:
-        if self._recorder.active or self._capture_lease.is_active:
+        if self._recorder.active or self._lease_requested or self._capture_lease.is_active:
             self._stop_hotkey_recording()
         self._current_page_id = page_id
         self.stack.set_visible_child_name(page_id)
@@ -1311,7 +1518,8 @@ class VinputWindow(Adw.ApplicationWindow):
     def _sync_all_config_views(self) -> None:
         self._sync_config_controls()
         self._update_live_mode_ui()
-        self._refresh_hotkey_ui()
+        if not self._recorder.active:
+            self._refresh_hotkey_ui()
         self._rebuild_active_profile_group()
         self._rebuild_macro_rows()
 
@@ -1368,15 +1576,35 @@ class VinputWindow(Adw.ApplicationWindow):
 
     def _on_hotkey_capture_timeout(self) -> bool:
         self._capture_timeout_source_id = None
-        if self._recorder.active or self._capture_lease.is_active:
+        if self._destroyed:
+            return False
+        if self._recorder.active or self._lease_requested or self._capture_lease.is_active:
             self._stop_hotkey_recording()
             self._show_toast("Shortcut recording timed out")
         return False
 
+    def _acquire_capture_lease_async(self) -> None:
+        self._lease_gen += 1
+        gen = self._lease_gen
+        self._lease_requested = True
+        sock = self.socket_path
+
+        def _work() -> None:
+            if self._destroyed or self._lease_gen != gen:
+                return
+            self._capture_lease.acquire(sock)
+
+        self._enqueue_io(_work)
+
+    def _release_capture_lease_async(self) -> None:
+        self._lease_gen += 1
+        self._lease_requested = False
+        self._enqueue_io(self._capture_lease.release)
+
     def _start_hotkey_recording(self) -> None:
         self._cancel_capture_timeout()
         self._recorder_error_msg = None
-        self._capture_lease.acquire(self.socket_path)
+        self._acquire_capture_lease_async()
         self._recorder.start()
         self._capture_timeout_source_id = GLib.timeout_add_seconds(
             HOTKEY_CAPTURE_TIMEOUT_SEC,
@@ -1385,10 +1613,12 @@ class VinputWindow(Adw.ApplicationWindow):
         self._refresh_hotkey_ui()
 
     def _stop_hotkey_recording(self, clear_error: bool = True) -> None:
+        if self._destroyed:
+            return
         self._cancel_capture_timeout()
         if self._recorder.active:
             self._recorder.cancel()
-        self._capture_lease.release()
+        self._release_capture_lease_async()
         if clear_error:
             self._recorder_error_msg = None
         self._refresh_hotkey_ui()
@@ -1434,7 +1664,7 @@ class VinputWindow(Adw.ApplicationWindow):
             self._refresh_hotkey_ui(preview_caps=result.keycaps)
         elif result.kind == "cancel":
             self._cancel_capture_timeout()
-            self._capture_lease.release()
+            self._release_capture_lease_async()
             self._recorder_error_msg = None
             self._refresh_hotkey_ui()
         elif result.kind == "error":
@@ -1442,7 +1672,7 @@ class VinputWindow(Adw.ApplicationWindow):
             self._refresh_hotkey_ui()
         elif result.kind == "commit":
             self._cancel_capture_timeout()
-            self._capture_lease.release()
+            self._release_capture_lease_async()
             self._recorder_error_msg = None
             self._apply_toggle_hotkey(result.hotkey)
 
@@ -1473,7 +1703,7 @@ class VinputWindow(Adw.ApplicationWindow):
 
     def _on_preset_selected(self, preset_key: str) -> None:
         self.presets_popover.popdown()
-        if self._recorder.active or self._capture_lease.is_active:
+        if self._recorder.active or self._lease_requested or self._capture_lease.is_active:
             self._stop_hotkey_recording()
         self._apply_toggle_hotkey(preset_key)
 
@@ -1489,42 +1719,101 @@ class VinputWindow(Adw.ApplicationWindow):
         self.config.toggle_hotkey = canonical
         self._invalidate_conflict_cache()
         self._recorder_error_msg = None
+        self._refresh_hotkey_ui()
+
+        if self._destroyed or self._io_stopped:
+            return
+        gen = self._begin_config_op()
+        sock = self.socket_path
+        cfg_path = self.config_path
         label = safe_format_hotkey_label(canonical)
 
-        try:
-            reply = ipc_client.send_command(
-                {
-                    "cmd": "set_toggle_hotkey",
-                    "hotkey": canonical,
-                    "persist": True,
-                },
-                self.socket_path,
-            )
-        except OSError:
+        def _work() -> None:
+            reply: dict | None = None
+            fresh_cfg: config_store.DaemonConfig | None = None
+            saved_stat: tuple[int, int, int] | None = None
+            save_err: str | None = None
+            offline = False
             try:
-                config_store.save_config_atomic(self.config, self.config_path)
-            except (OSError, ValueError) as err:
+                reply = ipc_client.send_command(
+                    {
+                        "cmd": "set_toggle_hotkey",
+                        "hotkey": canonical,
+                        "persist": True,
+                    },
+                    sock,
+                )
+                saved_stat = config_store.stat_config_file(cfg_path)
+            except OSError:
+                offline = True
+                try:
+                    fresh_cfg, _ = config_store.update_config_atomic(
+                        lambda c: setattr(c, "toggle_hotkey", canonical),
+                        cfg_path,
+                    )
+                    saved_stat = config_store.stat_config_file(cfg_path)
+                except (OSError, ValueError) as err:
+                    save_err = str(err)
+
+            GLib.idle_add(
+                self._on_apply_toggle_hotkey_done,
+                gen,
+                previous,
+                label,
+                offline,
+                reply,
+                fresh_cfg,
+                saved_stat,
+                save_err,
+            )
+
+        self._enqueue_io(_work)
+
+    def _on_apply_toggle_hotkey_done(
+        self,
+        gen: int,
+        previous: str,
+        label: str,
+        offline: bool,
+        reply: dict | None,
+        fresh_cfg: config_store.DaemonConfig | None,
+        saved_stat: tuple[int, int, int] | None,
+        save_err: str | None,
+    ) -> bool:
+        if not self._finish_config_op(gen):
+            return False
+        if saved_stat is not None:
+            self._last_config_stat = saved_stat
+            self._setup_config_monitor()
+        if offline:
+            if save_err is not None:
                 self.config.toggle_hotkey = previous
                 self._invalidate_conflict_cache()
                 self._refresh_hotkey_ui()
-                self._show_toast(f"Failed to save hotkey: {err}")
-                return
-            self._refresh_hotkey_ui()
+                self._show_toast(f"Failed to save hotkey: {save_err}")
+                return False
+            if fresh_cfg is not None:
+                self.config = fresh_cfg
+                self._sync_all_config_views()
+            else:
+                self._refresh_hotkey_ui()
             self._show_toast(f"Toggle hotkey set to {label} (saved; daemon offline)")
-            return
+            return False
 
-        if reply.get("ok") is False:
+        if reply is not None and reply.get("ok") is False:
             self.config.toggle_hotkey = previous
             self._invalidate_conflict_cache()
             self._refresh_hotkey_ui()
             self._show_toast(
                 f"Daemon rejected hotkey: {reply.get('error', 'unknown')}"
             )
-            return
+            return False
 
-        self._apply_ipc_event(reply)
+        if reply is not None:
+            self._apply_ipc_event(reply)
         self._refresh_hotkey_ui()
         self._show_toast(f"Toggle hotkey set to {label}")
+        return False
 
     def _sync_config_from_ipc_state(self, state: dict) -> tuple[bool, bool]:
         hotkey_changed = False
@@ -1583,8 +1872,9 @@ class VinputWindow(Adw.ApplicationWindow):
 
         for btn in all_seg_buttons:
             btn.remove_css_class("active-vi")
+            btn.remove_css_class("active-zh")
             btn.remove_css_class("active-en")
-        for cls in ("mode-vi", "mode-en", "mode-off"):
+        for cls in ("mode-vi", "mode-zh", "mode-en", "mode-off"):
             self.focus_mode_label.remove_css_class(cls)
         for cls in ("online", "offline"):
             self.conn_dot.remove_css_class(cls)
@@ -1614,13 +1904,14 @@ class VinputWindow(Adw.ApplicationWindow):
         self.focus_profile_label.set_label(profile_label)
 
         if active_engine is not None:
+            is_zh = active_engine == "zh-pinyin"
             active_btn = self.mode_seg_buttons.get(active_engine)
             if active_btn is not None:
-                active_btn.add_css_class("active-vi")
+                active_btn.add_css_class("active-zh" if is_zh else "active-vi")
             self.focus_mode_label.set_label(
                 config_store.engine_display_name(active_engine)
             )
-            self.focus_mode_label.add_css_class("mode-vi")
+            self.focus_mode_label.add_css_class("mode-zh" if is_zh else "mode-vi")
         else:
             if self.seg_en_btn is not None:
                 self.seg_en_btn.add_css_class("active-en")
@@ -1628,18 +1919,31 @@ class VinputWindow(Adw.ApplicationWindow):
             self.focus_mode_label.add_css_class("mode-en")
 
     def _apply_ipc_event(self, event: dict) -> None:
-        if "enabled" not in event:
+        if self._destroyed or "enabled" not in event:
             return
         self._live_state = event
         stripped = {k: v for k, v in event.items() if k != "candidate"}
-        if stripped == self._last_ipc_event:
+        if self._pending_config_writes > 0:
+            if stripped == self._last_ipc_event:
+                return
+            self._last_ipc_event = stripped
+            self._update_live_mode_ui()
+            return
+        disk_changed = (
+            config_store.stat_config_file(self.config_path) != self._last_config_stat
+        )
+        if stripped == self._last_ipc_event and not disk_changed:
             return
         self._last_ipc_event = stripped
+        reloaded = False
+        if disk_changed:
+            reloaded = self._reload_external_config_if_changed()
         hotkey_changed, engines_changed = self._sync_config_from_ipc_state(event)
-        self._sync_config_controls()
-        self._update_live_mode_ui()
-        if (hotkey_changed or engines_changed) and not self._recorder.active:
-            self._refresh_hotkey_ui()
+        if not reloaded:
+            self._sync_config_controls()
+            self._update_live_mode_ui()
+            if (hotkey_changed or engines_changed) and not self._recorder.active:
+                self._refresh_hotkey_ui()
 
     def _connect_ipc(self) -> None:
         if self._destroyed:
@@ -1674,8 +1978,14 @@ class VinputWindow(Adw.ApplicationWindow):
         )
 
     def _on_ipc_io(self, _source: int, condition: GLib.IOCondition) -> bool:
+        if self._destroyed:
+            self._watch_source_id = None
+            return False
         events, alive = self._watcher.drain_events()
         for event in events:
+            if self._destroyed:
+                self._watch_source_id = None
+                return False
             self._apply_ipc_event(event)
 
         dead_flags = GLib.IOCondition.HUP | GLib.IOCondition.ERR
@@ -1684,8 +1994,9 @@ class VinputWindow(Adw.ApplicationWindow):
             self._watcher.close()
             self._live_state = None
             self._last_ipc_event = None
-            self._update_live_mode_ui()
-            self._schedule_reconnect()
+            if not self._destroyed:
+                self._update_live_mode_ui()
+                self._schedule_reconnect()
             return False
         return True
 
@@ -1714,6 +2025,7 @@ class VinputWindow(Adw.ApplicationWindow):
             self._reconnect_source_id = None
 
     def _cancel_restart_tasks(self) -> None:
+        self._restart_req_id += 1
         if self._restart_cancellable is not None:
             self._restart_cancellable.cancel()
             self._restart_cancellable = None
@@ -1724,11 +2036,21 @@ class VinputWindow(Adw.ApplicationWindow):
     def _cleanup_ipc(self) -> None:
         self._cancel_capture_timeout()
         self._cancel_restart_tasks()
+        self._diag_callbacks.clear()
+        self._diag_show_toast = False
         if self._dark_handler_id is not None:
             self._style_manager.disconnect(self._dark_handler_id)
             self._dark_handler_id = None
-        self._capture_lease.release()
+        if self._config_monitor is not None:
+            self._config_monitor.cancel()
+            self._config_monitor = None
+        self._lease_gen += 1
+        self._lease_requested = False
         self._recorder.cancel()
+        if not self._io_stopped:
+            self._io_stopped = True
+            self._io_queue.put(self._capture_lease.release)
+            self._io_queue.put(None)
         self._remove_watch()
         self._cancel_reconnect()
         self._watcher.close()
@@ -1747,35 +2069,92 @@ class VinputWindow(Adw.ApplicationWindow):
         self._destroyed = True
         self._cleanup_ipc()
 
-    def _persist_and_reload(
+    def _persist_mutation(
         self,
+        mutator: Callable[[config_store.DaemonConfig], object],
         toast_message: str,
         previous_config: config_store.DaemonConfig | None = None,
+    ) -> None:
+        if self._destroyed or self._io_stopped:
+            return
+        gen = self._begin_config_op()
+        cfg_path = self.config_path
+        sock = self.socket_path
+
+        def _work() -> None:
+            fresh_cfg: config_store.DaemonConfig | None = None
+            saved_stat: tuple[int, int, int] | None = None
+            save_err: str | None = None
+            reply: dict | None = None
+            offline = False
+            try:
+                fresh_cfg, _ = config_store.update_config_atomic(mutator, cfg_path)
+                saved_stat = config_store.stat_config_file(cfg_path)
+            except (OSError, ValueError) as err:
+                save_err = str(err)
+            else:
+                try:
+                    reply = ipc_client.send_command({"cmd": "reload_config"}, sock)
+                except OSError:
+                    offline = True
+
+            GLib.idle_add(
+                self._on_persist_mutation_done,
+                gen,
+                toast_message,
+                previous_config,
+                fresh_cfg,
+                saved_stat,
+                save_err,
+                offline,
+                reply,
+            )
+
+        self._enqueue_io(_work)
+
+    def _on_persist_mutation_done(
+        self,
+        gen: int,
+        toast_message: str,
+        previous_config: config_store.DaemonConfig | None,
+        fresh_cfg: config_store.DaemonConfig | None,
+        saved_stat: tuple[int, int, int] | None,
+        save_err: str | None,
+        offline: bool,
+        reply: dict | None,
     ) -> bool:
-        try:
-            config_store.save_config_atomic(self.config, self.config_path)
-        except (OSError, ValueError) as err:
+        if not self._finish_config_op(gen):
+            if not self._destroyed and save_err is not None:
+                self._show_toast(f"Failed to save config: {save_err}")
+            return False
+        if save_err is not None:
             if previous_config is not None:
                 self.config = previous_config
                 self._sync_all_config_views()
-            self._show_toast(f"Failed to save config: {err}")
+                self._update_macro_preview()
+            self._show_toast(f"Failed to save config: {save_err}")
             return False
 
-        try:
-            reply = ipc_client.send_command({"cmd": "reload_config"}, self.socket_path)
-        except OSError:
-            self._show_toast(f"{toast_message} (saved; daemon offline)")
-            return True
+        if saved_stat is not None:
+            self._last_config_stat = saved_stat
+            self._setup_config_monitor()
+        if fresh_cfg is not None:
+            self.config = fresh_cfg
+            self._sync_all_config_views()
+            self._update_macro_preview()
 
-        if reply.get("ok") is False:
+        if offline:
+            self._show_toast(f"{toast_message} (saved; daemon offline)")
+            return False
+        if reply is not None and reply.get("ok") is False:
             self._show_toast(
                 f"Saved, but daemon reload failed: {reply.get('error', 'unknown')}"
             )
-            return True
-
-        self._apply_ipc_event(reply)
+            return False
+        if reply is not None:
+            self._apply_ipc_event(reply)
         self._show_toast(toast_message)
-        return True
+        return False
 
     def _on_nav_row_selected(
         self,
@@ -1789,30 +2168,51 @@ class VinputWindow(Adw.ApplicationWindow):
             self._activate_page(*meta)
 
     def _set_live_engine(self, engine_id: str | None) -> None:
-        try:
-            reply = ipc_client.send_command(
-                {"cmd": "set_active_engine", "engine": engine_id},
-                self.socket_path,
-            )
-        except OSError:
+        self._mode_req_id += 1
+        req_id = self._mode_req_id
+        sock = self.socket_path
+
+        def _work() -> None:
+            reply: dict | None = None
+            offline = False
+            try:
+                reply = ipc_client.send_command(
+                    {"cmd": "set_active_engine", "engine": engine_id},
+                    sock,
+                )
+            except OSError:
+                offline = True
+            GLib.idle_add(self._on_set_live_engine_done, req_id, offline, reply)
+
+        self._enqueue_io(_work)
+
+    def _on_set_live_engine_done(
+        self,
+        req_id: int,
+        offline: bool,
+        reply: dict | None,
+    ) -> bool:
+        if self._destroyed or req_id != self._mode_req_id:
+            return False
+        if offline:
             self._show_toast("Daemon is offline")
-            return
-        if reply.get("ok") is False:
+            return False
+        if reply is not None and reply.get("ok") is False:
             self._show_toast(f"Mode change failed: {reply.get('error', 'unknown')}")
-            return
-        self._apply_ipc_event(reply)
+            return False
+        if reply is not None:
+            self._apply_ipc_event(reply)
+        return False
 
     def _on_engine_toggled(self, engine_id: str, row: Adw.SwitchRow) -> None:
         if self._syncing_controls:
             return
         want_enabled = row.get_active()
-        current_set = set(self.config.enabled_engines)
-        target_set = (current_set | {engine_id}) if want_enabled else (current_set - {engine_id})
-        next_engines = [
-            spec_id
-            for spec_id, _, _, _ in config_store.ENGINE_SPECS
-            if spec_id in target_set
-        ]
+        next_engines = config_store.toggle_enabled_engine(
+            self.config.enabled_engines,
+            engine_id,
+            want_enabled,
+        )
         if not next_engines:
             self._sync_config_controls()
             self._show_toast("At least one input language must stay enabled")
@@ -1823,38 +2223,106 @@ class VinputWindow(Adw.ApplicationWindow):
 
         previous_engines = list(self.config.enabled_engines)
         self.config.enabled_engines = next_engines
+        self._sync_config_controls()
+        self._update_live_mode_ui()
+        self._refresh_hotkey_ui()
+
         display_name = config_store.engine_display_name(engine_id)
         state_label = "enabled" if want_enabled else "disabled"
+        if self._destroyed or self._io_stopped:
+            return
+        gen = self._begin_config_op()
+        sock = self.socket_path
+        cfg_path = self.config_path
+        target_engines = list(next_engines)
 
-        try:
-            reply = ipc_client.send_command(
-                {
-                    "cmd": "set_enabled_engines",
-                    "engines": next_engines,
-                    "persist": True,
-                },
-                self.socket_path,
-            )
-        except OSError:
+        def _work() -> None:
+            reply: dict | None = None
+            fresh_cfg: config_store.DaemonConfig | None = None
+            saved_stat: tuple[int, int, int] | None = None
+            save_err: str | None = None
+            offline = False
             try:
-                config_store.save_config_atomic(self.config, self.config_path)
-            except (OSError, ValueError) as err:
+                reply = ipc_client.send_command(
+                    {
+                        "cmd": "set_enabled_engines",
+                        "engines": target_engines,
+                        "persist": True,
+                    },
+                    sock,
+                )
+                saved_stat = config_store.stat_config_file(cfg_path)
+            except OSError:
+                offline = True
+                try:
+                    fresh_cfg, _ = config_store.update_config_atomic(
+                        lambda c: setattr(
+                            c,
+                            "enabled_engines",
+                            config_store.toggle_enabled_engine(
+                                c.enabled_engines, engine_id, want_enabled
+                            )
+                            or list(target_engines),
+                        ),
+                        cfg_path,
+                    )
+                    saved_stat = config_store.stat_config_file(cfg_path)
+                except (OSError, ValueError) as err:
+                    save_err = str(err)
+
+            GLib.idle_add(
+                self._on_engine_toggled_done,
+                gen,
+                previous_engines,
+                display_name,
+                state_label,
+                offline,
+                reply,
+                fresh_cfg,
+                saved_stat,
+                save_err,
+            )
+
+        self._enqueue_io(_work)
+
+    def _on_engine_toggled_done(
+        self,
+        gen: int,
+        previous_engines: list[str],
+        display_name: str,
+        state_label: str,
+        offline: bool,
+        reply: dict | None,
+        fresh_cfg: config_store.DaemonConfig | None,
+        saved_stat: tuple[int, int, int] | None,
+        save_err: str | None,
+    ) -> bool:
+        if not self._finish_config_op(gen):
+            return False
+        if saved_stat is not None:
+            self._last_config_stat = saved_stat
+            self._setup_config_monitor()
+        if offline:
+            if save_err is not None:
                 self.config.enabled_engines = previous_engines
                 self._sync_config_controls()
                 self._update_live_mode_ui()
                 self._refresh_hotkey_ui()
-                self._show_toast(f"Failed to save config: {err}")
-                return
-            self._sync_config_controls()
-            self._update_live_mode_ui()
-            self._refresh_hotkey_ui()
-            self._sync_candidates_service_async(next_engines)
+                self._show_toast(f"Failed to save config: {save_err}")
+                return False
+            if fresh_cfg is not None:
+                self.config = fresh_cfg
+                self._sync_all_config_views()
+            else:
+                self._sync_config_controls()
+                self._update_live_mode_ui()
+                self._refresh_hotkey_ui()
             self._show_toast(
                 f"{display_name} {state_label} (saved; daemon offline)"
             )
-            return
+            return False
 
-        if reply.get("ok") is False:
+        if reply is not None and reply.get("ok") is False:
             self.config.enabled_engines = previous_engines
             self._sync_config_controls()
             self._update_live_mode_ui()
@@ -1862,65 +2330,83 @@ class VinputWindow(Adw.ApplicationWindow):
             self._show_toast(
                 f"Daemon rejected update: {reply.get('error', 'unknown')}"
             )
-            return
+            return False
 
-        self._apply_ipc_event(reply)
+        if reply is not None:
+            self._apply_ipc_event(reply)
         self._refresh_hotkey_ui()
-        self._sync_candidates_service_async(list(self.config.enabled_engines))
         self._show_toast(f"{display_name} {state_label}")
-
-    def _sync_candidates_service_async(self, enabled_engines: list[str]) -> None:
-        snapshot = list(enabled_engines)
-        with self._candidates_sync_lock:
-            self._pending_candidates_engines = snapshot
-            if self._candidates_sync_running:
-                return
-            self._candidates_sync_running = True
-
-        def worker() -> None:
-            try:
-                while True:
-                    with self._candidates_sync_lock:
-                        target = self._pending_candidates_engines
-                        self._pending_candidates_engines = None
-                        if target is None:
-                            self._candidates_sync_running = False
-                            return
-                    config_store.sync_candidates_service(target)
-                    if not self._destroyed:
-                        GLib.idle_add(self._refresh_diagnostics)
-            finally:
-                with self._candidates_sync_lock:
-                    self._candidates_sync_running = False
-
-        try:
-            threading.Thread(target=worker, daemon=False).start()
-        except RuntimeError:
-            with self._candidates_sync_lock:
-                self._candidates_sync_running = False
+        return False
 
     def _on_reload_clicked(self, _btn: Gtk.Button) -> None:
-        if self._recorder.active or self._capture_lease.is_active:
-            self._stop_hotkey_recording()
-        try:
-            self.config = config_store.load_config(self.config_path)
-        except (OSError, ValueError) as err:
-            self._show_toast(f"Config error: {err}")
+        if self._destroyed or self._io_stopped:
             return
+        if self._recorder.active or self._lease_requested or self._capture_lease.is_active:
+            self._stop_hotkey_recording()
+
+        gen = self._begin_config_op()
+        cfg_path = self.config_path
+        sock = self.socket_path
+
+        def _work() -> None:
+            fresh_cfg: config_store.DaemonConfig | None = None
+            loaded_stat: tuple[int, int, int] | None = None
+            load_err: str | None = None
+            reply: dict | None = None
+            offline = False
+            try:
+                fresh_cfg = config_store.load_config(cfg_path)
+                loaded_stat = config_store.stat_config_file(cfg_path)
+            except (OSError, ValueError) as err:
+                load_err = str(err)
+            else:
+                try:
+                    reply = ipc_client.send_command({"cmd": "reload_config"}, sock)
+                except OSError:
+                    offline = True
+            GLib.idle_add(
+                self._on_reload_done,
+                gen,
+                fresh_cfg,
+                loaded_stat,
+                load_err,
+                offline,
+                reply,
+            )
+
+        self._enqueue_io(_work)
+
+    def _on_reload_done(
+        self,
+        gen: int,
+        fresh_cfg: config_store.DaemonConfig | None,
+        loaded_stat: tuple[int, int, int] | None,
+        load_err: str | None,
+        offline: bool,
+        reply: dict | None,
+    ) -> bool:
+        if not self._finish_config_op(gen):
+            return False
+        if load_err is not None:
+            self._show_toast(f"Config error: {load_err}")
+            return False
+        if fresh_cfg is not None:
+            self.config = fresh_cfg
+        self._last_config_stat = loaded_stat
         self._invalidate_conflict_cache()
         self._sync_all_config_views()
-
-        try:
-            reply = ipc_client.send_command({"cmd": "reload_config"}, self.socket_path)
-        except OSError:
+        self._update_macro_preview()
+        if offline:
             self._show_toast("Reloaded config from disk (daemon offline)")
-            return
-        if reply.get("ok") is False:
+            return False
+        if reply is not None and reply.get("ok") is False:
             self._show_toast(f"Daemon reload failed: {reply.get('error', 'unknown')}")
-            return
-        self._apply_ipc_event(reply)
+            return False
+        if reply is not None:
+            self._apply_ipc_event(reply)
         self._refresh_hotkey_ui()
         self._show_toast("Configuration reloaded")
+        return False
 
     def _on_strict_undo_toggled(self, row: Adw.SwitchRow, _pspec: object) -> None:
         if self._syncing_controls:
@@ -1931,30 +2417,85 @@ class VinputWindow(Adw.ApplicationWindow):
         self.config.restore_double_tone_undo = restore_val
         state_label = "enabled" if strict_enabled else "disabled"
 
-        try:
-            reply = ipc_client.send_command(
-                {
-                    "cmd": "set_restore_double_tone_undo",
-                    "enabled": restore_val,
-                    "persist": True,
-                },
-                self.socket_path,
-            )
-        except OSError:
+        if self._destroyed or self._io_stopped:
+            return
+        gen = self._begin_config_op()
+        sock = self.socket_path
+        cfg_path = self.config_path
+
+        def _work() -> None:
+            reply: dict | None = None
+            fresh_cfg: config_store.DaemonConfig | None = None
+            saved_stat: tuple[int, int, int] | None = None
+            save_err: str | None = None
+            offline = False
             try:
-                config_store.save_config_atomic(self.config, self.config_path)
-            except (OSError, ValueError) as err:
+                reply = ipc_client.send_command(
+                    {
+                        "cmd": "set_restore_double_tone_undo",
+                        "enabled": restore_val,
+                        "persist": True,
+                    },
+                    sock,
+                )
+                saved_stat = config_store.stat_config_file(cfg_path)
+            except OSError:
+                offline = True
+                try:
+                    fresh_cfg, _ = config_store.update_config_atomic(
+                        lambda c: setattr(c, "restore_double_tone_undo", restore_val),
+                        cfg_path,
+                    )
+                    saved_stat = config_store.stat_config_file(cfg_path)
+                except (OSError, ValueError) as err:
+                    save_err = str(err)
+
+            GLib.idle_add(
+                self._on_strict_undo_done,
+                gen,
+                previous_restore,
+                state_label,
+                offline,
+                reply,
+                fresh_cfg,
+                saved_stat,
+                save_err,
+            )
+
+        self._enqueue_io(_work)
+
+    def _on_strict_undo_done(
+        self,
+        gen: int,
+        previous_restore: bool,
+        state_label: str,
+        offline: bool,
+        reply: dict | None,
+        fresh_cfg: config_store.DaemonConfig | None,
+        saved_stat: tuple[int, int, int] | None,
+        save_err: str | None,
+    ) -> bool:
+        if not self._finish_config_op(gen):
+            return False
+        if saved_stat is not None:
+            self._last_config_stat = saved_stat
+            self._setup_config_monitor()
+        if offline:
+            if save_err is not None:
                 self.config.restore_double_tone_undo = previous_restore
                 with self._suppressing_control_signals():
                     self.strict_undo_row.set_active(
                         not self.config.restore_double_tone_undo
                     )
-                self._show_toast(f"Failed to save config: {err}")
-                return
+                self._show_toast(f"Failed to save config: {save_err}")
+                return False
+            if fresh_cfg is not None:
+                self.config = fresh_cfg
+                self._sync_all_config_views()
             self._show_toast(f"Strict Telex Undo {state_label} (saved; daemon offline)")
-            return
+            return False
 
-        if reply.get("ok") is False:
+        if reply is not None and reply.get("ok") is False:
             self.config.restore_double_tone_undo = previous_restore
             with self._suppressing_control_signals():
                 self.strict_undo_row.set_active(
@@ -1963,10 +2504,12 @@ class VinputWindow(Adw.ApplicationWindow):
             self._show_toast(
                 f"Daemon rejected update: {reply.get('error', 'unknown')}"
             )
-            return
+            return False
 
-        self._apply_ipc_event(reply)
+        if reply is not None:
+            self._apply_ipc_event(reply)
         self._show_toast(f"Strict Telex Undo {state_label}")
+        return False
 
     def _on_default_profile_changed(self, row: Adw.ComboRow, _pspec: object) -> None:
         if self._syncing_controls:
@@ -1979,7 +2522,11 @@ class VinputWindow(Adw.ApplicationWindow):
             return
         previous = copy.deepcopy(self.config)
         self.config.default_profile = key
-        self._persist_and_reload(f"Default profile set to {label}", previous)
+        self._persist_mutation(
+            lambda c: setattr(c, "default_profile", key),
+            f"Default profile set to {label}",
+            previous,
+        )
 
     def _on_strategy_changed(self, row: Adw.ComboRow, _pspec: object) -> None:
         if self._syncing_controls:
@@ -1992,7 +2539,11 @@ class VinputWindow(Adw.ApplicationWindow):
             return
         previous = copy.deepcopy(self.config)
         self.config.browser_safe_strategy = key
-        self._persist_and_reload(f"Browser-safe strategy set to {label}", previous)
+        self._persist_mutation(
+            lambda c: setattr(c, "browser_safe_strategy", key),
+            f"Browser-safe strategy set to {label}",
+            previous,
+        )
 
     def _patterns_for_profile(self, profile: str) -> list[str]:
         return self.config.apps_for_profile(profile)
@@ -2060,49 +2611,101 @@ class VinputWindow(Adw.ApplicationWindow):
             self.active_profile_group.add(row)
             self._profile_dynamic_rows.append(row)
 
-    def _on_add_active_profile_pattern(self, _widget: object = None) -> None:
-        pattern = self.profile_add_entry.get_text().strip()
-        if not pattern:
-            self._show_toast("Enter an app_id or glob* pattern")
+    def _update_profile_add_state(self, _entry: object = None) -> None:
+        raw = self.profile_add_entry.get_text()
+        if not raw.strip():
+            self.profile_add_entry.remove_css_class("invalid")
+            self.profile_validation_label.set_label("")
+            self.profile_validation_label.set_visible(False)
+            self.profile_add_btn.set_sensitive(False)
             return
+        err = config_store.app_pattern_error(raw)
+        if err is not None:
+            self.profile_add_entry.add_css_class("invalid")
+            self.profile_validation_label.set_label(err)
+            self.profile_validation_label.set_visible(True)
+            self.profile_add_btn.set_sensitive(False)
+            return
+        self.profile_add_entry.remove_css_class("invalid")
+        self.profile_validation_label.set_label("")
+        self.profile_validation_label.set_visible(False)
+        self.profile_add_btn.set_sensitive(True)
+
+    def _on_add_active_profile_pattern(self, _widget: object = None) -> None:
+        raw = self.profile_add_entry.get_text()
+        err = config_store.app_pattern_error(raw)
+        if err is not None:
+            self._update_profile_add_state()
+            self._show_toast(err)
+            return
+        pattern = raw.strip()
         profile_key = self._active_profile_tab
         previous = copy.deepcopy(self.config)
         config_store.set_app_profile(self.config, pattern, profile_key)
         self._rebuild_active_profile_group()
-        if self._persist_and_reload(
+        self.profile_add_entry.set_text("")
+        self._update_profile_add_state()
+        self._persist_mutation(
+            lambda c: config_store.set_app_profile(c, pattern, profile_key),
             f"Added {pattern} to {profile_display_name(profile_key)}",
             previous,
-        ):
-            self.profile_add_entry.set_text("")
+        )
 
     def _on_remove_profile_pattern(self, pattern: str, profile_key: str) -> None:
         previous = copy.deepcopy(self.config)
         if not config_store.remove_app_pattern(self.config, pattern, profile_key):
             return
         self._rebuild_active_profile_group()
-        self._persist_and_reload(
+        self._persist_mutation(
+            lambda c: config_store.remove_app_pattern(c, pattern, profile_key),
             f"Removed {pattern} from {profile_display_name(profile_key)}",
             previous,
         )
 
     def _refresh_window_picker(self, _popover: Gtk.Popover) -> None:
+        if self._destroyed:
+            return
         _clear_box(self.window_picker_box)
 
         heading = Gtk.Label(label="Open Niri Windows", xalign=0.0)
         heading.add_css_class("vinput-card-title")
         self.window_picker_box.append(heading)
 
-        windows = config_store.list_niri_windows()
-        if not windows:
+        loading = Gtk.Label(label="Loading open windows...", xalign=0.0)
+        loading.add_css_class("vinput-card-subtitle")
+        self.window_picker_box.append(loading)
+
+        self._picker_req_id += 1
+        req_id = self._picker_req_id
+
+        def _work() -> None:
+            windows = config_store.list_niri_windows()
+            GLib.idle_add(self._apply_window_picker_results, req_id, windows)
+
+        self._spawn_read_task(_work)
+
+    def _apply_window_picker_results(self, req_id: int, windows: list[dict]) -> bool:
+        if self._destroyed or req_id != self._picker_req_id:
+            return False
+
+        _clear_box(self.window_picker_box)
+
+        heading = Gtk.Label(label="Open Niri Windows", xalign=0.0)
+        heading.add_css_class("vinput-card-title")
+        self.window_picker_box.append(heading)
+
+        visible_windows = config_store.filter_picker_windows(windows)
+        if not visible_windows:
             empty = Gtk.Label(label="No open Niri windows detected", xalign=0.0)
             empty.add_css_class("vinput-card-subtitle")
             self.window_picker_box.append(empty)
-            return
+            return False
 
-        for win in windows:
+        for win in visible_windows:
             app_id = str(win.get("app_id", ""))
             title = str(win.get("title", ""))
             is_focused = bool(win.get("is_focused", False))
+            matched_profile = config_store.profile_for_app(self.config, app_id)
 
             card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
             card.add_css_class("vinput-picker-row")
@@ -2136,8 +2739,8 @@ class VinputWindow(Adw.ApplicationWindow):
             ):
                 btn = Gtk.Button(label=short_label)
                 btn.add_css_class("vinput-picker-assign-btn")
-                if prof_key == self._active_profile_tab:
-                    btn.add_css_class("current-tab")
+                if prof_key == matched_profile:
+                    btn.add_css_class("matched-profile")
                 btn.connect(
                     "clicked",
                     lambda _b, aid=app_id, pkey=prof_key: self._on_assign_window_profile(
@@ -2147,25 +2750,59 @@ class VinputWindow(Adw.ApplicationWindow):
                 actions.append(btn)
             card.append(actions)
             self.window_picker_box.append(card)
+        return False
 
     def _on_assign_window_profile(self, app_id: str, profile_key: str) -> None:
+        if config_store.app_pattern_error(app_id) is not None:
+            return
         previous = copy.deepcopy(self.config)
         config_store.set_app_profile(self.config, app_id, profile_key)
         self.window_picker_popover.popdown()
         self._active_profile_tab = profile_key
         self._rebuild_active_profile_group()
-        self._persist_and_reload(
+        self._persist_mutation(
+            lambda c: config_store.set_app_profile(c, app_id, profile_key),
             f"Assigned {app_id} to {profile_display_name(profile_key)}",
             previous,
         )
 
-    def _update_macro_preview(self, _entry: Gtk.Editable) -> None:
+    def _update_macro_preview(self, _entry: object = None) -> None:
+        raw_trigger = self.macro_trigger_entry.get_text()
+        raw_replacement = self.macro_replacement_entry.get_text()
+        trimmed_trigger = raw_trigger.strip()
+        trimmed_replacement = raw_replacement.strip()
+
+        if not trimmed_trigger:
+            self.macro_trigger_entry.remove_css_class("invalid")
+            self.macro_validation_label.set_label("")
+            self.macro_validation_label.set_visible(False)
+            self.macro_preview_label.set_label(format_macro_preview("", ""))
+            self.macro_preview_label.set_visible(True)
+            self.macro_add_btn.set_label("Add")
+            self.macro_add_btn.set_sensitive(False)
+            return
+
+        err = config_store.macro_trigger_error(raw_trigger)
+        if err is not None:
+            self.macro_trigger_entry.add_css_class("invalid")
+            self.macro_validation_label.set_label(err)
+            self.macro_validation_label.set_visible(True)
+            self.macro_preview_label.set_visible(False)
+            self.macro_add_btn.set_label("Add")
+            self.macro_add_btn.set_sensitive(False)
+            return
+
+        norm_trigger = trimmed_trigger.lower()
+        existing_keys = {k.strip().lower() for k in self.config.macros}
+        self.macro_trigger_entry.remove_css_class("invalid")
+        self.macro_validation_label.set_label("")
+        self.macro_validation_label.set_visible(False)
         self.macro_preview_label.set_label(
-            format_macro_preview(
-                self.macro_trigger_entry.get_text(),
-                self.macro_replacement_entry.get_text(),
-            )
+            format_macro_preview(norm_trigger, raw_replacement)
         )
+        self.macro_preview_label.set_visible(True)
+        self.macro_add_btn.set_label("Save" if norm_trigger in existing_keys else "Add")
+        self.macro_add_btn.set_sensitive(bool(trimmed_replacement))
 
     def _rebuild_macro_rows(self) -> None:
         for old_row in self._macro_dynamic_rows:
@@ -2178,7 +2815,9 @@ class VinputWindow(Adw.ApplicationWindow):
         query = self.macro_search.get_text().strip().casefold()
         items = [
             (trigger, replacement)
-            for trigger, replacement in sorted(self.config.macros.items())
+            for trigger, replacement in sorted(
+                config_store.normalize_macros_dict(self.config.macros).items()
+            )
             if not query
             or query in trigger.casefold()
             or query in replacement.casefold()
@@ -2219,26 +2858,43 @@ class VinputWindow(Adw.ApplicationWindow):
             self._macro_dynamic_rows.append(row)
 
     def _on_add_macro_clicked(self, _widget: object) -> None:
-        trigger = self.macro_trigger_entry.get_text().strip()
-        replacement = self.macro_replacement_entry.get_text().strip()
-        if not trigger or not replacement:
+        raw_trigger = self.macro_trigger_entry.get_text()
+        raw_replacement = self.macro_replacement_entry.get_text()
+        trigger_err = config_store.macro_trigger_error(raw_trigger)
+        if trigger_err is not None:
+            self._update_macro_preview()
+            self._show_toast(trigger_err)
+            return
+        replacement = raw_replacement.strip()
+        if not replacement:
+            self._update_macro_preview()
             self._show_toast("Enter both a trigger and replacement")
             return
         previous = copy.deepcopy(self.config)
-        self.config.macros[trigger] = replacement
+        trigger, clean_replacement = config_store.set_macro(
+            self.config, raw_trigger, replacement
+        )
         self._rebuild_macro_rows()
-        if self._persist_and_reload(f"Saved macro {trigger} → {replacement}", previous):
-            self.macro_trigger_entry.set_text("")
-            self.macro_replacement_entry.set_text("")
-            self._update_macro_preview(self.macro_trigger_entry)
+        self.macro_trigger_entry.set_text("")
+        self.macro_replacement_entry.set_text("")
+        self._update_macro_preview()
+        self._persist_mutation(
+            lambda c: config_store.set_macro(c, trigger, clean_replacement),
+            f"Saved macro {trigger} → {clean_replacement}",
+            previous,
+        )
 
     def _on_delete_macro_clicked(self, trigger: str) -> None:
-        if trigger not in self.config.macros:
-            return
         previous = copy.deepcopy(self.config)
-        del self.config.macros[trigger]
+        if not config_store.remove_macro(self.config, trigger):
+            return
         self._rebuild_macro_rows()
-        self._persist_and_reload(f"Deleted macro {trigger}", previous)
+        self._update_macro_preview()
+        self._persist_mutation(
+            lambda c: config_store.remove_macro(c, trigger),
+            f"Deleted macro {trigger}",
+            previous,
+        )
 
     def _on_sandbox_buffer_changed(self, buf: Gtk.TextBuffer) -> None:
         self.sandbox_placeholder.set_visible(buf.get_char_count() == 0)
@@ -2247,20 +2903,89 @@ class VinputWindow(Adw.ApplicationWindow):
         self.sandbox_view.get_buffer().set_text("")
         self.sandbox_view.grab_focus()
 
-    def _on_simulate_clicked(self, _widget: object) -> None:
-        keystrokes = self.sim_entry.get_text()
-        try:
-            output = config_store.run_simulate(keystrokes)
-        except (OSError, RuntimeError) as err:
-            self.sim_output_view.get_buffer().set_text(f"Error: {err}")
-            self._show_toast("Simulation failed")
-            return
-        self.sim_output_view.get_buffer().set_text(output.rstrip("\n"))
+    def _sync_sim_engine_buttons(self) -> None:
+        for eng_id, btn in self.sim_engine_buttons.items():
+            if eng_id == self._active_sim_engine:
+                btn.add_css_class("active")
+            else:
+                btn.remove_css_class("active")
 
-    def _refresh_diagnostics(self, show_toast: bool = False) -> None:
+    def select_simulate_engine(self, engine_id: str) -> bool:
+        if engine_id not in DEFAULT_SIMULATE_INPUTS:
+            return False
+        prev_default = DEFAULT_SIMULATE_INPUTS.get(self._active_sim_engine, "")
+        self._active_sim_engine = engine_id
+        self._sync_sim_engine_buttons()
+        current_text = self.sim_entry.get_text()
+        if not current_text or current_text == prev_default:
+            self.sim_entry.set_text(DEFAULT_SIMULATE_INPUTS[engine_id])
+        return True
+
+    def _on_simulate_clicked(self, _widget: object) -> None:
         if self._destroyed:
             return
-        diag = config_store.collect_diagnostics(self.socket_path, self.config_path)
+        keystrokes = self.sim_entry.get_text()
+        engine_id = self._active_sim_engine
+        self._sim_req_id += 1
+        req_id = self._sim_req_id
+
+        def _work() -> None:
+            output: str | None = None
+            err_msg: str | None = None
+            try:
+                output = config_store.run_simulate(keystrokes, engine=engine_id)
+            except (OSError, RuntimeError, ValueError) as err:
+                err_msg = str(err)
+            GLib.idle_add(self._apply_simulate_result, req_id, output, err_msg)
+
+        self._spawn_read_task(_work)
+
+    def _apply_simulate_result(
+        self,
+        req_id: int,
+        output: str | None,
+        err_msg: str | None,
+    ) -> bool:
+        if self._destroyed or req_id != self._sim_req_id:
+            return False
+        if err_msg is not None:
+            self.sim_output_view.get_buffer().set_text(f"Error: {err_msg}")
+            self._show_toast("Simulation failed")
+            return False
+        self.sim_output_view.get_buffer().set_text((output or "").rstrip("\n"))
+        return False
+
+    def _refresh_diagnostics(
+        self,
+        show_toast: bool = False,
+        on_complete: Callable[[dict], None] | None = None,
+    ) -> None:
+        if self._destroyed:
+            return
+        if show_toast:
+            self._diag_show_toast = True
+        if on_complete is not None:
+            self._diag_callbacks.append(on_complete)
+        self._diag_req_id += 1
+        req_id = self._diag_req_id
+        sock = self.socket_path
+        cfg = self.config_path
+
+        def _work() -> None:
+            diag = config_store.collect_diagnostics(sock, cfg)
+            GLib.idle_add(self._apply_diagnostics_result, req_id, diag)
+
+        self._spawn_read_task(_work)
+
+    def _apply_diagnostics_result(
+        self,
+        req_id: int,
+        diag: dict,
+        show_toast: bool = False,
+        on_complete: Callable[[dict], None] | None = None,
+    ) -> bool:
+        if self._destroyed or req_id != self._diag_req_id:
+            return False
         self._last_diagnostics = diag
 
         self.diag_hotkey_row.set_subtitle(hotkey_mode_subtitle(self.config.toggle_hotkey))
@@ -2270,7 +2995,6 @@ class VinputWindow(Adw.ApplicationWindow):
 
         daemon = diag["daemon"]
         tray = diag["tray"]
-        candidates = diag["candidates"]
         self.diag_daemon_row.set_subtitle(format_service_summary(daemon))
         daemon_state = str(daemon.get("active_state", "unknown"))
         self._set_badge_style(
@@ -2287,14 +3011,6 @@ class VinputWindow(Adw.ApplicationWindow):
             tray_state == "active",
         )
 
-        self.diag_candidates_row.set_subtitle(format_service_summary(candidates))
-        candidates_state = str(candidates.get("active_state", "unknown"))
-        self._set_badge_style(
-            self.diag_candidates_badge,
-            candidates_state.capitalize(),
-            candidates_state == "active",
-        )
-
         self.diag_socket_row.set_subtitle(str(diag["socket_path"]))
         self._set_badge_style(
             self.diag_socket_badge,
@@ -2309,26 +3025,39 @@ class VinputWindow(Adw.ApplicationWindow):
             bool(diag["config_exists"]),
         )
 
-        if show_toast:
+        callbacks = list(self._diag_callbacks)
+        self._diag_callbacks.clear()
+        if on_complete is not None:
+            callbacks.append(on_complete)
+        should_toast = self._diag_show_toast or show_toast
+        self._diag_show_toast = False
+
+        for cb in callbacks:
+            if self._destroyed:
+                return False
+            cb(diag)
+        if should_toast and not self._destroyed:
             self._show_toast("Diagnostics refreshed")
+        return False
 
     def _on_open_config_clicked(self, _btn: Gtk.Button) -> None:
         if not self.config_path.exists():
             try:
-                config_store.save_config_atomic(self.config, self.config_path)
+                config_store.update_config_atomic(lambda _c: None, self.config_path)
             except (OSError, ValueError) as err:
                 self._show_toast(f"Failed to create config file: {err}")
                 return
+            self._last_config_stat = config_store.stat_config_file(self.config_path)
+            self._setup_config_monitor()
             self._refresh_diagnostics()
         try:
             Gio.AppInfo.launch_default_for_uri(self.config_path.as_uri(), None)
         except GLib.Error as err:
             self._show_toast(f"Could not open config: {err.message}")
 
-    def _on_copy_diagnostics_clicked(self, _btn: Gtk.Button) -> None:
-        self._refresh_diagnostics()
+    def _copy_diagnostics_to_clipboard(self, diag: dict) -> None:
         summary = format_diagnostics_text(
-            self._last_diagnostics,
+            diag,
             self._live_state,
             self.config.toggle_hotkey,
         )
@@ -2339,8 +3068,12 @@ class VinputWindow(Adw.ApplicationWindow):
         display.get_clipboard().set(summary)
         self._show_toast("Diagnostics copied to clipboard")
 
+    def _on_copy_diagnostics_clicked(self, _btn: Gtk.Button) -> None:
+        self._refresh_diagnostics(on_complete=self._copy_diagnostics_to_clipboard)
+
     def _on_restart_daemon_clicked(self, _btn: Gtk.Button) -> None:
         self._cancel_restart_tasks()
+        req_id = self._restart_req_id
         try:
             proc = Gio.Subprocess.new(
                 ["systemctl", "--user", "restart", config_store.DAEMON_UNIT],
@@ -2349,25 +3082,32 @@ class VinputWindow(Adw.ApplicationWindow):
         except GLib.Error as err:
             self._show_toast(f"Failed to restart daemon: {err.message}")
             return
-        self._restart_cancellable = Gio.Cancellable()
+        cancellable = Gio.Cancellable()
+        self._restart_cancellable = cancellable
         self._show_toast("Restarting wayland-vinput daemon...")
-        proc.wait_async(self._restart_cancellable, self._on_restart_daemon_finished)
+        proc.wait_async(
+            cancellable,
+            lambda p, res, rid=req_id: self._on_restart_daemon_finished(p, res, rid),
+        )
 
     def _on_restart_daemon_finished(
         self,
         proc: Gio.Subprocess,
         result: Gio.AsyncResult,
+        req_id: int,
     ) -> None:
         try:
             proc.wait_finish(result)
         except GLib.Error as err:
-            if self._destroyed or err.matches(
-                Gio.io_error_quark(), Gio.IOErrorEnum.CANCELLED
+            if (
+                self._destroyed
+                or req_id != self._restart_req_id
+                or err.matches(Gio.io_error_quark(), Gio.IOErrorEnum.CANCELLED)
             ):
                 return
             self._show_toast(f"Daemon restart failed: {err.message}")
             return
-        if self._destroyed:
+        if self._destroyed or req_id != self._restart_req_id:
             return
         self._restart_cancellable = None
         if not proc.get_successful():
@@ -2407,9 +3147,14 @@ class VinputApplication(Adw.Application):
         Adw.Application.do_startup(self)
         ui_common.load_vinput_css()
 
+    def _on_window_destroyed(self, window: Gtk.Window) -> None:
+        if self.window is window:
+            self.window = None
+
     def do_activate(self) -> None:
-        if self.window is None:
+        if self.window is None or self.window._destroyed:
             self.window = VinputWindow(application=self)
+            self.window.connect("destroy", self._on_window_destroyed)
         self.window.present()
 
     def do_command_line(self, command_line: Gio.ApplicationCommandLine) -> int:
@@ -2420,9 +3165,22 @@ class VinputApplication(Adw.Application):
             self.window.select_page(page)
         return 0
 
+    def request_quit(self) -> bool:
+        if self.window is not None:
+            self.window.destroy()
+            self.window = None
+        self.quit()
+        return False
+
 
 def main(argv: list[str] | None = None) -> int:
+    ui_common.init_adwaita_cleanly()
     app = VinputApplication()
+    signal_add = (
+        GLibUnix.signal_add if GLibUnix is not None else GLib.unix_signal_add
+    )
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal_add(GLib.PRIORITY_DEFAULT, sig, app.request_quit)
     return app.run(argv if argv is not None else sys.argv)
 
 

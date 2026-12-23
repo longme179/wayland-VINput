@@ -38,6 +38,7 @@ class TestConfigStore(unittest.TestCase):
         self.assertEqual(cfg.macros, {})
         self.assertIn("kitty", cfg.auto_en_apps)
         self.assertIn("steam_app_*", cfg.auto_en_apps)
+        self.assertIn(config_store.SETTINGS_APP_ID, cfg.auto_en_apps)
         self.assertIn("helium", cfg.browser_safe_apps)
         self.assertIn("firefox", cfg.browser_safe_apps)
 
@@ -70,6 +71,7 @@ class TestConfigStore(unittest.TestCase):
         self.assertEqual(cfg.toggle_hotkey, "ctrl+shift")
         self.assertEqual(cfg.enabled_engines, ["vi-telex"])
         self.assertEqual(cfg.standard_vi_apps, ["org.telegram.desktop"])
+        self.assertIn(config_store.SETTINGS_APP_ID, cfg.auto_en_apps)
         self.assertEqual(cfg.macros["ko"], "không")
         self.assertEqual(cfg.macros["vn"], "Việt Nam")
 
@@ -343,16 +345,53 @@ class TestConfigStore(unittest.TestCase):
             saved_path = config_store.save_config_atomic(cfg, target)
             self.assertEqual(saved_path, target)
             self.assertEqual(
-                sorted(p.name for p in target.parent.iterdir()), ["config.toml"]
+                sorted(p.name for p in target.parent.iterdir()),
+                [".config.toml.lock", "config.toml"],
             )
             self.assertEqual(config_store.load_config(target), cfg)
 
             cfg.macros["vn"] = "Việt Nam"
             config_store.save_config_atomic(cfg, target)
             self.assertEqual(
-                sorted(p.name for p in target.parent.iterdir()), ["config.toml"]
+                sorted(p.name for p in target.parent.iterdir()),
+                [".config.toml.lock", "config.toml"],
             )
             self.assertEqual(config_store.load_config(target), cfg)
+
+    def test_config_file_lock_serializes_cross_fd_updates(self) -> None:
+        import fcntl
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "config.toml"
+            config_store.save_config_atomic(config_store.DaemonConfig(), target)
+            lock_path = target.parent / ".config.toml.lock"
+            done = threading.Event()
+            errors: list[BaseException] = []
+
+            def worker() -> None:
+                try:
+                    config_store.update_config_atomic(
+                        lambda c: config_store.set_macro(c, "ko", "không"),
+                        target,
+                    )
+                except BaseException as err:
+                    errors.append(err)
+                finally:
+                    done.set()
+
+            with lock_path.open("a+") as lock_file:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+                try:
+                    t = threading.Thread(target=worker, daemon=True)
+                    t.start()
+                    self.assertFalse(done.wait(0.15))
+                finally:
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+                self.assertTrue(done.wait(2.0))
+                t.join(timeout=2.0)
+
+            self.assertEqual(errors, [])
+            self.assertEqual(config_store.load_config(target).macros, {"ko": "không"})
 
     def test_gui_theme_prefs_path_load_save_and_validation(self) -> None:
         with mock.patch.dict(
@@ -461,103 +500,94 @@ class TestConfigStore(unittest.TestCase):
             self.assertTrue(diag["config_exists"])
             self.assertIn("daemon", diag)
             self.assertIn("tray", diag)
-            self.assertIn("candidates", diag)
-            self.assertEqual(
-                diag["candidates"]["unit"], config_store.CANDIDATES_UNIT
-            )
+            self.assertNotIn("candidates", diag)
 
-    def test_needs_candidate_ui_and_sync_candidates_service(self) -> None:
-        self.assertFalse(config_store.needs_candidate_ui([]))
-        self.assertFalse(config_store.needs_candidate_ui(["vi-telex"]))
-        self.assertTrue(config_store.needs_candidate_ui(["zh-pinyin"]))
-        self.assertTrue(config_store.needs_candidate_ui(["vi-telex", "zh-pinyin"]))
+    def test_p24_macro_normalization_dedup_validation_and_config_merge_race(self) -> None:
+        self.assertEqual(config_store.normalize_macro_trigger(" Ko "), "ko")
+        self.assertEqual(config_store.normalize_macro_trigger("VN"), "vn")
+        for bad in ("", "   ", "mă", "việt", "a b", "ko1", "a-b", "a.b"):
+            with self.subTest(bad=bad):
+                self.assertIsNotNone(config_store.macro_trigger_error(bad))
+                with self.assertRaises(ValueError):
+                    config_store.normalize_macro_trigger(bad)
 
-        ok_proc = mock.Mock(returncode=0)
-        fail_proc = mock.Mock(returncode=1)
+        loaded = config_store.parse_config_str(
+            '[macros]\nko = "old"\nKo = "không"\nKO = "không mới"\n'
+        )
+        self.assertEqual(loaded.macros, {"ko": "không mới"})
 
-        with mock.patch.object(
-            config_store.subprocess,
-            "run",
-            side_effect=[ok_proc, ok_proc],
-        ) as mock_run:
-            self.assertTrue(
-                config_store.sync_candidates_service(["vi-telex", "zh-pinyin"])
-            )
-            self.assertEqual(
-                [call.args[0] for call in mock_run.call_args_list],
-                [
-                    ["systemctl", "--user", "cat", config_store.CANDIDATES_UNIT],
-                    [
-                        "systemctl",
-                        "--user",
-                        "enable",
-                        "--now",
-                        config_store.CANDIDATES_UNIT,
-                    ],
-                ],
-            )
+        cfg = config_store.DaemonConfig(macros={"Ko": "old", "dc": "được"})
+        self.assertEqual(config_store.set_macro(cfg, "KO", "không"), ("ko", "không"))
+        self.assertEqual(cfg.macros, {"ko": "không", "dc": "được"})
+        self.assertTrue(config_store.remove_macro(cfg, "KO"))
+        self.assertEqual(cfg.macros, {"dc": "được"})
 
-        with mock.patch.object(
-            config_store.subprocess,
-            "run",
-            side_effect=[ok_proc, ok_proc],
-        ) as mock_run:
-            self.assertTrue(config_store.sync_candidates_service(["vi-telex"]))
-            self.assertEqual(
-                [call.args[0] for call in mock_run.call_args_list],
-                [
-                    ["systemctl", "--user", "cat", config_store.CANDIDATES_UNIT],
-                    [
-                        "systemctl",
-                        "--user",
-                        "disable",
-                        "--now",
-                        config_store.CANDIDATES_UNIT,
-                    ],
-                ],
-            )
+        dup_cfg = config_store.DaemonConfig(macros={"ko": "old", "Ko": "new"})
+        serialized = config_store.serialize_config(dup_cfg)
+        self.assertEqual(serialized.count(" = "), 9)
+        self.assertEqual(config_store.parse_config_str(serialized).macros, {"ko": "new"})
 
-        with mock.patch.object(
-            config_store.subprocess,
-            "run",
-            return_value=fail_proc,
-        ) as mock_run:
-            self.assertFalse(
-                config_store.sync_candidates_service(["vi-telex", "zh-pinyin"])
-            )
-            self.assertEqual(mock_run.call_count, 1)
-            self.assertEqual(
-                mock_run.call_args.args[0],
-                ["systemctl", "--user", "cat", config_store.CANDIDATES_UNIT],
-            )
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.toml"
+            initial = config_store.DaemonConfig(toggle_hotkey="ctrl+shift")
+            config_store.save_config_atomic(initial, cfg_path)
 
-        with mock.patch.object(
-            config_store.subprocess,
-            "run",
-            side_effect=[ok_proc, fail_proc],
-        ):
-            self.assertFalse(
-                config_store.sync_candidates_service(["vi-telex", "zh-pinyin"])
-            )
+            tray_cfg = config_store.load_config(cfg_path)
+            tray_cfg.toggle_hotkey = "alt+z"
+            tray_cfg.restore_double_tone_undo = True
+            config_store.set_app_profile(tray_cfg, "helium", "standard-vi")
+            config_store.save_config_atomic(tray_cfg, cfg_path)
 
-        with mock.patch.object(
-            config_store.subprocess,
-            "run",
-            side_effect=OSError("systemctl missing"),
-        ):
-            self.assertFalse(
-                config_store.sync_candidates_service(["vi-telex", "zh-pinyin"])
+            merged, _ = config_store.update_config_atomic(
+                lambda c: config_store.set_macro(c, "Ko", "không"),
+                cfg_path,
             )
+            self.assertEqual(merged.toggle_hotkey, "alt+z")
+            self.assertTrue(merged.restore_double_tone_undo)
+            self.assertIn("helium", merged.standard_vi_apps)
+            self.assertEqual(merged.macros, {"ko": "không"})
+            self.assertEqual(config_store.load_config(cfg_path), merged)
 
-        with mock.patch.object(
-            config_store.subprocess,
-            "run",
-            side_effect=[
-                ok_proc,
-                config_store.subprocess.TimeoutExpired(cmd="systemctl", timeout=5.0),
-            ],
-        ):
-            self.assertFalse(config_store.sync_candidates_service(["vi-telex"]))
+    def test_p24_app_pattern_validation_profile_matching_and_engine_order(self) -> None:
+        for valid in ("helium", "org.mozilla.*", "steam_app_*", "app&name"):
+            with self.subTest(valid=valid):
+                self.assertIsNone(config_store.app_pattern_error(valid))
+        for invalid in ("", "  ", "*", "org.*.firefox", "a*b", "foo**"):
+            with self.subTest(invalid=invalid):
+                self.assertIsNotNone(config_store.app_pattern_error(invalid))
+                self.assertFalse(
+                    config_store.set_app_profile(
+                        config_store.DaemonConfig(), invalid, "auto-en"
+                    )
+                )
+
+        cfg = config_store.DaemonConfig(standard_vi_apps=["org.telegram.desktop"])
+        self.assertEqual(config_store.profile_for_app(cfg, "kitty"), "auto-en")
+        self.assertEqual(config_store.profile_for_app(cfg, "steam_app_730"), "auto-en")
+        self.assertEqual(
+            config_store.profile_for_app(cfg, config_store.SETTINGS_APP_ID), "auto-en"
+        )
+        self.assertEqual(config_store.profile_for_app(cfg, "helium"), "browser-safe")
+        self.assertEqual(
+            config_store.profile_for_app(cfg, "org.telegram.desktop"), "standard-vi"
+        )
+
+        filtered = config_store.filter_picker_windows(
+            [
+                {"app_id": config_store.SETTINGS_APP_ID, "title": "VINput Settings"},
+                {"app_id": "kitty", "title": "Term"},
+            ]
+        )
+        self.assertEqual([w["app_id"] for w in filtered], ["kitty"])
+
+        self.assertEqual(
+            config_store.toggle_enabled_engine(["zh-pinyin", "vi-telex"], "vi-telex", False),
+            ["zh-pinyin"],
+        )
+        self.assertEqual(
+            config_store.toggle_enabled_engine(["zh-pinyin"], "vi-telex", True),
+            ["zh-pinyin", "vi-telex"],
+        )
 
 
 class TestIpcClient(unittest.TestCase):
@@ -812,6 +842,17 @@ class TestGuiCssAndWindow(unittest.TestCase):
         self.assertIsNone(re.search(r"font-weight\s*:\s*500\b", css_text))
         for match in re.finditer(r"box-shadow\s*:\s*([^;]+);", css_text):
             self.assertEqual(match.group(1).strip(), "none")
+        self.assertIn(":focus-visible", css_text)
+        self.assertIn("outline-color: var(--vinput-accent);", css_text)
+        self.assertIn("outline: none;", css_text)
+        self.assertIn(".active-zh", css_text)
+        self.assertIn(".active-en:hover", css_text)
+        self.assertNotIn(".current-tab", css_text)
+        self.assertIn(".mode-zh", css_text)
+        self.assertIn("#c9342b", css_text)
+        self.assertIn("#b52a22", css_text)
+        self.assertIn("#ff7d75", css_text)
+        self.assertIn("#ff6961", css_text)
 
         svg_text = (REPO_ROOT / "packaging" / "wayland-vinput.svg").read_text(
             encoding="utf-8"
@@ -915,21 +956,71 @@ class TestGuiCssAndWindow(unittest.TestCase):
         self.assertEqual(single_mod_res.kind, "error")
         self.assertTrue(rec.active)
 
+        rec.start()
+        rec.on_key_press("Control_L")
+        rec.on_key_press("ISO_Level3_Shift")
+        rec.on_key_release("ISO_Level3_Shift")
+        self.assertEqual(
+            rec.on_key_release("Control_L"),
+            wayland_vinput_gui.RecorderResult(
+                kind="commit", hotkey="ctrl+alt", keycaps=("Ctrl", "Alt")
+            ),
+        )
+
+        rec.start()
+        rec.on_key_press("Shift_L")
+        rec.on_key_press("Shift_R")
+        self.assertEqual(
+            rec.on_key_release("Shift_L"),
+            wayland_vinput_gui.RecorderResult(kind="preview", keycaps=("Shift",)),
+        )
+        rec.on_key_press("Control_L")
+        rec.on_key_release("Shift_R")
+        self.assertEqual(
+            rec.on_key_release("Control_L"),
+            wayland_vinput_gui.RecorderResult(
+                kind="commit", hotkey="ctrl+shift", keycaps=("Ctrl", "Shift")
+            ),
+        )
+
+        rec.start()
+        rec.on_key_press("Alt_L")
+        self.assertEqual(
+            rec.on_key_press("dead_grave"),
+            wayland_vinput_gui.RecorderResult(
+                kind="commit", hotkey="alt+grave", keycaps=("Alt", "`")
+            ),
+        )
+
+        rec.start()
+        rec.on_key_press("Alt_L")
+        self.assertEqual(
+            rec.on_key_press("dead_perispomeni"),
+            wayland_vinput_gui.RecorderResult(
+                kind="commit", hotkey="alt+grave", keycaps=("Alt", "`")
+            ),
+        )
+
+        rec.start()
+        rec.on_key_press("Alt_L")
+        kp_enter_res = rec.on_key_press("KP_Enter")
+        self.assertEqual(kp_enter_res.kind, "error")
+        self.assertTrue(rec.active)
+
     def test_gui_builds_all_pages_theme_sync_tabs_and_state(self) -> None:
-        import gi
-
-        gi.require_version("Gtk", "4.0")
-        gi.require_version("Adw", "1")
-        from gi.repository import Adw
-
+        import ui_common
         import wayland_vinput_gui
 
         self.assertEqual(
             wayland_vinput_gui.format_macro_preview("ko", "không"),
             "ko → không · Ko → Không · KO → KHÔNG",
         )
+        self.assertEqual(
+            wayland_vinput_gui.format_macro_preview("k", "không"),
+            "k → không · K → Không",
+        )
 
-        Adw.init()
+        ui_common.init_adwaita_cleanly()
         with tempfile.TemporaryDirectory() as tmp:
             cfg_path = Path(tmp) / "config.toml"
             sock_path = Path(tmp) / "offline.sock"
@@ -943,7 +1034,10 @@ class TestGuiCssAndWindow(unittest.TestCase):
                     connect_ipc=False,
                 )
                 try:
+                    win.flush_background_tasks()
                     self.assertFalse(hasattr(win, "hero_card"))
+                    self.assertFalse(hasattr(win, "diag_candidates_row"))
+                    self.assertEqual(win.diag_tray_row.get_title(), "Tray & Overlay")
 
                     win._sync_theme_class(False)
                     self.assertTrue(win.has_css_class("vinput-light"))
@@ -955,6 +1049,7 @@ class TestGuiCssAndWindow(unittest.TestCase):
                     for page_id in ("general", "profiles", "macros", "sandbox"):
                         self.assertTrue(win.select_page(page_id))
                         self.assertEqual(win.stack.get_visible_child_name(), page_id)
+                    win.flush_background_tasks()
 
                     with mock.patch.object(ipc_client, "send_command") as mock_send:
                         win._apply_ipc_event(
@@ -1013,18 +1108,34 @@ class TestGuiCssAndWindow(unittest.TestCase):
                         mock_send.assert_not_called()
 
                     win._apply_toggle_hotkey("ctrl+space")
+                    win.flush_background_tasks()
                     saved_hotkey_cfg = config_store.load_config(cfg_path)
                     self.assertEqual(saved_hotkey_cfg.toggle_hotkey, "ctrl+space")
                     self.assertEqual(win.diag_hotkey_tag.get_label(), "Ctrl + Space")
 
+                    win.macro_trigger_entry.set_text("mă")
+                    win.macro_replacement_entry.set_text("mặc")
+                    self.assertTrue(win.macro_validation_label.get_visible())
+                    self.assertFalse(win.macro_add_btn.get_sensitive())
+                    win._on_add_macro_clicked(None)
+                    win.flush_background_tasks()
+                    self.assertEqual(config_store.load_config(cfg_path).macros, {})
+
                     win.macro_trigger_entry.set_text("ko")
                     win.macro_replacement_entry.set_text("không")
+                    self.assertFalse(win.macro_validation_label.get_visible())
+                    self.assertTrue(win.macro_add_btn.get_sensitive())
+                    win._on_add_macro_clicked(None)
+                    win.macro_trigger_entry.set_text("Ko")
+                    win.macro_replacement_entry.set_text("không mới")
+                    self.assertEqual(win.macro_add_btn.get_label(), "Save")
                     win._on_add_macro_clicked(None)
                     win.macro_trigger_entry.set_text("rd")
                     win.macro_replacement_entry.set_text("R&D <vi>")
                     win._on_add_macro_clicked(None)
+                    win.flush_background_tasks()
                     saved = config_store.load_config(cfg_path)
-                    self.assertEqual(saved.macros, {"ko": "không", "rd": "R&D <vi>"})
+                    self.assertEqual(saved.macros, {"ko": "không mới", "rd": "R&D <vi>"})
 
                     self.assertTrue(win.select_profile_tab("browser-safe"))
                     self.assertTrue(
@@ -1034,8 +1145,21 @@ class TestGuiCssAndWindow(unittest.TestCase):
                     self.assertTrue(
                         win.profile_tab_buttons["standard-vi"].has_css_class("active")
                     )
-                    win.profile_add_entry.set_text("app&name")
+                    win.profile_add_entry.set_text("org.*.firefox")
+                    self.assertTrue(win.profile_validation_label.get_visible())
+                    self.assertFalse(win.profile_add_btn.get_sensitive())
                     win._on_add_active_profile_pattern()
+                    win.flush_background_tasks()
+                    self.assertNotIn(
+                        "org.*.firefox",
+                        config_store.load_config(cfg_path).standard_vi_apps,
+                    )
+
+                    win.profile_add_entry.set_text("app&name")
+                    self.assertFalse(win.profile_validation_label.get_visible())
+                    self.assertTrue(win.profile_add_btn.get_sensitive())
+                    win._on_add_active_profile_pattern()
+                    win.flush_background_tasks()
                     saved_after_profile = config_store.load_config(cfg_path)
                     self.assertIn("app&name", saved_after_profile.standard_vi_apps)
                     self.assertIn(
@@ -1047,12 +1171,14 @@ class TestGuiCssAndWindow(unittest.TestCase):
                     )
 
                     win.select_page("general")
+                    win.flush_background_tasks()
                     with mock.patch.object(
                         config_store,
                         "collect_diagnostics",
                         wraps=config_store.collect_diagnostics,
                     ) as mock_diag:
                         win.select_page("sandbox")
+                        win.flush_background_tasks()
                         self.assertEqual(mock_diag.call_count, 1)
 
                     with mock.patch.object(
@@ -1061,10 +1187,12 @@ class TestGuiCssAndWindow(unittest.TestCase):
                         side_effect=OSError("disk full"),
                     ):
                         win.default_profile_row.set_selected(2)
+                        win.flush_background_tasks()
                         self.assertEqual(win.config.default_profile, "standard-vi")
                         self.assertEqual(win.default_profile_row.get_selected(), 0)
 
                         win.strict_undo_row.set_active(False)
+                        win.flush_background_tasks()
                         self.assertFalse(win.config.restore_double_tone_undo)
                         self.assertTrue(win.strict_undo_row.get_active())
                 finally:
@@ -1077,9 +1205,10 @@ class TestGuiCssAndWindow(unittest.TestCase):
         gi.require_version("Adw", "1")
         from gi.repository import Adw
 
+        import ui_common
         import wayland_vinput_gui
 
-        Adw.init()
+        ui_common.init_adwaita_cleanly()
         style_manager = Adw.StyleManager.get_default()
 
         def open_window(cfg_path: Path, sock_path: Path):
@@ -1233,9 +1362,10 @@ class TestGuiCssAndWindow(unittest.TestCase):
         gi.require_version("Adw", "1")
         from gi.repository import Adw
 
+        import ui_common
         import wayland_vinput_gui
 
-        Adw.init()
+        ui_common.init_adwaita_cleanly()
         with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
             cfg_path = Path(tmp) / "config.toml"
             sock_path = Path(tmp) / "gui_rec.sock"
@@ -1319,6 +1449,7 @@ class TestGuiCssAndWindow(unittest.TestCase):
                         initial_lookups = mock_conflict.call_count
 
                         win._on_record_hotkey_clicked(win.record_hotkey_btn)
+                        win.flush_background_tasks()
                         self.assertTrue(win._recorder.active)
                         self.assertTrue(win._capture_lease.is_active)
                         self.assertIsNotNone(win._capture_timeout_source_id)
@@ -1333,26 +1464,32 @@ class TestGuiCssAndWindow(unittest.TestCase):
                         self.assertEqual(mock_conflict.call_count, initial_lookups)
 
                         win._on_window_is_active_changed(win, None)
+                        win.flush_background_tasks()
                         self.assertFalse(win._recorder.active)
                         self.assertFalse(win._capture_lease.is_active)
                         self.assertIsNone(win._capture_timeout_source_id)
 
                         win._on_record_hotkey_clicked(win.record_hotkey_btn)
+                        win.flush_background_tasks()
                         self.assertTrue(win._capture_lease.is_active)
                         win._on_hotkey_capture_timeout()
+                        win.flush_background_tasks()
                         self.assertFalse(win._recorder.active)
                         self.assertFalse(win._capture_lease.is_active)
                         self.assertIsNone(win._capture_timeout_source_id)
 
                         win._on_record_hotkey_clicked(win.record_hotkey_btn)
+                        win.flush_background_tasks()
                         self.assertTrue(win._capture_lease.is_active)
                         win.select_page("macros")
+                        win.flush_background_tasks()
                         self.assertFalse(win._recorder.active)
                         self.assertFalse(win._capture_lease.is_active)
                         self.assertEqual(win.record_hotkey_btn.get_label(), "Record...")
 
                         win.select_page("general")
                         win._on_record_hotkey_clicked(win.record_hotkey_btn)
+                        win.flush_background_tasks()
                         self.assertTrue(win._capture_lease.is_active)
                         win._handle_recorder_result(
                             win._recorder.on_key_press("Super_L")
@@ -1360,6 +1497,7 @@ class TestGuiCssAndWindow(unittest.TestCase):
                         win._handle_recorder_result(
                             win._recorder.on_key_press("space")
                         )
+                        win.flush_background_tasks()
                         self.assertFalse(win._recorder.active)
                         self.assertFalse(win._capture_lease.is_active)
                         self.assertIsNone(win._capture_timeout_source_id)
@@ -1398,11 +1536,21 @@ class TestGuiCssAndWindow(unittest.TestCase):
     def test_run_simulate_executes_vinput_binary(self) -> None:
         debug_bin = REPO_ROOT / "target" / "debug" / "wayland-vinput"
         release_bin = REPO_ROOT / "target" / "release" / "wayland-vinput"
-        binary = str(release_bin) if release_bin.is_file() else str(debug_bin)
+        binary = str(debug_bin) if debug_bin.is_file() else str(release_bin)
         if not Path(binary).is_file():
             self.skipTest("wayland-vinput binary not built yet")
-        output = config_store.run_simulate("nhungw loook turrn ", binary=binary)
-        self.assertIn("final: nhưng look turn ", output)
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": tmp}, clear=False):
+                output = config_store.run_simulate(
+                    "nhungw loook turrn ", binary=binary, engine="vi-telex"
+                )
+                self.assertIn("final: nhưng look turn ", output)
+                zh_output = config_store.run_simulate(
+                    "nihao1", binary=binary, engine="zh-pinyin"
+                )
+                self.assertIn("final: 你好", zh_output)
+                with self.assertRaises(ValueError):
+                    config_store.run_simulate("abc", binary=binary, engine="bogus")
 
     def test_candidate_payload_parsing_and_popup_window(self) -> None:
         import gi
@@ -1491,7 +1639,9 @@ class TestGuiCssAndWindow(unittest.TestCase):
             },
         )
 
-        Adw.init()
+        import ui_common
+
+        ui_common.init_adwaita_cleanly()
         with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
             cfg_path = Path(tmp) / "config.toml"
             prefs_path = Path(tmp) / "gui.json"
@@ -1698,9 +1848,10 @@ class TestGuiCssAndWindow(unittest.TestCase):
         gi.require_version("Adw", "1")
         from gi.repository import Adw
 
+        import ui_common
         import wayland_vinput_gui
 
-        Adw.init()
+        ui_common.init_adwaita_cleanly()
         with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
             cfg_path = Path(tmp) / "config.toml"
             sock_path = Path(tmp) / "multi.sock"
@@ -1772,23 +1923,8 @@ class TestGuiCssAndWindow(unittest.TestCase):
             thread.start()
             self.assertTrue(server_ready.wait(2.0))
             try:
-                sync_calls: list[list[str]] = []
-                sync_done = threading.Event()
-
-                def fake_sync(engines: list[str]) -> bool:
-                    sync_calls.append(list(engines))
-                    sync_done.set()
-                    return True
-
-                with (
-                    mock.patch.object(
-                        config_store, "find_niri_hotkey_conflict", return_value=None
-                    ),
-                    mock.patch.object(
-                        config_store,
-                        "sync_candidates_service",
-                        side_effect=fake_sync,
-                    ),
+                with mock.patch.object(
+                    config_store, "find_niri_hotkey_conflict", return_value=None
                 ):
                     win = wayland_vinput_gui.VinputWindow(
                         application=None,
@@ -1797,6 +1933,7 @@ class TestGuiCssAndWindow(unittest.TestCase):
                         connect_ipc=False,
                     )
                     try:
+                        win.flush_background_tasks()
                         self.assertTrue(win.mode_segmented.get_homogeneous())
                         self.assertFalse(hasattr(win, "_set_live_enabled"))
                         win._apply_ipc_event(dict(state))
@@ -1863,10 +2000,8 @@ class TestGuiCssAndWindow(unittest.TestCase):
                             "Toggle Vietnamese / English",
                         )
 
-                        sync_done.clear()
                         win.engine_switch_rows["zh-pinyin"].set_active(True)
-                        self.assertTrue(sync_done.wait(2.0))
-                        self.assertEqual(sync_calls[-1], ["vi-telex", "zh-pinyin"])
+                        win.flush_background_tasks()
                         self.assertEqual(
                             received_cmds[-1],
                             {
@@ -1891,11 +2026,15 @@ class TestGuiCssAndWindow(unittest.TestCase):
                         )
 
                         win.mode_seg_buttons["zh-pinyin"].emit("clicked")
+                        win.flush_background_tasks()
                         self.assertEqual(
                             received_cmds[-1],
                             {"cmd": "set_active_engine", "engine": "zh-pinyin"},
                         )
                         self.assertTrue(
+                            win.mode_seg_buttons["zh-pinyin"].has_css_class("active-zh")
+                        )
+                        self.assertFalse(
                             win.mode_seg_buttons["zh-pinyin"].has_css_class("active-vi")
                         )
                         self.assertFalse(
@@ -1904,32 +2043,35 @@ class TestGuiCssAndWindow(unittest.TestCase):
                         self.assertEqual(
                             win.focus_mode_label.get_label(), "Chinese (Pinyin)"
                         )
+                        self.assertTrue(win.focus_mode_label.has_css_class("mode-zh"))
 
                         win.seg_en_btn.emit("clicked")
+                        win.flush_background_tasks()
                         self.assertEqual(
                             received_cmds[-1],
                             {"cmd": "set_active_engine", "engine": None},
                         )
                         self.assertTrue(win.seg_en_btn.has_css_class("active-en"))
                         self.assertEqual(win.focus_mode_label.get_label(), "English")
+                        self.assertFalse(win.focus_mode_label.has_css_class("mode-zh"))
 
                         reject_next["enabled"] = True
-                        sync_calls_before_reject = len(sync_calls)
                         win.engine_switch_rows["zh-pinyin"].set_active(False)
+                        win.flush_background_tasks()
                         self.assertEqual(
                             win.config.enabled_engines, ["vi-telex", "zh-pinyin"]
                         )
                         self.assertTrue(
                             win.engine_switch_rows["zh-pinyin"].get_active()
                         )
-                        self.assertEqual(len(sync_calls), sync_calls_before_reject)
 
                         diag_text = wayland_vinput_gui.format_diagnostics_text(
                             win._last_diagnostics,
                             win._live_state,
                             win.config.toggle_hotkey,
                         )
-                        self.assertIn("Candidate popup:", diag_text)
+                        self.assertIn("Tray & overlay service:", diag_text)
+                        self.assertNotIn("Candidate popup:", diag_text)
                         self.assertIn("engines=vi-telex,zh-pinyin", diag_text)
                     finally:
                         win.destroy()
@@ -1941,15 +2083,13 @@ class TestGuiCssAndWindow(unittest.TestCase):
                         connect_ipc=False,
                     )
                     try:
-                        sync_done.clear()
+                        offline_win.flush_background_tasks()
                         offline_win.engine_switch_rows["zh-pinyin"].set_active(True)
-                        self.assertTrue(sync_done.wait(2.0))
-                        self.assertEqual(sync_calls[-1], ["vi-telex", "zh-pinyin"])
+                        offline_win.flush_background_tasks()
                         saved_cfg = config_store.load_config(cfg_path)
                         self.assertEqual(
                             saved_cfg.enabled_engines, ["vi-telex", "zh-pinyin"]
                         )
-                        sync_calls_before_fail = len(sync_calls)
                         with mock.patch.object(
                             config_store,
                             "save_config_atomic",
@@ -1958,6 +2098,7 @@ class TestGuiCssAndWindow(unittest.TestCase):
                             offline_win.engine_switch_rows["zh-pinyin"].set_active(
                                 False
                             )
+                            offline_win.flush_background_tasks()
                             self.assertEqual(
                                 offline_win.config.enabled_engines,
                                 ["vi-telex", "zh-pinyin"],
@@ -1965,12 +2106,9 @@ class TestGuiCssAndWindow(unittest.TestCase):
                             self.assertTrue(
                                 offline_win.engine_switch_rows["zh-pinyin"].get_active()
                             )
-                            self.assertEqual(len(sync_calls), sync_calls_before_fail)
 
-                        sync_done.clear()
                         offline_win.engine_switch_rows["zh-pinyin"].set_active(False)
-                        self.assertTrue(sync_done.wait(2.0))
-                        self.assertEqual(sync_calls[-1], ["vi-telex"])
+                        offline_win.flush_background_tasks()
                         self.assertEqual(
                             config_store.load_config(cfg_path).enabled_engines,
                             ["vi-telex"],
@@ -1985,6 +2123,428 @@ class TestGuiCssAndWindow(unittest.TestCase):
             finally:
                 stop_server.set()
                 thread.join(timeout=2.0)
+
+    def test_p24_window_picker_sandbox_engine_custom_order_external_reload_and_zero_adw_warning(
+        self,
+    ) -> None:
+        import subprocess
+        import ui_common
+        import wayland_vinput_gui
+
+        ui_common.init_adwaita_cleanly()
+
+        probe = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys; sys.path.insert(0, 'gui'); import ui_common; ui_common.init_adwaita_cleanly()",
+            ],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=False,
+        )
+        self.assertEqual(probe.returncode, 0, probe.stderr)
+        self.assertNotIn("Adwaita-WARNING", probe.stderr)
+
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            cfg_path = Path(tmp) / "config.toml"
+            sock_path = Path(tmp) / "offline.sock"
+            custom = config_store.DaemonConfig(
+                enabled_engines=["zh-pinyin", "vi-telex"],
+                standard_vi_apps=["org.telegram.desktop"],
+            )
+            config_store.save_config_atomic(custom, cfg_path)
+
+            with mock.patch.object(
+                config_store, "find_niri_hotkey_conflict", return_value=None
+            ):
+                win = wayland_vinput_gui.VinputWindow(
+                    application=None,
+                    config_path=cfg_path,
+                    socket_path=sock_path,
+                    connect_ipc=False,
+                )
+                try:
+                    win.flush_background_tasks()
+                    self.assertEqual(
+                        list(win.mode_seg_buttons.keys()),
+                        ["zh-pinyin", "vi-telex"],
+                    )
+
+                    win.engine_switch_rows["vi-telex"].set_active(False)
+                    win.flush_background_tasks()
+                    self.assertEqual(win.config.enabled_engines, ["zh-pinyin"])
+                    win.engine_switch_rows["vi-telex"].set_active(True)
+                    win.flush_background_tasks()
+                    self.assertEqual(
+                        win.config.enabled_engines, ["zh-pinyin", "vi-telex"]
+                    )
+
+                    win.select_profile_tab("standard-vi")
+                    fake_windows = [
+                        {
+                            "app_id": config_store.SETTINGS_APP_ID,
+                            "title": "VINput Settings",
+                            "is_focused": True,
+                        },
+                        {"app_id": "kitty", "title": "Term", "is_focused": False},
+                        {"app_id": "helium", "title": "Web", "is_focused": False},
+                        {
+                            "app_id": "org.telegram.desktop",
+                            "title": "Chat",
+                            "is_focused": False,
+                        },
+                    ]
+                    with mock.patch.object(
+                        config_store, "list_niri_windows", return_value=fake_windows
+                    ):
+                        win._refresh_window_picker(win.window_picker_popover)
+                        win.flush_background_tasks()
+
+                    cards: list[tuple[str, list[str]]] = []
+                    child = win.window_picker_box.get_first_child()
+                    while child is not None:
+                        if child.has_css_class("vinput-picker-row"):
+                            app_id_txt = ""
+                            matched_btns: list[str] = []
+                            inner = child.get_first_child()
+                            while inner is not None:
+                                sub = inner.get_first_child()
+                                while sub is not None:
+                                    if sub.has_css_class("vinput-focus-app"):
+                                        app_id_txt = sub.get_label()
+                                    if sub.has_css_class("matched-profile"):
+                                        matched_btns.append(sub.get_label())
+                                    sub = sub.get_next_sibling()
+                                inner = inner.get_next_sibling()
+                            cards.append((app_id_txt, matched_btns))
+                        child = child.get_next_sibling()
+
+                    self.assertEqual(
+                        cards,
+                        [
+                            ("kitty", ["Auto-EN"]),
+                            ("helium", ["Browser-Safe"]),
+                            ("org.telegram.desktop", ["Standard VI"]),
+                        ],
+                    )
+
+                    win.macro_trigger_entry.set_text("wip")
+                    win.profile_add_entry.set_text("typing-in-progress")
+                    ext_cfg = config_store.load_config(cfg_path)
+                    config_store.set_app_profile(ext_cfg, "discord", "standard-vi")
+                    config_store.save_config_atomic(ext_cfg, cfg_path)
+                    win._apply_ipc_event(
+                        {
+                            "enabled": True,
+                            "mode": "telex",
+                            "profile": "standard-vi",
+                            "app_id": "discord",
+                            "window_id": 99,
+                            "restore_double_tone_undo": False,
+                            "browser_safe_strategy": "space-backspace",
+                            "toggle_hotkey": "ctrl+shift",
+                            "enabled_engines": ["zh-pinyin", "vi-telex"],
+                            "active_engine": "vi-telex",
+                        }
+                    )
+                    self.assertIn("discord", win.config.standard_vi_apps)
+                    self.assertEqual(win.macro_trigger_entry.get_text(), "wip")
+                    self.assertEqual(
+                        win.profile_add_entry.get_text(), "typing-in-progress"
+                    )
+
+                    self.assertTrue(win.select_simulate_engine("zh-pinyin"))
+                    self.assertTrue(
+                        win.sim_engine_buttons["zh-pinyin"].has_css_class("active")
+                    )
+                    self.assertEqual(win.sim_entry.get_text(), "nihao1 shijie1")
+
+                    sim_calls: list[tuple[str, str]] = []
+
+                    def fake_sim(keys: str, engine: str = "vi-telex") -> str:
+                        sim_calls.append((keys, engine))
+                        return f"engine={engine}\nfinal: ok\n"
+
+                    with mock.patch.object(
+                        config_store, "run_simulate", side_effect=fake_sim
+                    ):
+                        win._on_simulate_clicked(None)
+                        win.flush_background_tasks()
+                    self.assertEqual(sim_calls, [("nihao1 shijie1", "zh-pinyin")])
+                    buf = win.sim_output_view.get_buffer()
+                    text = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False)
+                    self.assertIn("engine=zh-pinyin", text)
+
+                    stale_req = win._sim_req_id
+                    win._sim_req_id += 1
+                    win._apply_simulate_result(stale_req, "STALE_OUTPUT", None)
+                    text_after = buf.get_text(
+                        buf.get_start_iter(), buf.get_end_iter(), False
+                    )
+                    self.assertNotIn("STALE_OUTPUT", text_after)
+                finally:
+                    win.destroy()
+
+        app = wayland_vinput_gui.VinputApplication()
+        fake_win = mock.Mock()
+        app.window = fake_win
+        app._on_window_destroyed(fake_win)
+        self.assertIsNone(app.window)
+
+    def test_p24_background_subprocesses_do_not_block_main_thread(self) -> None:
+        import ui_common
+        import wayland_vinput_gui
+
+        ui_common.init_adwaita_cleanly()
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            cfg_path = Path(tmp) / "config.toml"
+            sock_path = Path(tmp) / "offline.sock"
+            started = threading.Event()
+            release = threading.Event()
+
+            def slow_windows() -> list[dict]:
+                started.set()
+                release.wait(2.0)
+                return [{"app_id": "kitty", "title": "Term", "is_focused": True}]
+
+            with mock.patch.object(
+                config_store, "find_niri_hotkey_conflict", return_value=None
+            ):
+                win = wayland_vinput_gui.VinputWindow(
+                    application=None,
+                    config_path=cfg_path,
+                    socket_path=sock_path,
+                    connect_ipc=False,
+                )
+                try:
+                    win.flush_background_tasks()
+                    with mock.patch.object(
+                        config_store, "list_niri_windows", side_effect=slow_windows
+                    ):
+                        t0 = time.monotonic()
+                        win._refresh_window_picker(win.window_picker_popover)
+                        elapsed = time.monotonic() - t0
+                        self.assertLess(elapsed, 0.2)
+                        self.assertTrue(started.wait(1.0))
+                        release.set()
+                        win.flush_background_tasks()
+                finally:
+                    release.set()
+                    win.destroy()
+
+                self.assertFalse(
+                    win._apply_simulate_result(win._sim_req_id, "IGNORED", None)
+                )
+                self.assertFalse(
+                    win._apply_window_picker_results(win._picker_req_id, [])
+                )
+                self.assertFalse(
+                    win._apply_diagnostics_result(
+                        win._diag_req_id, {}, False, None
+                    )
+                )
+
+    def test_p24_audit_regressions_lifecycle_config_gen_and_async(self) -> None:
+        import gi
+
+        gi.require_version("Gtk", "4.0")
+        gi.require_version("Adw", "1")
+        from gi.repository import Gio, GLib
+
+        import ui_common
+        import wayland_vinput_gui
+
+        ui_common.init_adwaita_cleanly()
+        self.assertFalse(hasattr(wayland_vinput_gui, "_GDK_MODIFIER_BY_NAME"))
+
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            fresh_cfg_path = Path(tmp) / "fresh_subdir" / "config.toml"
+            sock_path = Path(tmp) / "offline.sock"
+            self.assertFalse(fresh_cfg_path.parent.exists())
+
+            with mock.patch.object(
+                config_store, "find_niri_hotkey_conflict", return_value=None
+            ):
+                win = wayland_vinput_gui.VinputWindow(
+                    application=None,
+                    config_path=fresh_cfg_path,
+                    socket_path=sock_path,
+                    connect_ipc=False,
+                )
+                try:
+                    self.assertFalse(hasattr(win, "_sim_has_run"))
+                    self.assertTrue(fresh_cfg_path.parent.is_dir())
+                    self.assertIsNotNone(win._config_monitor)
+                    win.flush_background_tasks()
+
+                    win.macro_trigger_entry.set_text("ko")
+                    win.macro_replacement_entry.set_text("không")
+                    win._on_add_macro_clicked(None)
+                    win._on_reload_clicked(None)
+                    win.flush_background_tasks()
+                    self.assertEqual(win.config.macros, {"ko": "không"})
+                    self.assertEqual(
+                        config_store.load_config(fresh_cfg_path).macros,
+                        {"ko": "không"},
+                    )
+
+                    win._on_reload_clicked(None)
+                    win.macro_trigger_entry.set_text("tks")
+                    win.macro_replacement_entry.set_text("cảm ơn")
+                    win._on_add_macro_clicked(None)
+                    win.flush_background_tasks()
+                    self.assertEqual(
+                        win.config.macros,
+                        {"ko": "không", "tks": "cảm ơn"},
+                    )
+                    self.assertEqual(
+                        config_store.load_config(fresh_cfg_path).macros,
+                        {"ko": "không", "tks": "cảm ơn"},
+                    )
+
+                    good_stat = win._last_config_stat
+                    stale_gen = win._config_gen
+                    win._begin_config_op()
+                    win._on_persist_mutation_done(
+                        stale_gen,
+                        "Stale",
+                        None,
+                        config_store.DaemonConfig(default_profile="auto-en"),
+                        (999, 999, 999),
+                        None,
+                        True,
+                        None,
+                    )
+                    self.assertEqual(win._last_config_stat, good_stat)
+                    self.assertEqual(win.config.default_profile, "standard-vi")
+                    win._pending_config_writes = 0
+
+                    base_zh_event = {
+                        "enabled": True,
+                        "mode": "zh-pinyin",
+                        "profile": "standard-vi",
+                        "app_id": "kitty",
+                        "window_id": 12,
+                        "restore_double_tone_undo": False,
+                        "browser_safe_strategy": "space-backspace",
+                        "toggle_hotkey": "ctrl+shift",
+                        "enabled_engines": ["vi-telex", "zh-pinyin"],
+                        "active_engine": "zh-pinyin",
+                    }
+                    win._apply_ipc_event(
+                        dict(base_zh_event, candidate={"preedit": "ni", "candidates": ["你"]})
+                    )
+
+                    fresh_cfg_path.unlink()
+                    with (
+                        mock.patch.object(
+                            win, "_sync_config_controls", wraps=win._sync_config_controls
+                        ) as spy_sync,
+                        mock.patch.object(
+                            win, "_update_live_mode_ui", wraps=win._update_live_mode_ui
+                        ) as spy_mode,
+                    ):
+                        win._apply_ipc_event(
+                            dict(
+                                base_zh_event,
+                                candidate={"preedit": "nih", "candidates": ["你好"]},
+                            )
+                        )
+                        self.assertIsNone(win._last_config_stat)
+                        spy_sync.reset_mock()
+                        spy_mode.reset_mock()
+                        win._apply_ipc_event(
+                            dict(
+                                base_zh_event,
+                                candidate={"preedit": "niha", "candidates": ["你好"]},
+                            )
+                        )
+                        spy_sync.assert_not_called()
+                        spy_mode.assert_not_called()
+
+                    fresh_cfg_path.write_text("default_profile = [\n", encoding="utf-8")
+                    with (
+                        mock.patch.object(
+                            win, "_sync_config_controls", wraps=win._sync_config_controls
+                        ) as spy_sync,
+                        mock.patch.object(
+                            win, "_update_live_mode_ui", wraps=win._update_live_mode_ui
+                        ) as spy_mode,
+                    ):
+                        win._apply_ipc_event(
+                            dict(
+                                base_zh_event,
+                                candidate={"preedit": "nihao", "candidates": ["你好"]},
+                            )
+                        )
+                        self.assertEqual(
+                            win._last_config_stat,
+                            config_store.stat_config_file(fresh_cfg_path),
+                        )
+                        spy_sync.reset_mock()
+                        spy_mode.reset_mock()
+                        win._apply_ipc_event(
+                            dict(
+                                base_zh_event,
+                                candidate={"preedit": "nihao1", "candidates": ["你好"]},
+                            )
+                        )
+                        spy_sync.assert_not_called()
+                        spy_mode.assert_not_called()
+
+                    diag_gate = threading.Event()
+                    diag_calls = 0
+
+                    def gated_diag(_sock: Path, _cfg: Path) -> dict:
+                        nonlocal diag_calls
+                        diag_calls += 1
+                        diag_gate.wait(2.0)
+                        return {
+                            "daemon": {"active_state": "active", "sub_state": "running"},
+                            "tray": {"active_state": "active", "sub_state": "running"},
+                            "socket_path": str(sock_path),
+                            "socket_exists": False,
+                            "config_path": str(fresh_cfg_path),
+                            "config_exists": True,
+                        }
+
+                    completed_diags: list[dict] = []
+                    with mock.patch.object(
+                        config_store, "collect_diagnostics", side_effect=gated_diag
+                    ):
+                        win._refresh_diagnostics(
+                            on_complete=lambda d: completed_diags.append(d)
+                        )
+                        win._refresh_diagnostics()
+                        diag_gate.set()
+                        win.flush_background_tasks()
+                    self.assertEqual(len(completed_diags), 1)
+                    self.assertEqual(diag_calls, 2)
+
+                    newer_cancel = Gio.Cancellable()
+                    win._restart_req_id += 1
+                    stale_restart_id = win._restart_req_id
+                    win._restart_req_id += 1
+                    win._restart_cancellable = newer_cancel
+                    fake_proc = mock.Mock()
+                    fake_proc.wait_finish.return_value = True
+                    fake_proc.get_successful.return_value = True
+                    win._on_restart_daemon_finished(
+                        fake_proc, mock.Mock(), stale_restart_id
+                    )
+                    self.assertIs(win._restart_cancellable, newer_cancel)
+
+                    win._start_hotkey_recording()
+                finally:
+                    win.destroy()
+
+                win._on_window_is_active_changed(win, None)
+                win._stop_hotkey_recording()
+                self.assertFalse(win._on_hotkey_capture_timeout())
+                self.assertFalse(win._on_ipc_io(0, GLib.IOCondition.IN))
 
 
 if __name__ == "__main__":

@@ -17,6 +17,15 @@ THEME_SCHEMES: dict[str, Adw.ColorScheme] = {
 }
 
 
+def init_adwaita_cleanly() -> None:
+    if not Adw.is_initialized():
+        Gtk.init()
+        settings = Gtk.Settings.get_default()
+        if settings is not None:
+            settings.set_property("gtk-application-prefer-dark-theme", False)
+    Adw.init()
+
+
 def load_vinput_css(
     display: Gdk.Display | None = None,
     css_dir: Path | None = None,

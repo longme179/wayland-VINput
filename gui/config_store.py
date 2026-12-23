@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -8,12 +11,16 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import tomllib
+from typing import TypeVar
 
 try:
     from .ipc_client import default_socket_path
 except ImportError:
     from ipc_client import default_socket_path
+
+SETTINGS_APP_ID: str = "io.github.longme179.WaylandVinput"
 
 DEFAULT_AUTO_EN_APPS: tuple[str, ...] = (
     "kitty",
@@ -31,6 +38,7 @@ DEFAULT_AUTO_EN_APPS: tuple[str, ...] = (
     "steam",
     "steam_app_*",
     "gamescope",
+    SETTINGS_APP_ID,
 )
 
 DEFAULT_BROWSER_SAFE_APPS: tuple[str, ...] = (
@@ -67,7 +75,6 @@ ENGINE_SPECS: tuple[tuple[str, str, str, str], ...] = (
 )
 VALID_ENGINES: tuple[str, ...] = tuple(spec[0] for spec in ENGINE_SPECS)
 DEFAULT_ENABLED_ENGINES: tuple[str, ...] = ("vi-telex",)
-CANDIDATE_ENGINES: frozenset[str] = frozenset({"zh-pinyin"})
 _ENGINE_SPEC_BY_ID: dict[str, tuple[str, str, str, str]] = {
     spec[0]: spec for spec in ENGINE_SPECS
 }
@@ -172,7 +179,9 @@ _KDL_INCLUDE_RE = re.compile(r'^include(?:\s+[^\s"{}]+)*\s+"([^"]+)"')
 _KDL_BINDS_RE = re.compile(r"^binds(?:\s|\{|$)")
 DAEMON_UNIT = "wayland-vinput.service"
 TRAY_UNIT = "wayland-vinput-tray.service"
-CANDIDATES_UNIT = "wayland-vinput-candidates.service"
+_CONFIG_WRITE_LOCK = threading.RLock()
+_CONFIG_LOCK_STATE = threading.local()
+_T = TypeVar("_T")
 
 
 def normalize_enabled_engines(raw: object) -> list[str]:
@@ -214,8 +223,119 @@ def engine_display_name(engine_id: str | None) -> str:
     return engine_id
 
 
-def needs_candidate_ui(enabled_engines: list[str]) -> bool:
-    return any(engine_id in CANDIDATE_ENGINES for engine_id in enabled_engines)
+def toggle_enabled_engine(
+    current_engines: list[str],
+    engine_id: str,
+    enabled: bool,
+) -> list[str]:
+    if engine_id not in _ENGINE_SPEC_BY_ID:
+        available = ", ".join(VALID_ENGINES)
+        raise ValueError(
+            f"unknown input engine {engine_id!r} (available: {available})"
+        )
+    ordered = list(current_engines)
+    if enabled:
+        if engine_id not in ordered:
+            ordered.append(engine_id)
+        return ordered
+    return [existing for existing in ordered if existing != engine_id]
+
+
+def macro_trigger_error(raw: str) -> str | None:
+    trimmed = raw.strip()
+    if not trimmed:
+        return "Trigger must not be empty"
+    if not (trimmed.isascii() and trimmed.isalpha()):
+        return "Triggers must use ASCII letters (a-z) only, with no accents, digits, or spaces"
+    return None
+
+
+def normalize_macro_trigger(raw: str) -> str:
+    err = macro_trigger_error(raw)
+    if err is not None:
+        raise ValueError(err)
+    return raw.strip().lower()
+
+
+def normalize_macros_dict(macros: dict[str, str]) -> dict[str, str]:
+    normalized: dict[str, str] = {}
+    for key, value in macros.items():
+        clean_key = key.strip().lower()
+        if not clean_key:
+            continue
+        normalized[clean_key] = value
+    return normalized
+
+
+def set_macro(cfg: DaemonConfig, trigger: str, replacement: str) -> tuple[str, str]:
+    clean_trigger = normalize_macro_trigger(trigger)
+    clean_replacement = replacement.strip()
+    if not clean_replacement:
+        raise ValueError("Replacement must not be empty")
+    cfg.macros = normalize_macros_dict(cfg.macros)
+    cfg.macros[clean_trigger] = clean_replacement
+    return (clean_trigger, clean_replacement)
+
+
+def remove_macro(cfg: DaemonConfig, trigger: str) -> bool:
+    needle = trigger.strip().lower()
+    if not needle:
+        return False
+    removed = False
+    remaining: dict[str, str] = {}
+    for key, value in cfg.macros.items():
+        if key.strip().lower() == needle:
+            removed = True
+        else:
+            remaining[key] = value
+    if removed:
+        cfg.macros = remaining
+    return removed
+
+
+def app_pattern_error(raw: str) -> str | None:
+    trimmed = raw.strip()
+    if not trimmed:
+        return "Pattern must not be empty"
+    if "*" in trimmed:
+        if trimmed == "*":
+            return "Enter an app_id prefix before '*' (for example, org.mozilla.*)"
+        if trimmed.count("*") > 1 or not trimmed.endswith("*"):
+            return "Wildcard '*' is only allowed once at the end (for example, org.mozilla.*)"
+    return None
+
+
+def validate_app_pattern(raw: str) -> str:
+    err = app_pattern_error(raw)
+    if err is not None:
+        raise ValueError(err)
+    return raw.strip()
+
+
+def matches_app_pattern(pattern: str, app_id: str) -> bool:
+    if pattern.endswith("*"):
+        prefix = pattern[:-1]
+        return app_id.casefold().startswith(prefix.casefold())
+    return app_id.casefold() == pattern.casefold()
+
+
+def profile_for_app(cfg: DaemonConfig, app_id: str) -> str:
+    if any(matches_app_pattern(pat, app_id) for pat in cfg.standard_vi_apps):
+        return "standard-vi"
+    if any(matches_app_pattern(pat, app_id) for pat in cfg.browser_safe_apps):
+        return "browser-safe"
+    if any(matches_app_pattern(pat, app_id) for pat in cfg.auto_en_apps):
+        return "auto-en"
+    return cfg.default_profile
+
+
+def filter_picker_windows(windows: list[dict]) -> list[dict]:
+    hidden = SETTINGS_APP_ID.casefold()
+    return [
+        win
+        for win in windows
+        if str(win.get("app_id", "")).strip().casefold() != hidden
+    ]
 
 
 def _parse_toggle_hotkey(raw: str) -> tuple[tuple[str, ...], _HotkeyKeyDef | None]:
@@ -388,7 +508,7 @@ def parse_config_str(raw: str) -> DaemonConfig:
             isinstance(k, str) and isinstance(v, str) for k, v in macros.items()
         ):
             raise ValueError("macros must be a table of string pairs")
-        cfg.macros = dict(macros)
+        cfg.macros = normalize_macros_dict(macros)
 
     return cfg
 
@@ -443,7 +563,7 @@ def serialize_config(cfg: DaemonConfig) -> str:
     lines.extend(_format_toml_array("standard_vi", cfg.standard_vi_apps))
     lines.extend(["", "[macros]"])
 
-    for trigger, replacement in sorted(cfg.macros.items()):
+    for trigger, replacement in sorted(normalize_macros_dict(cfg.macros).items()):
         lines.append(f"{_toml_key(trigger)} = {_toml_string(replacement)}")
 
     return "\n".join(lines) + "\n"
@@ -478,9 +598,60 @@ def _write_text_atomic(path: Path, content: str) -> Path:
     return path
 
 
+def _config_lock_path(path: Path) -> Path:
+    return path.parent / f".{path.name}.lock"
+
+
+@contextmanager
+def _config_file_lock(path: Path) -> Iterator[None]:
+    lock_path = _config_lock_path(path).resolve(strict=False)
+    held: set[Path] | None = getattr(_CONFIG_LOCK_STATE, "held", None)
+    if held is None:
+        held = set()
+        _CONFIG_LOCK_STATE.held = held
+    if lock_path in held:
+        yield
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = open(lock_path, "a+", encoding="utf-8")
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        held.add(lock_path)
+        try:
+            yield
+        finally:
+            held.discard(lock_path)
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    finally:
+        handle.close()
+
+
 def save_config_atomic(cfg: DaemonConfig, path: Path | None = None) -> Path:
     target = path if path is not None else default_config_path()
-    return _write_text_atomic(target, serialize_config(cfg))
+    serialized = serialize_config(cfg)
+    with _CONFIG_WRITE_LOCK, _config_file_lock(target):
+        return _write_text_atomic(target, serialized)
+
+
+def stat_config_file(path: Path | None = None) -> tuple[int, int, int] | None:
+    target = path if path is not None else default_config_path()
+    try:
+        st = target.stat()
+    except OSError:
+        return None
+    return (st.st_ino, st.st_mtime_ns, st.st_size)
+
+
+def update_config_atomic(
+    mutator: Callable[[DaemonConfig], _T],
+    path: Path | None = None,
+) -> tuple[DaemonConfig, _T]:
+    target = path if path is not None else default_config_path()
+    with _CONFIG_WRITE_LOCK, _config_file_lock(target):
+        fresh = load_config(target)
+        result = mutator(fresh)
+        save_config_atomic(fresh, target)
+        return (fresh, result)
 
 
 def gui_prefs_path_for_config(config_path: Path | None = None) -> Path:
@@ -512,9 +683,9 @@ def save_gui_theme_atomic(theme: str, path: Path | None = None) -> Path:
 
 
 def set_app_profile(cfg: DaemonConfig, app_id: str, profile: str) -> bool:
-    trimmed = app_id.strip()
-    if not trimmed:
+    if app_pattern_error(app_id) is not None:
         return False
+    trimmed = app_id.strip()
     target_list = cfg.apps_for_profile(profile)
     needle = trimmed.casefold()
     for prof in VALID_PROFILES:
@@ -622,10 +793,19 @@ def find_vinput_binary(binary: str | None = None) -> Path:
     raise FileNotFoundError("could not locate wayland-vinput binary")
 
 
-def run_simulate(keystrokes: str, binary: str | None = None) -> str:
+def run_simulate(
+    keystrokes: str,
+    binary: str | None = None,
+    engine: str = "vi-telex",
+) -> str:
+    if engine not in _ENGINE_SPEC_BY_ID:
+        available = ", ".join(VALID_ENGINES)
+        raise ValueError(
+            f"unknown input engine {engine!r} (available: {available})"
+        )
     bin_path = find_vinput_binary(binary)
     proc = subprocess.run(
-        [str(bin_path), "--simulate", keystrokes],
+        [str(bin_path), "--simulate", "--engine", engine, "--", keystrokes],
         capture_output=True,
         text=True,
         timeout=5.0,
@@ -696,35 +876,6 @@ def _query_systemd_unit(unit: str) -> dict:
     return info
 
 
-def sync_candidates_service(enabled_engines: list[str]) -> bool:
-    want_active = needs_candidate_ui(enabled_engines)
-    try:
-        cat_proc = subprocess.run(
-            ["systemctl", "--user", "cat", CANDIDATES_UNIT],
-            capture_output=True,
-            text=True,
-            timeout=2.0,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return False
-    if cat_proc.returncode != 0:
-        return False
-
-    action = "enable" if want_active else "disable"
-    try:
-        proc = subprocess.run(
-            ["systemctl", "--user", action, "--now", CANDIDATES_UNIT],
-            capture_output=True,
-            text=True,
-            timeout=5.0,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return False
-    return proc.returncode == 0
-
-
 def format_rss_kb(rss_kb: int | None) -> str:
     if rss_kb is None:
         return "n/a"
@@ -742,7 +893,6 @@ def collect_diagnostics(
     return {
         "daemon": _query_systemd_unit(DAEMON_UNIT),
         "tray": _query_systemd_unit(TRAY_UNIT),
-        "candidates": _query_systemd_unit(CANDIDATES_UNIT),
         "socket_path": str(sock),
         "socket_exists": sock.exists(),
         "config_path": str(cfg),

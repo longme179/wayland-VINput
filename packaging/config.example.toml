@@ -29,6 +29,7 @@ auto_en = [
 	"steam",
 	"steam_app_*",
 	"gamescope",
+	"io.github.longme179.WaylandVinput",
 ]
 
 browser_safe = [

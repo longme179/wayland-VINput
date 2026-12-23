@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use wayland_vinput::cli::{Command, parse_args};
 use wayland_vinput::config::{
     BrowserSafeStrategy, ConfigError, DaemonConfig, default_config_path, load_config,
-    parse_config_str, save_config_atomic, serialize_config,
+    parse_config_str, save_config_atomic, serialize_config, update_config_atomic,
 };
 use wayland_vinput::context::{ContextDelta, NiriEvent, NiriIpc, NiriWindow, WindowContext};
 use wayland_vinput::engine::MacroTable;
@@ -147,6 +147,14 @@ fn config_defaults_and_full_toml_parsing_behave_as_specified() {
     assert_eq!(defaults.toggle_hotkey, ToggleHotkey::default());
     assert_eq!(defaults.profile_for_app("kitty"), AppProfile::AutoEn);
     assert_eq!(defaults.profile_for_app("Kitty"), AppProfile::AutoEn);
+    assert_eq!(
+        defaults.profile_for_app("io.github.longme179.WaylandVinput"),
+        AppProfile::AutoEn
+    );
+    assert_eq!(
+        defaults.profile_for_app("IO.GITHUB.LONGME179.WAYLANDVINPUT"),
+        AppProfile::AutoEn
+    );
     assert_eq!(
         defaults.profile_for_app("steam_app_1245620"),
         AppProfile::AutoEn
@@ -351,11 +359,26 @@ fn save_config_atomic_creates_dirs_overwrites_and_leaves_no_temp_files() {
     assert_eq!(load_config(Some(&cfg_path)).expect("load second"), second);
 
     let parent = cfg_path.parent().expect("config parent");
-    let entries: Vec<String> = fs::read_dir(parent)
+    let mut entries: Vec<String> = fs::read_dir(parent)
         .expect("read config dir")
         .map(|entry| entry.expect("dir entry").file_name().to_string_lossy().into_owned())
         .collect();
-    assert_eq!(entries, vec!["config.toml".to_string()]);
+    entries.sort();
+    assert_eq!(
+        entries,
+        vec![".config.toml.lock".to_string(), "config.toml".to_string()]
+    );
+
+    let mut fallback = DaemonConfig::default();
+    fallback.macros.insert("stale".to_string(), "old".to_string());
+    let merged = update_config_atomic(&cfg_path, &fallback, |cfg| {
+        cfg.macros.insert("vn".to_string(), "Việt Nam".to_string());
+    })
+    .expect("update_config_atomic merges with disk");
+    assert_eq!(merged.browser_safe_strategy, BrowserSafeStrategy::ShiftLeft);
+    assert_eq!(merged.macros.get("ko").map(String::as_str), Some("không"));
+    assert_eq!(merged.macros.get("vn").map(String::as_str), Some("Việt Nam"));
+    assert!(!merged.macros.contains_key("stale"));
 
     let dir_target = root.join("as-dir");
     fs::create_dir_all(&dir_target).expect("create target directory");
