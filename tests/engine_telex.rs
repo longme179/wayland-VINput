@@ -399,6 +399,38 @@ fn p25_audit_t1_t2_t4_fixes() {
 }
 
 #[test]
+fn p28_backspace_unlocks_raw_locked_when_valid_vi_prefix() {
+    let mut macros = MacroTable::new();
+    macros.insert("dc", "được");
+    macros.insert("vn", "Việt Nam");
+
+    let run_seq = |seq: &str| -> String {
+        let mut engine = TelexEngine::new(macros.clone());
+        let mut screen = String::new();
+        for ch in seq.chars() {
+            if ch == '\x08' {
+                simulate_backspace(&mut engine, &mut screen);
+            } else {
+                let diff = engine.feed_char(ch);
+                apply_diff(&mut screen, &diff);
+            }
+        }
+        screen
+    };
+
+    assert_eq!(run_seq("coanf\x08\x08\x08nf "), "còn ");
+    assert_eq!(run_seq("coafn\x08\x08\x08nf "), "còn ");
+    assert_eq!(run_seq("khoogn \x08\x08\x08\x08\x08oong "), "không ");
+    assert_eq!(run_seq("khoogn \x08\x08\x08\x08ong "), "không ");
+    assert_eq!(run_seq("book\x08"), "boo");
+    assert_eq!(run_seq("book\x08t "), "boot ");
+    assert_eq!(run_seq("test123\x08\x08\x08\x08\x08en "), "tên ");
+    assert_eq!(run_seq("turrn\x08\x08\x08wongr "), "tưởng ");
+    assert_eq!(run_seq("dc \x08\x08c "), "được ");
+    assert_eq!(run_seq("vn \x08\x08"), "Việt Na");
+}
+
+#[test]
 fn free_order_d_stroke_and_english_safety() {
     let mut engine = TelexEngine::new(MacroTable::new());
     let mut screen = String::new();

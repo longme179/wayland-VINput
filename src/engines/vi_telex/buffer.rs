@@ -337,6 +337,32 @@ impl WordBuffer {
         self.rendered.push_str(&self.raw);
     }
 
+    pub fn unlock_raw_to_ascii(&mut self) {
+        if !self.raw_locked
+            || !self.locked_prefix.is_empty()
+            || self.rendered.is_empty()
+            || !self.rendered.is_ascii()
+        {
+            return;
+        }
+        self.raw_locked = false;
+        self.raw.clear();
+        self.raw.push_str(&self.rendered);
+        self.raw_origins.clear();
+        self.raw_origins
+            .extend((0..self.letters.len()).map(RawOrigin::Letter));
+        self.tone = Tone::None;
+        self.undone_at = [UNDO_NONE; UNDO_COUNT];
+        self.standalone_w_idx = None;
+        self.explicit_undo = false;
+        self.tone_undo_char = None;
+        self.tone_undo_raw_byte = None;
+        self.tone_replaced = false;
+        self.shape_replaced = false;
+        self.pending_stop_tone = false;
+        self.last_action = LastAction::None;
+    }
+
     pub fn backspace(&mut self) {
         if self.letters.pop().is_none() {
             if self.locked_prefix.pop().is_none() {

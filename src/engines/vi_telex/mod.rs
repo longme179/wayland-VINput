@@ -263,6 +263,13 @@ impl TelexEngine {
         if !self.active.is_empty() {
             let old = self.active.rendered().to_string();
             self.active.backspace();
+            if self.active.is_raw_locked()
+                && !self.active.is_empty()
+                && self.active.rendered().is_ascii()
+                && validator::is_valid_vi_prefix(self.active.rendered())
+            {
+                self.active.unlock_raw_to_ascii();
+            }
             let new = self.active.rendered();
             if is_pop_last_char(&old, new) {
                 return BackspaceOutcome::PassThrough;
