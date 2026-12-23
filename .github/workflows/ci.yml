@@ -11,15 +11,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Python GTK4 and libadwaita packages
+      - name: Install libxkbcommon-dev for keymap tests
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libxkbcommon-dev \
-            librsvg2-common \
-            python3-gi \
-            gir1.2-gtk-4.0 \
-            gir1.2-adw-1
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -29,13 +24,12 @@ jobs:
       - name: Check shell scripts
         run: bash -n packaging/install.sh packaging/uninstall.sh
 
-      - name: Check Rust warnings
+      - name: Check Rust warnings (default + headless)
         env:
           RUSTFLAGS: "-D warnings"
-        run: cargo check --all-targets --locked
+        run: |
+          cargo check --all-targets --locked
+          cargo check --no-default-features --locked
 
       - name: Run Rust tests
         run: cargo test --locked
-
-      - name: Run headless Python tests
-        run: env -u DISPLAY -u WAYLAND_DISPLAY python3 -m unittest discover -s tests -p 'test_*.py'

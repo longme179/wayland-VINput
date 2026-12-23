@@ -37,15 +37,10 @@ jobs:
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
-      - name: Install Python GTK4 and libadwaita packages
+      - name: Install libxkbcommon-dev for keymap tests
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libxkbcommon-dev \
-            librsvg2-common \
-            python3-gi \
-            gir1.2-gtk-4.0 \
-            gir1.2-adw-1
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -58,74 +53,57 @@ jobs:
         run: |
           bash -n packaging/install.sh packaging/uninstall.sh
           cargo check --all-targets --locked
+          cargo check --no-default-features --locked
           cargo test --locked
-          env -u DISPLAY -u WAYLAND_DISPLAY python3 -m unittest discover -s tests -p 'test_*.py'
 
       - name: Build stripped release binary
         run: cargo build --release --locked
 
-      - name: Package release archive and checksums
+      - name: Stage standalone binary and checksums
         env:
           TAG: ${{ steps.meta.outputs.tag }}
         run: |
-          STAGE="dist/wayland-vinput-${TAG}-linux-x86_64"
+          BIN_NAME="wayland-vinput-${TAG}-linux-x86_64"
           rm -rf dist
-          mkdir -p "$STAGE/gui" "$STAGE/packaging"
-          install -Dm755 target/release/wayland-vinput "$STAGE/wayland-vinput"
-          install -Dm755 packaging/install.sh "$STAGE/install.sh"
-          install -Dm755 packaging/uninstall.sh "$STAGE/uninstall.sh"
-          install -Dm755 gui/wayland_vinput_gui.py "$STAGE/gui/wayland_vinput_gui.py"
-          install -Dm644 gui/ui_common.py "$STAGE/gui/ui_common.py"
-          install -Dm644 gui/config_store.py "$STAGE/gui/config_store.py"
-          install -Dm644 gui/ipc_client.py "$STAGE/gui/ipc_client.py"
-          install -Dm644 gui/style.css "$STAGE/gui/style.css"
-          install -Dm644 packaging/99-wayland-vinput.rules "$STAGE/packaging/99-wayland-vinput.rules"
-          install -Dm644 packaging/config.example.toml "$STAGE/packaging/config.example.toml"
-          install -Dm644 packaging/wayland-vinput.desktop "$STAGE/packaging/wayland-vinput.desktop"
-          install -Dm644 packaging/wayland-vinput.service "$STAGE/packaging/wayland-vinput.service"
-          install -Dm644 packaging/wayland-vinput-tray.service "$STAGE/packaging/wayland-vinput-tray.service"
-          install -Dm644 packaging/wayland-vinput.svg "$STAGE/packaging/wayland-vinput.svg"
-          install -Dm644 README.md "$STAGE/README.md"
-          install -Dm644 DESIGN.md "$STAGE/DESIGN.md"
-
-          tar -C dist -czf "dist/wayland-vinput-${TAG}-linux-x86_64.tar.gz" "wayland-vinput-${TAG}-linux-x86_64"
-          (cd dist && sha256sum "wayland-vinput-${TAG}-linux-x86_64.tar.gz" > SHA256SUMS.txt)
-          ls -lh dist/wayland-vinput-${TAG}-linux-x86_64.tar.gz dist/SHA256SUMS.txt
+          mkdir -p dist
+          install -Dm755 target/release/wayland-vinput "dist/${BIN_NAME}"
+          (cd dist && sha256sum "${BIN_NAME}" > SHA256SUMS.txt)
+          ls -lh "dist/${BIN_NAME}" dist/SHA256SUMS.txt
 
       - name: Create or update Draft Release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.meta.outputs.tag }}
         run: |
-          ARCHIVE="dist/wayland-vinput-${TAG}-linux-x86_64.tar.gz"
+          BIN_NAME="wayland-vinput-${TAG}-linux-x86_64"
+          ASSET="dist/${BIN_NAME}"
           SUMS="dist/SHA256SUMS.txt"
           cat > dist/RELEASE_NOTES.md <<'EOF'
           ## wayland-vinput (VINput)
 
-          Standalone, low-latency Vietnamese Telex and Simplified Chinese Pinyin input method for wlroots Wayland compositors (Niri, Sway, Hyprland, River, Labwc, Wayfire).
+          100% Rust standalone, low-latency Vietnamese Telex and Simplified Chinese Pinyin input method for wlroots Wayland compositors (Niri, Sway, Hyprland, River, Labwc, Wayfire).
 
           ### Highlights
-          - Single-threaded Rust daemon (`zwp_virtual_keyboard_v1` + `uinput`) with unified Rust tray and native 3-tier Wayland caret/near-cursor overlay.
+          - Single self-contained Rust binary (`daemon`, `tray`, native 3-tier Wayland overlay, pure-Rust Iced 0.14 Settings GUI, and built-in `install`/`uninstall`).
+          - Zero Python, GTK4, or Libadwaita runtime dependencies (`ldd` links only `libc`, `libm`, `libgcc_s`).
           - Accurate Vietnamese Telex engine (14,449-syllable dictionary, modern tone placement, free-order `đ`, double-letter English recovery, mixed-token protection, quiet Backspace unlock).
           - Opt-in Simplified Chinese Pinyin (`zh-pinyin`) with lazy dictionary loading and native Pango/Cairo candidate popup.
           - Multi-compositor per-window memory and App Profiles (Niri, Hyprland, Sway, and generic `zwlr_foreign_toplevel_manager_v1`).
-          - GTK4/libadwaita Settings GUI compatible with GTK >= 4.14 and libadwaita >= 1.4 (Ubuntu 24.04 LTS, Debian 13, Fedora 40+, Arch Linux).
 
           ### Quick Install (Linux x86_64)
           ```sh
-          tar -xzf wayland-vinput-TAG-linux-x86_64.tar.gz
-          cd wayland-vinput-TAG-linux-x86_64
-          ./install.sh
+          chmod +x wayland-vinput-TAG-linux-x86_64
+          ./wayland-vinput-TAG-linux-x86_64 install
           ```
           Follow the printed one-time `/dev/uinput` + `input` group commands (reboot once if setting up permissions for the first time).
           EOF
           sed -i "s/TAG/${TAG}/g" dist/RELEASE_NOTES.md
 
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$ARCHIVE" "$SUMS" --clobber
+            gh release upload "$TAG" "$ASSET" "$SUMS" --clobber
             gh release edit "$TAG" --notes-file dist/RELEASE_NOTES.md
           else
-            gh release create "$TAG" "$ARCHIVE" "$SUMS" \
+            gh release create "$TAG" "$ASSET" "$SUMS" \
               --draft \
               --title "VINput ${TAG}" \
               --notes-file dist/RELEASE_NOTES.md

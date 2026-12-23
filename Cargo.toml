@@ -1,6 +1,6 @@
 [package]
 name = "wayland-vinput"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "Standalone Vietnamese Telex and Chinese Pinyin input daemon for wlroots Wayland compositors"
 
@@ -8,8 +8,13 @@ description = "Standalone Vietnamese Telex and Chinese Pinyin input daemon for w
 lto = "thin"
 strip = true
 
+[features]
+default = ["gui"]
+gui = ["dep:iced"]
+
 [dependencies]
 evdev = "0.13"
+iced = { version = "0.14", default-features = false, features = ["tiny-skia", "svg", "wayland", "x11", "linux-theme-detection", "crisp", "advanced-shaping", "smol"], optional = true }
 inotify = { version = "0.11", default-features = false }
 ksni = { version = "0.3", default-features = false, features = ["blocking", "async-io"] }
 libc = "0.2"

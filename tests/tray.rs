@@ -4,7 +4,6 @@ use std::fs;
 use std::mem::size_of;
 use std::os::fd::{AsFd, AsRawFd};
 use std::path::PathBuf;
-use std::process::Command as ProcessCommand;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -13,7 +12,7 @@ use std::time::{Duration, Instant};
 use ksni::menu::{MenuItem, RadioGroup};
 use ksni::{Category, Tray};
 use rustix::event::{EventfdFlags, eventfd};
-use wayland_vinput::cli::{Command, launch_gui, parse_args, resolve_gui_script};
+use wayland_vinput::cli::{Command, parse_args};
 use wayland_vinput::config::BrowserSafeStrategy;
 use wayland_vinput::engines::{CandidateState, ENGINE_VI_TELEX, ENGINE_ZH_PINYIN};
 use wayland_vinput::ipc::{IpcCommand, IpcServer, IpcStateEvent};
@@ -667,100 +666,21 @@ fn cli_parses_tray_and_gui_subcommands_and_resolves_gui_script() {
             socket: Some(PathBuf::from("/tmp/g.sock")),
         })
     );
-
-    let _guard = ENV_MUTEX.lock().expect("env mutex");
-    let fake_script = unique_temp_path("gui-override", "py");
-    let marker_file = unique_temp_path("gui-marker", "txt");
-    fs::write(
-        &fake_script,
-        "import os, pathlib, sys\nval = os.environ.get('WAYLAND_VINPUT_SOCKET', '')\nmarker = os.environ.get('WAYLAND_VINPUT_TEST_MARKER')\nif marker:\n    pathlib.Path(marker).write_text(val, encoding='utf-8')\nelse:\n    print(val)\n",
-    )
-    .expect("write temp gui script");
-
-    let _restore_gui = EnvRestore::set("WAYLAND_VINPUT_GUI", Some(fake_script.as_os_str()));
-    let _restore_marker = EnvRestore::set("WAYLAND_VINPUT_TEST_MARKER", Some(marker_file.as_os_str()));
-    assert_eq!(resolve_gui_script(), Some(fake_script.clone()));
-
-    let sock = PathBuf::from("/tmp/gui-launch-test.sock");
-    launch_gui(Some(&sock), false).expect("launch_gui foreground");
     assert_eq!(
-        fs::read_to_string(&marker_file).expect("read foreground marker"),
-        sock.display().to_string()
+        parse_args(["install", "--skip-systemd"].into_iter().map(String::from)),
+        Ok(Command::Install { skip_systemd: true })
     );
-
-    let _ = fs::remove_file(&marker_file);
-    let detached_sock = PathBuf::from("/tmp/gui-launch-detached.sock");
-    launch_gui(Some(&detached_sock), true).expect("launch_gui detached");
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while !marker_file.is_file() && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(10));
-    }
     assert_eq!(
-        fs::read_to_string(&marker_file).expect("read detached marker"),
-        detached_sock.display().to_string()
+        parse_args(
+            ["uninstall", "--purge-config", "--skip-systemd"]
+                .into_iter()
+                .map(String::from)
+        ),
+        Ok(Command::Uninstall {
+            purge_config: true,
+            skip_systemd: true,
+        })
     );
-
-    drop(_restore_marker);
-    drop(_restore_gui);
-
-    let bin = env!("CARGO_BIN_EXE_wayland-vinput");
-    let output = ProcessCommand::new(bin)
-        .args(["gui", "--socket"])
-        .arg(&sock)
-        .env("WAYLAND_VINPUT_GUI", &fake_script)
-        .env_remove("WAYLAND_VINPUT_TEST_MARKER")
-        .output()
-        .expect("run wayland-vinput gui");
-    assert!(output.status.success());
-    let stdout = String::from_utf8(output.stdout).expect("UTF-8 stdout");
-    assert_eq!(stdout.trim(), sock.display().to_string());
-
-    let xdg_root = unique_temp_path("xdg-data", "dir");
-    let xdg_script = xdg_root.join("wayland-vinput/gui/wayland_vinput_gui.py");
-    fs::create_dir_all(xdg_script.parent().expect("parent dir")).expect("create xdg gui dir");
-    fs::write(&xdg_script, "print('xdg-ok')\n").expect("write xdg script");
-
-    let out_xdg = ProcessCommand::new(bin)
-        .arg("gui")
-        .env("WAYLAND_VINPUT_GUI", "")
-        .env("XDG_DATA_HOME", &xdg_root)
-        .output()
-        .expect("run wayland-vinput gui via XDG_DATA_HOME");
-    assert!(out_xdg.status.success());
-    assert_eq!(
-        String::from_utf8(out_xdg.stdout).expect("UTF-8 stdout").trim(),
-        "xdg-ok"
-    );
-
-    let home_root = unique_temp_path("home-data", "dir");
-    let home_script = home_root.join(".local/share/wayland-vinput/gui/wayland_vinput_gui.py");
-    fs::create_dir_all(home_script.parent().expect("parent dir")).expect("create home gui dir");
-    fs::write(&home_script, "print('home-ok')\n").expect("write home script");
-
-    let out_home = ProcessCommand::new(bin)
-        .arg("gui")
-        .env("WAYLAND_VINPUT_GUI", "")
-        .env("XDG_DATA_HOME", "")
-        .env("HOME", &home_root)
-        .output()
-        .expect("run wayland-vinput gui via HOME");
-    assert!(out_home.status.success());
-    assert_eq!(
-        String::from_utf8(out_home.stdout).expect("UTF-8 stdout").trim(),
-        "home-ok"
-    );
-
-    let _restore_missing = EnvRestore::set(
-        "WAYLAND_VINPUT_GUI",
-        Some(std::ffi::OsStr::new("/nonexistent/wayland_vinput_gui.py")),
-    );
-    assert!(launch_gui(None, false).is_err());
-    drop(_restore_missing);
-
-    let _ = fs::remove_file(&fake_script);
-    let _ = fs::remove_file(&marker_file);
-    let _ = fs::remove_dir_all(&xdg_root);
-    let _ = fs::remove_dir_all(&home_root);
 }
 
 #[test]

@@ -1,5 +1,4 @@
 use std::env;
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
 use std::thread;
@@ -42,6 +41,13 @@ pub enum Command {
     Gui {
         socket: Option<PathBuf>,
     },
+    Install {
+        skip_systemd: bool,
+    },
+    Uninstall {
+        purge_config: bool,
+        skip_systemd: bool,
+    },
     DumpXkb,
     PocType {
         text: String,
@@ -63,111 +69,17 @@ pub enum Command {
 }
 
 pub fn usage() -> &'static str {
-    "Usage:\n  wayland-vinput [daemon [--config <path>] [--socket <path>] [--stats] [--duration-secs <n>]]\n  wayland-vinput status [--socket <path>]\n  wayland-vinput toggle [--socket <path>]\n  wayland-vinput on [--socket <path>]\n  wayland-vinput off [--socket <path>]\n  wayland-vinput watch [--socket <path>]\n  wayland-vinput reload [--socket <path>]\n  wayland-vinput tray [--socket <path>]\n  wayland-vinput gui [--socket <path>]\n  wayland-vinput --dump-xkb\n  wayland-vinput --poc-type <text> [--delay-ms <ms>] [--backspaces <n>]\n  wayland-vinput --bench-vk [--iters <n>] [--delay-ms <ms>]\n  wayland-vinput --passthrough-test [--stats] [--duration-secs <n>]\n  wayland-vinput --simulate [--engine <vi-telex|zh-pinyin>] [--] <keystrokes>"
+    "Usage:\n  wayland-vinput [daemon [--config <path>] [--socket <path>] [--stats] [--duration-secs <n>]]\n  wayland-vinput status [--socket <path>]\n  wayland-vinput toggle [--socket <path>]\n  wayland-vinput on [--socket <path>]\n  wayland-vinput off [--socket <path>]\n  wayland-vinput watch [--socket <path>]\n  wayland-vinput reload [--socket <path>]\n  wayland-vinput tray [--socket <path>]\n  wayland-vinput gui [--socket <path>]\n  wayland-vinput install [--skip-systemd]\n  wayland-vinput uninstall [--purge-config] [--skip-systemd]\n  wayland-vinput --dump-xkb\n  wayland-vinput --poc-type <text> [--delay-ms <ms>] [--backspaces <n>]\n  wayland-vinput --bench-vk [--iters <n>] [--delay-ms <ms>]\n  wayland-vinput --passthrough-test [--stats] [--duration-secs <n>]\n  wayland-vinput --simulate [--engine <vi-telex|zh-pinyin>] [--] <keystrokes>"
 }
 
-const GUI_SCRIPT_REL_PATH: &str = "gui/wayland_vinput_gui.py";
-const GUI_DATA_SUBDIR: &str = "wayland-vinput";
-
-fn resolve_script_from(
-    rel_path: &str,
-    env_override: Option<OsString>,
-    xdg_data_home: Option<OsString>,
-    home: Option<OsString>,
-    current_exe: Option<PathBuf>,
-) -> Option<PathBuf> {
-    if let Some(raw) = env_override
-        && !raw.is_empty()
-    {
-        return Some(PathBuf::from(raw));
-    }
-
-    if let Some(xdg) = xdg_data_home
-        && !xdg.is_empty()
-    {
-        let candidate = PathBuf::from(xdg).join(GUI_DATA_SUBDIR).join(rel_path);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-
-    if let Some(home_dir) = home
-        && !home_dir.is_empty()
-    {
-        let candidate = PathBuf::from(home_dir)
-            .join(".local/share")
-            .join(GUI_DATA_SUBDIR)
-            .join(rel_path);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-
-    if let Some(exe_path) = current_exe
-        && let Some(exe_dir) = exe_path.parent()
-    {
-        if let Some(root) = exe_dir.parent().and_then(Path::parent) {
-            let candidate = root.join(rel_path);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-        if let Some(parent) = exe_dir.parent() {
-            let candidate = parent.join(rel_path);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-
-    None
-}
-
-pub fn resolve_gui_script() -> Option<PathBuf> {
-    resolve_script_from(
-        GUI_SCRIPT_REL_PATH,
-        env::var_os("WAYLAND_VINPUT_GUI"),
-        env::var_os("XDG_DATA_HOME"),
-        env::var_os("HOME"),
-        env::current_exe().ok(),
-    )
-}
-
-fn build_python_command(
-    script: Option<PathBuf>,
-    script_name: &str,
-    env_var: &str,
-    label: &str,
-    socket: Option<&Path>,
-) -> Result<(ProcessCommand, PathBuf), String> {
-    let script = script.ok_or_else(|| {
-        format!(
-            "could not locate {script_name} (set {env_var} or install under ~/.local/share/wayland-vinput/gui/)"
-        )
-    })?;
-
-    if !script.is_file() {
-        return Err(format!("{label} script not found: {}", script.display()));
-    }
-
-    let mut cmd = ProcessCommand::new("python3");
-    cmd.arg(&script);
+pub fn launch_gui(socket: Option<&Path>, detach: bool) -> Result<(), String> {
+    let exe = env::current_exe()
+        .map_err(|err| format!("could not locate current executable: {err}"))?;
+    let mut cmd = ProcessCommand::new(&exe);
+    cmd.arg("gui");
     if let Some(sock) = socket {
-        cmd.env("WAYLAND_VINPUT_SOCKET", sock);
+        cmd.arg("--socket").arg(sock);
     }
-    Ok((cmd, script))
-}
-
-fn launch_python_script(
-    script: Option<PathBuf>,
-    script_name: &str,
-    env_var: &str,
-    label: &str,
-    socket: Option<&Path>,
-    detach: bool,
-) -> Result<(), String> {
-    let (mut cmd, script) =
-        build_python_command(script, script_name, env_var, label, socket)?;
 
     if detach {
         cmd.stdin(Stdio::null())
@@ -175,7 +87,7 @@ fn launch_python_script(
             .stderr(Stdio::null());
         let mut child = cmd
             .spawn()
-            .map_err(|err| format!("failed to launch {}: {err}", script.display()))?;
+            .map_err(|err| format!("failed to launch GUI ({}): {err}", exe.display()))?;
         thread::spawn(move || {
             let _ = child.wait();
         });
@@ -183,24 +95,13 @@ fn launch_python_script(
     } else {
         let status = cmd
             .status()
-            .map_err(|err| format!("failed to launch {}: {err}", script.display()))?;
+            .map_err(|err| format!("failed to launch GUI ({}): {err}", exe.display()))?;
         if status.success() {
             Ok(())
         } else {
-            Err(format!("{label} exited with status {status}"))
+            Err(format!("GUI exited with status {status}"))
         }
     }
-}
-
-pub fn launch_gui(socket: Option<&Path>, detach: bool) -> Result<(), String> {
-    launch_python_script(
-        resolve_gui_script(),
-        "wayland_vinput_gui.py",
-        "WAYLAND_VINPUT_GUI",
-        "GUI",
-        socket,
-        detach,
-    )
 }
 
 fn parse_socket_flag<I>(args: &mut I) -> Result<Option<PathBuf>, String>
@@ -304,6 +205,31 @@ where
         "gui" => Ok(Command::Gui {
             socket: parse_socket_flag(&mut args)?,
         }),
+        "install" => {
+            let mut skip_systemd = false;
+            for flag in args {
+                match flag.as_str() {
+                    "--skip-systemd" => skip_systemd = true,
+                    other => return Err(format!("unknown flag: {other}\n{}", usage())),
+                }
+            }
+            Ok(Command::Install { skip_systemd })
+        }
+        "uninstall" => {
+            let mut purge_config = false;
+            let mut skip_systemd = false;
+            for flag in args {
+                match flag.as_str() {
+                    "--purge-config" => purge_config = true,
+                    "--skip-systemd" => skip_systemd = true,
+                    other => return Err(format!("unknown flag: {other}\n{}", usage())),
+                }
+            }
+            Ok(Command::Uninstall {
+                purge_config,
+                skip_systemd,
+            })
+        }
         "--dump-xkb" => {
             if let Some(extra) = args.next() {
                 return Err(format!("unexpected argument: {extra}\n{}", usage()));

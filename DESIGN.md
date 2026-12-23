@@ -1,6 +1,6 @@
 # VINput design system
 
-This document defines the visual specification for the VINput Settings application (`gui/wayland_vinput_gui.py`), the unified native Wayland overlay (`src/overlay/` inside `wayland-vinput tray`), and the shared stylesheet (`gui/style.css`), adapted from `VoltAgent/awesome-design-md` (`design-md/apple/DESIGN.md`) for GTK >= 4.14 and libadwaita >= 1.4 on Wayland.
+This document defines the visual specification for the VINput Settings application (`src/gui/` built with pure-Rust Iced 0.14 + `tiny-skia`) and the unified native Wayland overlay (`src/overlay/` inside `wayland-vinput tray`), adapted from `VoltAgent/awesome-design-md` (`design-md/apple/DESIGN.md`).
 
 ## Visual theme and atmosphere
 
@@ -48,7 +48,7 @@ Interactive chrome obeys the single Apple blue accent law. Focus rings (`:focus-
 | Semantic ZH solid | `#c9342b` | Active `ZH` HeaderBar segment (`.active-zh`, hover `#dc3e35`), tray icon, and mode pill |
 | Semantic ZH ink | `#ff6961` / `#ff7d75` | Inline `ZH` focus label (`.mode-zh`, `#ff6961`) and candidate card `ZH` badge ink (`#ff7d75`) on `rgba(255, 105, 97, 0.14)` tint |
 
-`gui/style.css` references `@vinput_*` GTK named color tokens (`@define-color`) for GTK >= 4.14 compatibility (Ubuntu 24.04 LTS, Fedora, Arch, Debian 13+), while `gui/ui_common.py` swaps the Light and Dark `@define-color` palette provider dynamically when `Adw.StyleManager::notify::dark` changes so component rules share one declaration without duplicating theme blocks.
+`src/gui/theme.rs` encodes `LIGHT_PALETTE` and `DARK_PALETTE` as typed Rust constants and syncs `System` mode automatically via `iced::system::theme_changes()` alongside `gui.json` for the native Wayland overlay.
 
 ### Focus rings and status cues
 

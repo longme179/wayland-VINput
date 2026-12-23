@@ -1,7 +1,7 @@
 <div align="center">
   <img src="packaging/wayland-vinput.svg" alt="VINput logo" width="96" height="96" />
   <h1>wayland-vinput (VINput)</h1>
-  <p>Standalone, low-latency Vietnamese Telex and Chinese Pinyin input method for wlroots Wayland compositors (Niri, Sway, Hyprland, River, Labwc, Wayfire), pairing a single-threaded Rust daemon with a unified Rust tray and native Wayland overlay plus a clean GTK4/libadwaita settings app.</p>
+  <p>Standalone, low-latency Vietnamese Telex and Chinese Pinyin input method for wlroots Wayland compositors (Niri, Sway, Hyprland, River, Labwc, Wayfire) — 100% Rust single binary combining the daemon, tray, native Wayland overlay, and pure-Rust Iced Settings app.</p>
   <p><strong><a href="#english">English</a></strong> &nbsp;|&nbsp; <strong><a href="#tiếng-việt">Tiếng Việt</a></strong></p>
 </div>
 
@@ -30,7 +30,7 @@ Typing Vietnamese on Wayland compositors (especially inside browsers like Chromi
 - **Accurate Telex engine**: Modern tone placement (`hoà`, `uý`, `tưởng`), free-order `đ` typing (`d-o-d-o-n-g-j` -> `động`, `d-o-o-n-g-d-j` -> `động`, `d-u-o-w-n-g-f-d` -> `đường`), live vowel shape switching (`t-o-w-o` -> `tô`, `t-o-o-w` -> `tơ`), stop-coda tone correction (`b-a-t-f-s` -> `bát`, `v-i-e-e-t-f-s` -> `viết`), 14,449-syllable Vietnamese dictionary plus standalone letters (`â`, `ă`, `đ`), automatic English word restoration (including common double-letter words like `buffer`, `coffee`, `office`, `password`, `pass`, `off`, and mixed tokens like `test123`, `there's`, `foo_bar`), mid-word double-key undo (`l-o-o-o-k` -> `look`, `t-u-r-r-n` -> `turn`), `Shift+Enter` / `Shift+Tab` preservation, and case-matching macros (`ko` -> `không`, `Ko` -> `Không`, `KO` -> `KHÔNG`).
 - **Smart per-window profiles across wlroots compositors**: Automatically remembers `VI` / `ZH` / `EN` per window and applies `Auto-English`, `Browser-Safe`, and `Standard VI` profiles via native IPC on **Niri**, **Hyprland**, and **Sway**, plus generic `zwlr_foreign_toplevel_manager_v1` support for **River**, **Labwc**, **Wayfire**, and other wlroots compositors.
 - **Customizable Vi-En hotkey**: Switch with modifier-only taps (`Ctrl+Shift`, `Alt+Shift`, `Ctrl+Alt`, `Super+Shift`) or swallowed shortcuts (`Alt+Z`, `Ctrl+Space`, ``Alt+` ``, `F12`). Record any shortcut directly in Settings, with automatic Niri `config.kdl` conflict warnings.
-- **Unified native Rust tray and overlay**: Lightweight Rust system tray (`wayland-vinput-tray.service`, `ksni`) with left-click toggle, right-click quick settings, and a built-in native Wayland overlay (`src/overlay/`) that renders both the brief click-through mode pill (`VI` in Apple blue `#0071E3`, `ZH` in Apple crimson `#C9342B`, `EN` in graphite) and the Pango/Cairo Chinese Pinyin `1-9` candidate popup. Uses 3-tier positioning (native `text-input-v3` caret via `zwp_input_method_v2` -> near-cursor Wayland pointer probe -> bottom-center `zwlr_layer_shell_v1` fallback) with hover and mouse-click selection, requiring zero separate Python candidate daemon and keeping RAM low. An on-demand GTK4/libadwaita Settings app following [DESIGN.md](DESIGN.md) provides an in-app **System / Light / Dark** appearance switcher synced live to the native overlay.
+- **Unified native Rust tray, overlay, and pure-Rust Settings app**: Lightweight Rust system tray (`wayland-vinput-tray.service`, `ksni`) with left-click toggle, right-click quick settings, and a built-in native Wayland overlay (`src/overlay/`) that renders both the brief click-through mode pill (`VI` in Apple blue `#0071E3`, `ZH` in Apple crimson `#C9342B`, `EN` in graphite) and the Pango/Cairo Chinese Pinyin `1-9` candidate popup using 3-tier positioning (`text-input-v3` caret -> near-cursor pointer probe -> bottom-center `zwlr_layer_shell_v1`). The on-demand Settings GUI (`wayland-vinput gui`) is built natively in Rust with Iced 0.14 (`tiny-skia`, zero Python/GTK runtime dependencies) following [DESIGN.md](DESIGN.md) with an in-app **System / Light / Dark** appearance switcher synced live to the overlay.
 - **Modular multi-language architecture**: Vietnamese Telex (`vi-telex`) is isolated behind an `InputEngine` trait and enabled alone by default (`enabled_engines = ["vi-telex"]`), preserving binary `VI <-> EN` toggling, zero extra RAM, and zero candidate IPC traffic. Opt-in **Simplified Chinese Pinyin (`zh-pinyin`)** is included as a working reference engine with lazy `OnceLock` dictionary loading, `1-9` candidate selection, pagination, and a lazy `UnicodeVirtualKeyboard`. Contributors and AI coding agents can add new languages without touching Vietnamese code. See [docs/ADDING_AN_ENGINE.md](docs/ADDING_AN_ENGINE.md).
 
 ### Interface Preview
@@ -96,45 +96,44 @@ Typing Vietnamese on Wayland compositors (especially inside browsers like Chromi
 
 Requirements:
 
-- **Rust 1.85+** (Rust 2024 edition) and `cargo` to compile the daemon and tray.
-- **Optional (Settings GUI)**: `python3`, `PyGObject`, **GTK >= 4.14**, and **libadwaita >= 1.4** (supported out of the box on Fedora 40+, Arch Linux, Ubuntu 24.04 LTS, and Debian 13+). The daemon, tray, mode pill, and Chinese Pinyin candidate popup all run natively in Rust without Python or GTK (`libcairo` and `libpangocairo` are loaded lazily via `dlopen` only when a candidate popup renders).
+- **Runtime (prebuilt binary)**: Linux `x86_64` with `glibc >= 2.39` (Ubuntu 24.04+, Fedora 40+, Arch Linux, Debian 13+). **Zero Python, GTK4, or Libadwaita dependencies** (`ldd` links only `libc`, `libm`, `libgcc_s`; `libcairo`/`libpangocairo` are loaded lazily via `dlopen` only when a Chinese candidate popup renders).
+- **Build from source**: **Rust 1.88+** (Rust 2024 edition) and `cargo`.
 - **Kernel access**: `/dev/uinput` and membership in the `input` group (configured in Step 4 below).
 
 ---
 
 ### Step-by-Step Installation
 
-#### Option A: Download Prebuilt Release (Linux x86_64 — Fastest)
+#### Option A: Download Standalone Binary (Linux x86_64 — Fastest)
 
-Download `wayland-vinput-v0.2.0-linux-x86_64.tar.gz` from [GitHub Releases](https://github.com/longme179/wayland-VINput/releases), extract it, and run the included installer:
+Download `wayland-vinput-v0.3.0-linux-x86_64` from [GitHub Releases](https://github.com/longme179/wayland-VINput/releases) and run its built-in installer:
 
 ```sh
-tar -xzf wayland-vinput-v0.2.0-linux-x86_64.tar.gz
-cd wayland-vinput-v0.2.0-linux-x86_64
-./install.sh
+chmod +x wayland-vinput-v0.3.0-linux-x86_64
+./wayland-vinput-v0.3.0-linux-x86_64 install
 ```
 
-`./install.sh` installs the binary, Settings GUI, desktop icon, and systemd user units into `~/.local` and `~/.config/systemd/user`, then prints the one-time `sudo` commands for `/dev/uinput` and the `input` group if your system does not have them yet. (For the optional Settings GUI, make sure your distro has `python3-gi` / `python3-gobject`, `gtk4`, and `libadwaita` installed.)
+The built-in `install` command copies the single binary into `~/.local/bin/wayland-vinput`, installs the desktop launcher, app icon, udev rule copy, and systemd user units, and prints the one-time `sudo` commands for `/dev/uinput` and the `input` group if your system does not have them yet. To uninstall later, run `wayland-vinput uninstall` (add `--purge-config` to also remove `~/.config/wayland-vinput`).
 
 #### Option B: Build from Source
 
-##### 1. Install build tools and optional GUI packages
+##### 1. Install build tools
 
 Choose the command for your distribution:
 
 - **Fedora (42, 43, 44)**:
   ```sh
-  sudo dnf install git rust cargo python3-gobject gtk4 libadwaita
+  sudo dnf install git rust cargo
   ```
 - **Arch Linux / CachyOS**:
   ```sh
-  sudo pacman -S git rust python-gobject gtk4 libadwaita
+  sudo pacman -S git rust
   ```
 - **Ubuntu / Debian**:
   ```sh
-  sudo apt install git build-essential python3-gi gir1.2-gtk-4.0 gir1.2-adw-1
+  sudo apt install git build-essential
   ```
-  If your distro ships an older Rust compiler (< 1.85), install Rust 1.85+ via [rustup.rs](https://rustup.rs):
+  If your distro ships an older Rust compiler (< 1.88), install Rust 1.88+ via [rustup.rs](https://rustup.rs):
   ```sh
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
   ```
@@ -146,21 +145,13 @@ git clone https://github.com/longme179/wayland-VINput.git
 cd wayland-VINput
 ```
 
-#### 3. Build and install files
+#### 3. Build and install
 
-Compile the release binary and install the daemon, tray, Settings GUI, app icon, and desktop entry into `~/.local`:
+Compile the release binary (pass `--no-default-features` if you want a headless build without the Settings GUI) and run the built-in installer:
 
 ```sh
 cargo build --release
-
-install -Dm755 target/release/wayland-vinput ~/.local/bin/wayland-vinput
-install -Dm755 gui/wayland_vinput_gui.py ~/.local/share/wayland-vinput/gui/wayland_vinput_gui.py
-install -Dm644 gui/ui_common.py ~/.local/share/wayland-vinput/gui/ui_common.py
-install -Dm644 gui/config_store.py ~/.local/share/wayland-vinput/gui/config_store.py
-install -Dm644 gui/ipc_client.py ~/.local/share/wayland-vinput/gui/ipc_client.py
-install -Dm644 gui/style.css ~/.local/share/wayland-vinput/gui/style.css
-install -Dm644 packaging/wayland-vinput.desktop ~/.local/share/applications/wayland-vinput.desktop
-install -Dm644 packaging/wayland-vinput.svg ~/.local/share/icons/hicolor/scalable/apps/wayland-vinput.svg
+./target/release/wayland-vinput install
 ```
 
 Make sure `~/.local/bin` is in your `$PATH` so you can run `wayland-vinput` from your terminal and app launcher.
@@ -274,7 +265,9 @@ wayland-vinput on                  # Switch focused window to Vietnamese
 wayland-vinput off                 # Switch focused window to English
 wayland-vinput reload              # Reload config.toml without restarting
 wayland-vinput watch               # Stream live state JSONL events (for Quickshell / Waybar)
-wayland-vinput gui                                   # Open GTK4/libadwaita Settings window
+wayland-vinput gui                                   # Open pure-Rust Iced Settings window
+wayland-vinput install [--skip-systemd]              # Install binary, icon, desktop entry, and systemd units
+wayland-vinput uninstall [--purge-config]            # Remove installed user files and services
 wayland-vinput --simulate "nhungw"                   # Test VI Telex offline (loads config.toml macros)
 wayland-vinput --simulate "nihao1" --engine zh-pinyin # Test ZH Pinyin offline with candidate trace
 ```
@@ -334,7 +327,7 @@ Optional: remove your personal settings with `rm -rf ~/.config/wayland-vinput`.
 ./scripts/check.sh
 ```
 
-Visual design guidelines for the GTK4/libadwaita GUI, candidate popup, and tray icon are documented in [DESIGN.md](DESIGN.md). To fork this project and add a new language engine without touching Vietnamese Telex, follow [docs/ADDING_AN_ENGINE.md](docs/ADDING_AN_ENGINE.md).
+Visual design guidelines for the pure-Rust Settings GUI, candidate popup, and tray icon are documented in [DESIGN.md](DESIGN.md). To fork this project and add a new language engine without touching Vietnamese Telex, follow [docs/ADDING_AN_ENGINE.md](docs/ADDING_AN_ENGINE.md).
 
 ---
 
@@ -348,7 +341,7 @@ Gõ tiếng Việt trên Wayland (đặc biệt trên các trình duyệt nhân 
 - **Bộ gõ Telex chuẩn xác**: Bỏ dấu kiểu mới (`hoà`, `uý`, `tưởng`), hỗ trợ gõ chữ `đ` tự do toàn âm tiết (`d-o-d-o-n-g-j` -> `động`, `d-o-o-n-g-d-j` -> `động`, `d-u-o-w-n-g-f-d` -> `đường`), đổi nhanh dấu mũ và dấu móc (`t-o-w-o` -> `tô`, `t-o-o-w` -> `tơ`), sửa dấu nhầm sau vần tắc (`b-a-t-f-s` -> `bát`, `v-i-e-e-t-f-s` -> `viết`), từ điển 14.449 âm tiết tiếng Việt kèm chữ đơn lập (`â`, `ă`, `đ`), tự khôi phục từ tiếng Anh chuẩn xác (kể cả từ chữ đôi như `buffer`, `coffee`, `office`, `password`, `pass`, `off` và token trộn như `test123`, `there's`, `foo_bar`), hoàn tác dấu ngay khi đang gõ (`l-o-o-o-k` -> `look`, `t-u-r-r-n` -> `turn`), giữ nguyên `Shift+Enter` / `Shift+Tab`, và hỗ trợ gõ tắt tự giữ chữ hoa (`ko` -> `không`, `Ko` -> `Không`, `KO` -> `KHÔNG`).
 - **Tự nhận diện ứng dụng theo cửa sổ trên hầu hết compositor wlroots**: Nhớ riêng trạng thái `VI` / `ZH` / `EN` cho từng cửa sổ và tự áp dụng `Auto-English`, `Browser-Safe`, `Standard VI` qua IPC gốc của **Niri**, **Hyprland**, **Sway**, cùng giao thức chuẩn `zwlr_foreign_toplevel_manager_v1` cho **River**, **Labwc**, **Wayfire** và các compositor wlroots khác.
 - **Tự do đổi phím tắt chuyển VI-EN**: Hỗ trợ cả kiểu bấm thả phím bổ trợ (`Ctrl+Shift`, `Alt+Shift`, `Ctrl+Alt`, `Super+Shift`) lẫn tổ hợp phím nhấn không làm rò ký tự (`Alt+Z`, `Ctrl+Space`, ``Alt+` ``, `F12`). Có thể ghi phím trực tiếp trong cài đặt kèm cảnh báo nếu bị trùng phím tắt với `config.kdl` của Niri.
-- **Khay hệ thống và lớp phủ Wayland thuần Rust hợp nhất**: Dịch vụ `wayland-vinput-tray.service` (`ksni`) vừa hiển thị icon khay hệ thống (chuột trái chuyển ngôn ngữ, chuột phải mở menu nhanh), vừa tự vẽ cả huy hiệu báo chế độ (`VI` xanh dương `#0071E3`, `ZH` đỏ thẫm `#C9342B`, `EN` xám than) lẫn bảng chọn chữ tiếng Trung `1-9` bằng Pango/Cairo ngay trong `src/overlay/`. Cơ chế định vị 3 tầng (gắn trực tiếp cạnh con trỏ `text-input-v3` qua `zwp_input_method_v2` -> tự dò tọa độ con trỏ chuột khi dùng terminal/XWayland -> lùi về giữa đáy màn hình bằng `zwlr_layer_shell_v1`) hỗ trợ rê chuột và click chọn chữ mà không cần chạy thêm tiến trình Python nền riêng, tiết kiệm đáng kể RAM. Cửa sổ cài đặt GTK4/libadwaita theo [DESIGN.md](DESIGN.md) chỉ chạy khi bạn mở và đồng bộ tức thì giao diện **System / Light / Dark** sang lớp phủ Rust.
+- **Khay hệ thống, lớp phủ Wayland và cửa sổ Settings 100% Rust**: Dịch vụ `wayland-vinput-tray.service` (`ksni`) vừa hiển thị icon khay hệ thống (chuột trái chuyển ngôn ngữ, chuột phải mở menu nhanh), vừa tự vẽ cả huy hiệu báo chế độ (`VI` xanh dương `#0071E3`, `ZH` đỏ thẫm `#C9342B`, `EN` xám than) lẫn bảng chọn chữ tiếng Trung `1-9` bằng Pango/Cairo ngay trong `src/overlay/` với cơ chế định vị 3 tầng. Cửa sổ cài đặt `wayland-vinput gui` được viết thuần Rust bằng Iced 0.14 (`tiny-skia`, không cần Python, GTK4 hay Libadwaita) theo [DESIGN.md](DESIGN.md) với nút chuyển **System / Light / Dark** đồng bộ tức thì sang lớp phủ.
 - **Kiến trúc modular đa ngôn ngữ, cô lập tuyệt đối tiếng Việt**: Bộ gõ Telex (`vi-telex`) được cô lập hoàn toàn và bật mặc định duy nhất (`enabled_engines = ["vi-telex"]`), giữ nguyên thao tác đảo `VI <-> EN`, không nạp thêm từ điển vào RAM và không phát gói tin bảng ứng viên khi gõ tiếng Việt. Dự án kèm sẵn bộ gõ **Tiếng Trung giản thể Pinyin (`zh-pinyin`)** nạp từ điển lười biếng bằng `OnceLock` (chọn chữ bằng phím `1-9`, `Space`, click chuột hoặc lật trang `-`/`=`). Người đóng góp và AI coding agent có thể thêm ngôn ngữ mới an toàn theo hướng dẫn tại [docs/ADDING_AN_ENGINE.md](docs/ADDING_AN_ENGINE.md).
 
 ### Xem nhanh giao diện
@@ -414,45 +407,44 @@ Gõ tiếng Việt trên Wayland (đặc biệt trên các trình duyệt nhân 
 
 Yêu cầu hệ thống:
 
-- **Rust 1.85+** (edition 2024) và `cargo` để biên dịch từ mã nguồn.
-- **Tùy chọn (chỉ cần khi mở cửa sổ Settings GUI)**: `python3`, `PyGObject`, **GTK >= 4.14**, và **libadwaita >= 1.4** (chạy sẵn trên Fedora 40+, Arch Linux, Ubuntu 24.04 LTS và Debian 13+). Toàn bộ daemon gõ phím, icon khay hệ thống, huy hiệu báo chế độ và bảng ứng viên tiếng Trung đều chạy thuần Rust, không cần Python hay GTK (`libcairo` và `libpangocairo` chỉ được nạp lười qua `dlopen` khi mở bảng ứng viên).
+- **Chạy bản dựng sẵn**: Linux `x86_64` với `glibc >= 2.39` (Ubuntu 24.04+, Fedora 40+, Arch Linux, Debian 13+). **Không cần cài Python, GTK4 hay Libadwaita** (`ldd` chỉ liên kết `libc`, `libm`, `libgcc_s`; `libcairo`/`libpangocairo` chỉ nạp lười qua `dlopen` khi mở bảng ứng viên tiếng Trung).
+- **Tự biên dịch từ mã nguồn**: **Rust 1.88+** (edition 2024) và `cargo`.
 - **Quyền truy cập bàn phím**: Module kernel `uinput` và tài khoản thuộc nhóm `input` (xem Bước 4).
 
 ---
 
 ### Hướng dẫn tải xuống và cài đặt từng bước
 
-#### Cách 1: Tải bản dựng sẵn trên GitHub Releases (Linux x86_64 — Nhanh nhất)
+#### Cách 1: Tải 1 file binary duy nhất trên GitHub Releases (Linux x86_64 — Nhanh nhất)
 
-Tải tệp `wayland-vinput-v0.2.0-linux-x86_64.tar.gz` tại trang [GitHub Releases](https://github.com/longme179/wayland-VINput/releases), giải nén rồi chạy script cài đặt đi kèm:
+Tải tệp `wayland-vinput-v0.3.0-linux-x86_64` tại trang [GitHub Releases](https://github.com/longme179/wayland-VINput/releases), cấp quyền chạy rồi gọi lệnh cài đặt tích hợp sẵn:
 
 ```sh
-tar -xzf wayland-vinput-v0.2.0-linux-x86_64.tar.gz
-cd wayland-vinput-v0.2.0-linux-x86_64
-./install.sh
+chmod +x wayland-vinput-v0.3.0-linux-x86_64
+./wayland-vinput-v0.3.0-linux-x86_64 install
 ```
 
-Script `./install.sh` sẽ tự chép binary, cửa sổ Settings, biểu tượng ứng dụng và 2 dịch vụ systemd vào `~/.local` và `~/.config/systemd/user`, đồng thời in ra bộ lệnh `sudo` một lần duy nhất cho `/dev/uinput` và nhóm `input` nếu máy bạn chưa cấp quyền. (Nếu mở cửa sổ Settings GUI, máy cần cài sẵn gói `python3-gobject`/`python3-gi`, `gtk4`, và `libadwaita`.)
+Lệnh `install` tích hợp sẵn sẽ tự chép binary vào `~/.local/bin/wayland-vinput`, cài biểu tượng, shortcut mở ứng dụng và 2 dịch vụ systemd, đồng thời in ra bộ lệnh `sudo` một lần duy nhất cho `/dev/uinput` và nhóm `input` nếu máy bạn chưa cấp quyền. Khi cần gỡ, chỉ cần chạy `wayland-vinput uninstall` (thêm `--purge-config` nếu muốn xóa cả `~/.config/wayland-vinput`).
 
 #### Cách 2: Tự biên dịch từ mã nguồn
 
-##### Bước 1: Cài các gói cần thiết
+##### Bước 1: Cài công cụ biên dịch
 
 Chọn lệnh tương ứng với bản phân phối Linux bạn đang dùng:
 
 - **Fedora (42, 43, 44)**:
   ```sh
-  sudo dnf install git rust cargo python3-gobject gtk4 libadwaita
+  sudo dnf install git rust cargo
   ```
 - **Arch Linux / CachyOS**:
   ```sh
-  sudo pacman -S git rust python-gobject gtk4 libadwaita
+  sudo pacman -S git rust
   ```
 - **Ubuntu / Debian**:
   ```sh
-  sudo apt install git build-essential python3-gi gir1.2-gtk-4.0 gir1.2-adw-1
+  sudo apt install git build-essential
   ```
-  Nếu bản Ubuntu/Debian của bạn có `rustc` cũ hơn 1.85, hãy cài Rust mới nhất qua [rustup.rs](https://rustup.rs):
+  Nếu bản Ubuntu/Debian của bạn có `rustc` cũ hơn 1.88, hãy cài Rust mới nhất qua [rustup.rs](https://rustup.rs):
   ```sh
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
   ```
@@ -464,19 +456,13 @@ git clone https://github.com/longme179/wayland-VINput.git
 cd wayland-VINput
 ```
 
-#### Bước 3: Biên dịch và cài vào thư mục người dùng (`~/.local`)
+#### Bước 3: Biên dịch và cài đặt
+
+Biên dịch bản release (thêm `--no-default-features` nếu muốn bản gọn không kèm Settings GUI) rồi chạy lệnh `install` tích hợp sẵn:
 
 ```sh
 cargo build --release
-
-install -Dm755 target/release/wayland-vinput ~/.local/bin/wayland-vinput
-install -Dm755 gui/wayland_vinput_gui.py ~/.local/share/wayland-vinput/gui/wayland_vinput_gui.py
-install -Dm644 gui/ui_common.py ~/.local/share/wayland-vinput/gui/ui_common.py
-install -Dm644 gui/config_store.py ~/.local/share/wayland-vinput/gui/config_store.py
-install -Dm644 gui/ipc_client.py ~/.local/share/wayland-vinput/gui/ipc_client.py
-install -Dm644 gui/style.css ~/.local/share/wayland-vinput/gui/style.css
-install -Dm644 packaging/wayland-vinput.desktop ~/.local/share/applications/wayland-vinput.desktop
-install -Dm644 packaging/wayland-vinput.svg ~/.local/share/icons/hicolor/scalable/apps/wayland-vinput.svg
+./target/release/wayland-vinput install
 ```
 
 Đảm bảo thư mục `~/.local/bin` nằm trong biến `$PATH` để bạn có thể chạy lệnh `wayland-vinput` và mở **VINput Settings** từ app launcher.
@@ -642,4 +628,4 @@ Nếu muốn xóa luôn cấu hình cá nhân, chạy thêm `rm -rf ~/.config/wa
 ./scripts/check.sh
 ```
 
-Quy chuẩn thiết kế giao diện GTK4/libadwaita, bảng ứng viên nổi và tray được ghi rõ tại [DESIGN.md](DESIGN.md). Nếu muốn fork dự án và tự thêm ngôn ngữ mới mà không làm ảnh hưởng đến chế độ tiếng Việt, hãy xem cẩm nang [docs/ADDING_AN_ENGINE.md](docs/ADDING_AN_ENGINE.md).
+Quy chuẩn thiết kế giao diện thuần Rust, bảng ứng viên nổi và tray được ghi rõ tại [DESIGN.md](DESIGN.md). Nếu muốn fork dự án và tự thêm ngôn ngữ mới mà không làm ảnh hưởng đến chế độ tiếng Việt, hãy xem cẩm nang [docs/ADDING_AN_ENGINE.md](docs/ADDING_AN_ENGINE.md).
