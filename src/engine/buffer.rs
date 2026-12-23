@@ -114,7 +114,7 @@ impl WordBuffer {
         self.explicit_undo = false;
 
         let transformed = match lower {
-            'd' => self.handle_d(upper, prev_action),
+            'd' => self.handle_d(upper, prev_action, restore_double_tone_undo),
             'a' => self.handle_circumflex(BaseVowel::A, UNDO_A, upper, prev_action),
             'e' => self.handle_circumflex(BaseVowel::E, UNDO_E, upper, prev_action),
             'o' => self.handle_o(upper, prev_action),
@@ -197,8 +197,11 @@ impl WordBuffer {
         self.letters.push(literal_letter(lower, upper));
     }
 
-    fn handle_d(&mut self, upper: bool, prev: LastAction) -> bool {
-        if (self.undone_keys & UNDO_D) == 0 && self.letters.len() == 1 {
+    fn handle_d(&mut self, upper: bool, prev: LastAction, restore_double_tone_undo: bool) -> bool {
+        let eligible_onset = !self.letters.is_empty()
+            && (self.letters.len() == 1
+                || matches!(self.letters[1].kind, LetterKind::Vowel { .. }));
+        if (self.undone_keys & UNDO_D) == 0 && eligible_onset {
             match self.letters[0].kind {
                 LetterKind::Consonant('d') => {
                     self.letters[0].kind = LetterKind::DStroke;
@@ -206,11 +209,15 @@ impl WordBuffer {
                     return true;
                 }
                 LetterKind::DStroke => {
+                    let adjacent_start = self.letters.len() == 1;
                     self.letters[0].kind = LetterKind::Consonant('d');
                     self.letters.push(Letter::consonant('d', upper));
                     self.undone_keys |= UNDO_D;
                     self.explicit_undo = prev == LastAction::DStroke;
-                    if self.explicit_undo {
+                    if self.explicit_undo
+                        && (adjacent_start
+                            || (!restore_double_tone_undo && self.has_only_plain_letters()))
+                    {
                         self.raw.pop();
                     }
                     self.last_action = LastAction::None;
@@ -652,16 +659,17 @@ impl WordBuffer {
     }
 
     fn has_only_plain_letters(&self) -> bool {
-        self.letters.iter().all(|l| {
-            matches!(
-                l.kind,
-                LetterKind::Consonant(_)
-                    | LetterKind::Vowel {
-                        shape: VowelShape::Plain,
-                        ..
-                    }
-            )
-        })
+        self.tone == Tone::None
+            && self.letters.iter().all(|l| {
+                matches!(
+                    l.kind,
+                    LetterKind::Consonant(_)
+                        | LetterKind::Vowel {
+                            shape: VowelShape::Plain,
+                            ..
+                        }
+                )
+            })
     }
 
     fn apply_tone_placement(&mut self) {

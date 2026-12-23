@@ -322,6 +322,166 @@ fn mid_word_explicit_undo_and_restore_double_key_option() {
 }
 
 #[test]
+fn free_order_d_stroke_and_english_safety() {
+    let mut engine = TelexEngine::new(MacroTable::new());
+    let mut screen = String::new();
+    let trace = [
+        ('d', 0usize, "d", "d"),
+        ('o', 0, "o", "do"),
+        ('d', 2, "đo", "đo"),
+        ('o', 1, "ô", "đô"),
+        ('n', 0, "n", "đôn"),
+        ('g', 0, "g", "đông"),
+        ('j', 3, "ộng", "động"),
+    ];
+    for (ch, expected_bs, expected_text, expected_screen) in trace {
+        let diff = engine.feed_char(ch);
+        assert_eq!(
+            diff,
+            TextDiff {
+                backspaces: expected_bs,
+                text: expected_text.to_string(),
+            },
+            "step diff mismatch after {ch:?}"
+        );
+        apply_diff(&mut screen, &diff);
+        assert_eq!(screen, expected_screen, "screen mismatch after {ch:?}");
+        assert_eq!(engine.current_text(), expected_screen);
+    }
+    let space_diff = engine.feed_boundary(' ');
+    assert_eq!(
+        space_diff,
+        TextDiff {
+            backspaces: 0,
+            text: " ".to_string(),
+        }
+    );
+    apply_diff(&mut screen, &space_diff);
+    assert_eq!(screen, "động ");
+    assert!(!engine.is_composing());
+
+    let free_order_cases = [
+        ("ddoongj", "động"),
+        ("doongdj", "động"),
+        ("doongjd", "động"),
+        ("duowngfd", "đường"),
+        ("duongdwf", "đường"),
+        ("did", "đi"),
+        ("dangd", "đang"),
+        ("diendej", "điện"),
+        ("Dodongj", "Động"),
+        ("DODONGJ", "ĐỘNG"),
+    ];
+    for (keys, expected) in free_order_cases {
+        assert_eq!(type_word(keys), expected, "mid-word keys={keys:?}");
+        assert_eq!(
+            type_word(&format!("{keys} ")),
+            format!("{expected} "),
+            "boundary keys={keys:?}"
+        );
+    }
+
+    let mut undo_engine = TelexEngine::new(MacroTable::new());
+    let (mut undo_screen, _) = simulate_type(&mut undo_engine, "dong ");
+    assert_eq!(undo_screen, "dong ");
+    assert_eq!(
+        simulate_backspace(&mut undo_engine, &mut undo_screen),
+        BackspaceOutcome::RestoredPreviousWord
+    );
+    assert_eq!(undo_screen, "dong");
+    let diff_d = undo_engine.feed_char('d');
+    apply_diff(&mut undo_screen, &diff_d);
+    assert_eq!(undo_screen, "đong");
+    let diff_o = undo_engine.feed_char('o');
+    apply_diff(&mut undo_screen, &diff_o);
+    assert_eq!(undo_screen, "đông");
+    let diff_j = undo_engine.feed_char('j');
+    apply_diff(&mut undo_screen, &diff_j);
+    assert_eq!(undo_screen, "động");
+    let diff_sp = undo_engine.feed_boundary(' ');
+    apply_diff(&mut undo_screen, &diff_sp);
+    assert_eq!(undo_screen, "động ");
+
+    let explicit_undo_default = [
+        ("ddd ", "dd "),
+        ("dddata ", "ddata "),
+        ("dodd ", "dod "),
+        ("doddo ", "dodo "),
+        ("doddge ", "dodge "),
+        ("daddy ", "dady "),
+        ("dadddy ", "daddy "),
+    ];
+    for (keys, expected) in explicit_undo_default {
+        assert_eq!(
+            type_word(keys),
+            expected,
+            "restore=false undo failed for {keys:?}"
+        );
+    }
+
+    let explicit_undo_restore = [
+        ("ddd ", "dd "),
+        ("dddata ", "ddata "),
+        ("dodd ", "dod "),
+        ("daddy ", "daddy "),
+    ];
+    for (keys, expected) in explicit_undo_restore {
+        assert_eq!(
+            type_word_with_restore(keys, true),
+            expected,
+            "restore=true undo failed for {keys:?}"
+        );
+    }
+
+    let tone_active_d_undo = [
+        ("dosdd ", "dosdd "),
+        ("dangsdd ", "dangsdd "),
+        ("dosdde ", "dosdde "),
+    ];
+    for (keys, expected) in tone_active_d_undo {
+        assert_eq!(
+            type_word(keys),
+            expected,
+            "tone-active d undo (restore=false) failed for {keys:?}"
+        );
+        assert_eq!(
+            type_word_with_restore(keys, true),
+            expected,
+            "tone-active d undo (restore=true) failed for {keys:?}"
+        );
+    }
+
+    let english_d_words = [
+        "dodge",
+        "dead",
+        "died",
+        "decide",
+        "decode",
+        "demand",
+        "depend",
+        "decade",
+        "deduct",
+        "dandelion",
+        "defended",
+        "defender",
+        "duyd",
+    ];
+    for word in english_d_words {
+        let input = format!("{word} ");
+        assert_eq!(
+            type_word(&input),
+            input,
+            "English safety (restore=false) failed for {word:?}"
+        );
+        assert_eq!(
+            type_word_with_restore(&input, true),
+            input,
+            "English safety (restore=true) failed for {word:?}"
+        );
+    }
+}
+
+#[test]
 fn commit_boundary_handles_empty_plain_restore_and_macro() {
     let mut macros = MacroTable::new();
     macros.insert("ko", "không");
