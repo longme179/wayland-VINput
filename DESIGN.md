@@ -114,7 +114,7 @@ Both the transient language mode pill and the Chinese Pinyin candidate popup ren
 
 ### App icon
 
-`packaging/wayland-vinput.svg` is a pure vector (`512x512` `viewBox`) 3D sculpted Apple Blue (`#0071E3`) mechanical keycap on a transparent canvas with pure `<path>` white `VIN` lettering, a centered tactile homing bar, a top-right macOS Globe multilingual sub-legend, and zero `<text>` or embedded `<image>` elements.
+`packaging/wayland-vinput.svg` is a pure vector (`512x512` `viewBox`) 3D sculpted Apple Blue (`#0071E3`) mechanical keycap on a transparent canvas with pure `<path>` white `VIN` lettering, a centered tactile homing bar, a top-right language switch arrow pair, a deep-dish top face inside a lighter collar, and zero `<text>` or embedded `<image>` elements.
 
 ## Anti-generic-AI do and don't checklist
 
