@@ -2,7 +2,7 @@ use crate::config::DaemonConfig;
 use crate::engines::vi_telex::MacroTable;
 use crate::engines::{
     CandidateState, DeliveryKind, ENGINE_VI_TELEX, EngineAction, EngineKey, EngineRegistry,
-    EngineTapKey, InputEngine,
+    EngineTapKey, InputEngine, TextDiff,
 };
 use crate::injector::keymap::{
     ASCII_KEYS, EVDEV_BACKSPACE, EVDEV_CAPSLOCK, EVDEV_ENTER, EVDEV_ESC, EVDEV_LEFT, EVDEV_LEFTALT,
@@ -136,17 +136,62 @@ const fn tap_key_to_evdev(key: EngineTapKey) -> u16 {
     }
 }
 
+fn push_text_diff(diff: TextDiff, browser_safe: bool, out: &mut Vec<OutputOp>) {
+    if diff.is_empty() {
+        return;
+    }
+    if diff.text.chars().all(|ch| lookup_char(ch).is_some()) {
+        out.push(OutputOp::VkDiff {
+            backspaces: diff.backspaces,
+            text: diff.text,
+            browser_safe,
+        });
+        return;
+    }
+    if diff.backspaces > 0 {
+        out.push(OutputOp::VkDiff {
+            backspaces: diff.backspaces,
+            text: String::new(),
+            browser_safe,
+        });
+    }
+    let mut chunk = String::new();
+    let mut chars = diff.text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        let tap_code = match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                Some(EVDEV_ENTER)
+            }
+            '\n' => Some(EVDEV_ENTER),
+            '\t' => Some(EVDEV_TAB),
+            _ if ch.is_control() => continue,
+            _ => None,
+        };
+        if let Some(evdev_code) = tap_code {
+            if !chunk.is_empty() {
+                out.push(OutputOp::UnicodeCommit(std::mem::take(&mut chunk)));
+            }
+            out.push(OutputOp::VkKeyTap {
+                evdev_code,
+                shift: false,
+            });
+        } else {
+            chunk.push(ch);
+        }
+    }
+    if !chunk.is_empty() {
+        out.push(OutputOp::UnicodeCommit(chunk));
+    }
+}
+
 fn push_engine_action(action: EngineAction, browser_safe: bool, out: &mut Vec<OutputOp>) {
     match action {
         EngineAction::PassThrough | EngineAction::Swallow => {}
         EngineAction::EmitDiff(diff) => {
-            if !diff.is_empty() {
-                out.push(OutputOp::VkDiff {
-                    backspaces: diff.backspaces,
-                    text: diff.text,
-                    browser_safe,
-                });
-            }
+            push_text_diff(diff, browser_safe, out);
         }
         EngineAction::CommitUnicode(text) => {
             if !text.is_empty() {
@@ -154,13 +199,7 @@ fn push_engine_action(action: EngineAction, browser_safe: bool, out: &mut Vec<Ou
             }
         }
         EngineAction::EmitDiffAndKeyTap { diff, key, shift } => {
-            if !diff.is_empty() {
-                out.push(OutputOp::VkDiff {
-                    backspaces: diff.backspaces,
-                    text: diff.text,
-                    browser_safe,
-                });
-            }
+            push_text_diff(diff, browser_safe, out);
             out.push(OutputOp::VkKeyTap {
                 evdev_code: tap_key_to_evdev(key),
                 shift,

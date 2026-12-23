@@ -104,6 +104,14 @@ fn parse_slot(ch: char) -> Option<Slot> {
 }
 
 pub fn is_valid_vi_prefix(word: &str) -> bool {
+    is_valid_vi_prefix_inner(word, false)
+}
+
+pub fn is_valid_vi_prefix_ignoring_stop_tone(word: &str) -> bool {
+    is_valid_vi_prefix_inner(word, true)
+}
+
+fn is_valid_vi_prefix_inner(word: &str, allow_stop_coda_tone: bool) -> bool {
     if word.is_empty() {
         return true;
     }
@@ -155,7 +163,13 @@ pub fn is_valid_vi_prefix(word: &str) -> bool {
         return true;
     }
 
-    is_valid_coda(parts.nucleus, parts.coda, parts.is_qu, parts.is_gi)
+    is_valid_coda(
+        parts.nucleus,
+        parts.coda,
+        parts.is_qu,
+        parts.is_gi,
+        allow_stop_coda_tone,
+    )
 }
 
 struct SyllableParts<'a> {
@@ -444,25 +458,26 @@ fn is_valid_nucleus(nucleus: &[Slot], is_qu: bool) -> bool {
         2 => {
             let v0 = vowel_key(nucleus[0]);
             let v1 = vowel_key(nucleus[1]);
-            matches!(
-                (v0, v1),
-                ((A, Plain), (I | O | U | Y, Plain))
-                    | ((A, Circumflex), (U | Y, Plain))
-                    | ((E, Plain), (O | U, Plain))
-                    | ((E, Circumflex), (U, Plain))
-                    | ((I, Plain), (A | E | U, Plain))
-                    | ((I, Plain), (E, Circumflex))
-                    | ((O, Plain), (A | E | I | O, Plain))
-                    | ((O, Plain), (A, Breve))
-                    | ((O, Circumflex), (I, Plain))
-                    | ((O, Horn), (I, Plain))
-                    | ((U, Plain), (A | E | I | O | U | Y, Plain))
-                    | ((U, Plain), (A | E | O, Circumflex))
-                    | ((U, Plain), (O, Horn))
-                    | ((U, Horn), (A | I | U, Plain))
-                    | ((U, Horn), (O, Horn))
-                    | ((Y, Plain), (E, Plain | Circumflex))
-            )
+            (is_qu && v0 == (Y, Plain) && v1 == (U, Plain))
+                || matches!(
+                    (v0, v1),
+                    ((A, Plain), (I | O | U | Y, Plain))
+                        | ((A, Circumflex), (U | Y, Plain))
+                        | ((E, Plain), (O | U, Plain))
+                        | ((E, Circumflex), (U, Plain))
+                        | ((I, Plain), (A | E | U, Plain))
+                        | ((I, Plain), (E, Circumflex))
+                        | ((O, Plain), (A | E | I | O, Plain))
+                        | ((O, Plain), (A, Breve))
+                        | ((O, Circumflex), (I, Plain))
+                        | ((O, Horn), (I, Plain))
+                        | ((U, Plain), (A | E | I | O | U | Y, Plain))
+                        | ((U, Plain), (A | E | O, Circumflex))
+                        | ((U, Plain), (O, Horn))
+                        | ((U, Horn), (A | I | U, Plain))
+                        | ((U, Horn), (O, Horn))
+                        | ((Y, Plain), (E, Plain | Circumflex))
+                )
         }
         3 => {
             if is_qu {
@@ -566,7 +581,13 @@ impl Coda {
     }
 }
 
-fn is_valid_coda(nucleus: &[Slot], coda: &[Slot], is_qu: bool, is_gi: bool) -> bool {
+fn is_valid_coda(
+    nucleus: &[Slot],
+    coda: &[Slot],
+    is_qu: bool,
+    is_gi: bool,
+    allow_stop_coda_tone: bool,
+) -> bool {
     use BaseVowel::*;
     use VowelShape::*;
 
@@ -578,7 +599,7 @@ fn is_valid_coda(nucleus: &[Slot], coda: &[Slot], is_qu: bool, is_gi: bool) -> b
         return false;
     };
 
-    if !nucleus.iter().all(|slot| coda_kind.allows_tone(slot.tone)) {
+    if !allow_stop_coda_tone && !nucleus.iter().all(|slot| coda_kind.allows_tone(slot.tone)) {
         return false;
     }
 

@@ -1308,8 +1308,8 @@ fn uo_horn_shape_replacement_and_stop_coda_tone_correction() {
         ('t', 0usize, "t", "t"),
         ('u', 0, "u", "tu"),
         ('w', 1, "ư", "tư"),
-        ('o', 0, "ơ", "tươ"),
-        ('n', 0, "n", "tươn"),
+        ('o', 1, "uơ", "tuơ"),
+        ('n', 2, "ươn", "tươn"),
         ('g', 0, "g", "tương"),
         ('r', 3, "ởng", "tưởng"),
     ];
@@ -1659,6 +1659,133 @@ fn macro_expansion_case_preservation_and_undo_sync() {
     simulate_backspace(&mut engine, &mut screen);
     assert_eq!(screen, "khôn");
     assert_eq!(engine.current_text(), "khôn");
+}
+
+#[test]
+fn p22_toned_macro_backspace_raw_sync_stop_coda_and_syllables() {
+    let mut macros = MacroTable::new();
+    macros.insert("dc", "được");
+    macros.insert("vn", "Việt Nam");
+    macros.insert("vnd", "100₫");
+    macros.insert("cn", "你好");
+
+    let mut dc_engine = TelexEngine::new(macros.clone());
+    let (mut dc_screen, _) = simulate_type(&mut dc_engine, "dc ");
+    assert_eq!(dc_screen, "được ");
+    assert_eq!(
+        simulate_backspace(&mut dc_engine, &mut dc_screen),
+        BackspaceOutcome::RestoredPreviousWord
+    );
+    assert_eq!(dc_screen, "được");
+    assert_eq!(
+        simulate_backspace(&mut dc_engine, &mut dc_screen),
+        BackspaceOutcome::PassThrough
+    );
+    assert_eq!(dc_screen, "đượ");
+    let diff = dc_engine.feed_char('c');
+    apply_diff(&mut dc_screen, &diff);
+    let diff = dc_engine.feed_boundary(' ');
+    apply_diff(&mut dc_screen, &diff);
+    assert_eq!(dc_screen, "được ");
+
+    let mut vn_engine = TelexEngine::new(macros.clone());
+    let (mut vn_screen, _) = simulate_type(&mut vn_engine, "vn ");
+    assert_eq!(vn_screen, "Việt Nam ");
+    assert_eq!(
+        simulate_backspace(&mut vn_engine, &mut vn_screen),
+        BackspaceOutcome::RestoredPreviousWord
+    );
+    assert_eq!(vn_screen, "Việt Nam");
+    assert_eq!(
+        simulate_backspace(&mut vn_engine, &mut vn_screen),
+        BackspaceOutcome::PassThrough
+    );
+    assert_eq!(vn_screen, "Việt Na");
+    for expected in ["Việt N", "Việt ", "Việt", "Việ"] {
+        assert_eq!(
+            simulate_backspace(&mut vn_engine, &mut vn_screen),
+            BackspaceOutcome::PassThrough
+        );
+        assert_eq!(vn_screen, expected);
+    }
+
+    for (trigger, expanded, after_bs) in [("vnd ", "100₫ ", "100"), ("cn ", "你好 ", "你")] {
+        let mut m_engine = TelexEngine::new(macros.clone());
+        let (mut m_screen, _) = simulate_type(&mut m_engine, trigger);
+        assert_eq!(m_screen, expanded);
+        assert_eq!(
+            simulate_backspace(&mut m_engine, &mut m_screen),
+            BackspaceOutcome::RestoredPreviousWord
+        );
+        assert_eq!(
+            simulate_backspace(&mut m_engine, &mut m_screen),
+            BackspaceOutcome::PassThrough
+        );
+        assert_eq!(m_screen, after_bs);
+    }
+
+    let backspace_sequences: &[(&str, &str)] = &[
+        ("viee\x08sit ", "visit "),
+        ("cas\x08ome ", "come "),
+        ("taaa\x08\x08aan ", "tân "),
+        ("ass\x08s ", "á "),
+        ("toon\x08o ", "too "),
+    ];
+    for &(seq, expected) in backspace_sequences {
+        let mut engine = TelexEngine::new(MacroTable::new());
+        let mut screen = String::new();
+        for ch in seq.chars() {
+            if ch == '\x08' {
+                let _ = simulate_backspace(&mut engine, &mut screen);
+            } else {
+                let diff = if ch.is_ascii_alphabetic() {
+                    engine.feed_char(ch)
+                } else {
+                    engine.feed_boundary(ch)
+                };
+                apply_diff(&mut screen, &diff);
+            }
+        }
+        assert_eq!(screen, expected, "backspace sequence {seq:?}");
+    }
+
+    let free_stop_coda_cases = [
+        ("batfs ", "bát "),
+        ("bafcs ", "bác "),
+        ("bafps ", "báp "),
+        ("bafchs ", "bách "),
+        ("vietfej ", "việt "),
+        ("dduocfwj ", "được "),
+        ("bacfhs ", "bách "),
+        ("baft ", "baft "),
+        ("gifts ", "gifts "),
+        ("lifts ", "lifts "),
+        ("lefts ", "lefts "),
+        ("thefts ", "thefts "),
+        ("softs ", "softs "),
+        ("lofts ", "lofts "),
+        ("rafts ", "rafts "),
+        ("carts ", "carts "),
+        ("sorts ", "sorts "),
+        ("hurts ", "hurts "),
+        ("catfish ", "catfish "),
+        ("metres ", "metres "),
+    ];
+    for (input, expected) in free_stop_coda_cases {
+        assert_eq!(type_word(input), expected, "stop-coda case {input:?}");
+    }
+
+    let syllable_cases = [
+        ("thuwor ", "thuở "),
+        ("twongo ", "tuông "),
+        ("quyuj ", "quỵu "),
+        ("was ", "ứa "),
+        ("won ", "ươn "),
+        ("wi-fi ", "ưi-fi "),
+    ];
+    for (input, expected) in syllable_cases {
+        assert_eq!(type_word(input), expected, "syllable case {input:?}");
+    }
 }
 
 #[test]

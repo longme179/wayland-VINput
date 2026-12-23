@@ -116,7 +116,7 @@ QU_OPEN_RIMES = [
     "ê", "ên", "ênh",
     "i", "in", "inh",
     "o", "ơ",
-    "y", "ynh", "yên",
+    "y", "ynh", "yu", "yên",
 ]
 QU_STOP_RIMES = [
     "ac", "ach", "ap", "at",
@@ -296,7 +296,7 @@ REQUIRED_VIETNAMESE = [
     "thông", "thời", "thực", "thương", "tiếp", "tìm", "tình", "toàn", "tốt", "trang",
     "tránh", "triển", "triệu", "trong", "trung", "trước", "tự", "tuyển", "ứng", "vào",
     "văn", "vấn", "vậy", "viết", "với", "vừa", "xây", "xem", "xuất",
-    "quà", "quá", "quý", "quên", "quyền", "quyển", "quỷ", "quốc", "quỳnh", "quơ", "quở", "quăng", "quặc", "quỹ",
+    "quà", "quá", "quý", "quên", "quyền", "quyển", "quỷ", "quốc", "quỳnh", "quơ", "quở", "quăng", "quặc", "quỹ", "quỵu",
     "gì", "gỉ", "gín", "già", "giá", "giả", "gió", "giờ", "giữ", "giữa", "giường", "giêng", "giếng", "giết",
     "được", "người", "tưởng", "việt", "tiếng", "yêu", "muốn", "chuyển", "hoặc", "xuân", "huế",
     "gửi", "lửa", "cứu", "hươu", "rượu", "bướu", "khướu", "nhuộm", "chuột", "uống", "vuông",

@@ -15,6 +15,8 @@ pub const PAGE_SIZE: usize = 9;
 
 const MAX_PREEDIT_LEN: usize = 64;
 const MAX_CANDIDATES: usize = 90;
+const PREFIX_PAGE1_SINGLES: usize = 5;
+const PREFIX_PAGE1_ABBRS: usize = 4;
 
 pub const DESCRIPTOR: EngineDescriptor = EngineDescriptor {
     id: ENGINE_ZH_PINYIN,
@@ -47,29 +49,6 @@ fn push_unique(
     }
 }
 
-fn compose_greedy_phrase(canonical_tokens: &[&str], dict: &PinyinDict) -> Option<String> {
-    let mut composed = String::new();
-    let mut idx = 0;
-    while idx < canonical_tokens.len() {
-        let max_span = (canonical_tokens.len() - idx).min(4);
-        let mut matched = false;
-        for span in (1..=max_span).rev() {
-            if let Some(entry) = dict.lookup_syllables_key(&canonical_tokens[idx..idx + span])
-                && let Some(&top) = entry.candidates.first()
-            {
-                composed.push_str(top);
-                idx += span;
-                matched = true;
-                break;
-            }
-        }
-        if !matched {
-            return None;
-        }
-    }
-    (!composed.is_empty()).then_some(composed)
-}
-
 fn build_candidates(raw: &str, tokens: &[SegmentToken], dict: &PinyinDict) -> Vec<CandidateItem> {
     if raw.is_empty() || tokens.is_empty() {
         return Vec::new();
@@ -99,17 +78,33 @@ fn build_candidates(raw: &str, tokens: &[SegmentToken], dict: &PinyinDict) -> Ve
             }
         }
 
-        if tokens.len() >= 2
-            && let Some(composed) = compose_greedy_phrase(&canonical_tokens, dict)
-        {
-            push_unique(&mut out, &mut seen, &composed, full_consume);
+        if tokens.len() >= 2 {
+            for composed in dict.compose_greedy_phrases(&canonical_tokens) {
+                push_unique(&mut out, &mut seen, &composed, full_consume);
+            }
         }
     } else if tokens.len() == 1 {
-        for cand in dict.lookup_single_prefix(canonical_tokens[0], 45) {
-            push_unique(&mut out, &mut seen, cand, full_consume);
-        }
-        if !has_apostrophe && (2..=4).contains(&raw.len()) {
-            for cand in dict.lookup_abbreviation(raw, 27) {
+        let singles = dict.lookup_single_prefix(canonical_tokens[0], 45);
+        let abbrs = if !has_apostrophe && (2..=4).contains(&raw.len()) {
+            dict.lookup_abbreviation(raw, 27)
+        } else {
+            Vec::new()
+        };
+        if abbrs.is_empty() {
+            for cand in singles {
+                push_unique(&mut out, &mut seen, cand, full_consume);
+            }
+        } else {
+            for cand in singles.iter().take(PREFIX_PAGE1_SINGLES) {
+                push_unique(&mut out, &mut seen, cand, full_consume);
+            }
+            for cand in abbrs.iter().take(PREFIX_PAGE1_ABBRS) {
+                push_unique(&mut out, &mut seen, cand, full_consume);
+            }
+            for cand in singles.iter().skip(PREFIX_PAGE1_SINGLES) {
+                push_unique(&mut out, &mut seen, cand, full_consume);
+            }
+            for cand in abbrs.iter().skip(PREFIX_PAGE1_ABBRS) {
                 push_unique(&mut out, &mut seen, cand, full_consume);
             }
         }
@@ -172,6 +167,7 @@ pub struct ZhPinyinEngine {
     candidates: Vec<CandidateItem>,
     page: usize,
     selected: usize,
+    quote_open: bool,
 }
 
 impl ZhPinyinEngine {
@@ -239,9 +235,61 @@ impl ZhPinyinEngine {
         }
     }
 
+    fn clear_composition(&mut self) {
+        self.raw.clear();
+        self.display_preedit.clear();
+        self.candidates.clear();
+        self.page = 0;
+        self.selected = 0;
+    }
+
+    fn map_punctuation(&mut self, ch: char) -> Option<&'static str> {
+        match ch {
+            ',' => Some("，"),
+            '.' => Some("。"),
+            '?' => Some("？"),
+            '!' => Some("！"),
+            ';' => Some("；"),
+            ':' => Some("："),
+            '(' => Some("（"),
+            ')' => Some("）"),
+            '<' => Some("《"),
+            '>' => Some("》"),
+            '\\' => Some("、"),
+            '"' => {
+                let quote = if self.quote_open { "”" } else { "“" };
+                self.quote_open = !self.quote_open;
+                Some(quote)
+            }
+            _ => None,
+        }
+    }
+
+    fn commit_selected_with_suffix(&mut self, suffix: &str) -> EngineAction {
+        let mut text = if let Some(item) = self
+            .page
+            .checked_mul(PAGE_SIZE)
+            .and_then(|start| start.checked_add(self.selected))
+            .and_then(|idx| self.candidates.get(idx))
+        {
+            let mut out = item.text.clone();
+            let consume = item.consume_len.min(self.raw.len());
+            let remainder = self.raw[consume..].replace('\'', "");
+            if !remainder.is_empty() {
+                out.push_str(&remainder);
+            }
+            out
+        } else {
+            self.raw.replace('\'', "")
+        };
+        text.push_str(suffix);
+        self.clear_composition();
+        EngineAction::CommitUnicode(text)
+    }
+
     fn commit_raw_ascii(&mut self) -> EngineAction {
         let text = self.raw.replace('\'', "");
-        self.flush();
+        self.clear_composition();
         if text.is_empty() {
             EngineAction::Swallow
         } else {
@@ -277,6 +325,11 @@ impl InputEngine for ZhPinyinEngine {
                 self.select_candidate(index)
                     .unwrap_or(EngineAction::Swallow)
             }
+            EngineKey::Char('0') if composing => self.commit_selected_with_suffix("0"),
+            EngineKey::Char(ch @ 'A'..='Z') if composing => {
+                let mut buf = [0u8; 4];
+                self.commit_selected_with_suffix(ch.encode_utf8(&mut buf))
+            }
             EngineKey::Char('-') | EngineKey::PageUp if composing => {
                 self.prev_page();
                 EngineAction::Swallow
@@ -284,6 +337,19 @@ impl InputEngine for ZhPinyinEngine {
             EngineKey::Char('=') | EngineKey::PageDown if composing => {
                 self.next_page();
                 EngineAction::Swallow
+            }
+            EngineKey::Char(ch) => {
+                if let Some(punct) = self.map_punctuation(ch) {
+                    if composing {
+                        self.commit_selected_with_suffix(punct)
+                    } else {
+                        EngineAction::CommitUnicode(punct.to_string())
+                    }
+                } else if composing {
+                    EngineAction::Swallow
+                } else {
+                    EngineAction::PassThrough
+                }
             }
             EngineKey::Up | EngineKey::Left if composing => {
                 self.move_selection_prev();
@@ -300,14 +366,14 @@ impl InputEngine for ZhPinyinEngine {
             EngineKey::Backspace if composing => {
                 self.raw.pop();
                 if self.raw.is_empty() {
-                    self.flush();
+                    self.clear_composition();
                 } else {
                     self.refresh_candidates();
                 }
                 EngineAction::Swallow
             }
             EngineKey::Escape if composing => {
-                self.flush();
+                self.clear_composition();
                 EngineAction::Swallow
             }
             _ if composing => EngineAction::Swallow,
@@ -316,11 +382,8 @@ impl InputEngine for ZhPinyinEngine {
     }
 
     fn flush(&mut self) {
-        self.raw.clear();
-        self.display_preedit.clear();
-        self.candidates.clear();
-        self.page = 0;
-        self.selected = 0;
+        self.clear_composition();
+        self.quote_open = false;
     }
 
     fn is_composing(&self) -> bool {
@@ -355,7 +418,7 @@ impl InputEngine for ZhPinyinEngine {
         let remainder = self.raw[consume..].trim_start_matches('\'').to_string();
         self.raw = remainder;
         if self.raw.is_empty() {
-            self.flush();
+            self.clear_composition();
         } else {
             self.refresh_candidates();
         }

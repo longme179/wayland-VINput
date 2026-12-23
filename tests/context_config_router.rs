@@ -1907,3 +1907,171 @@ fn enabled_engines_config_validation_context_cycling_and_router_dispatch() {
     assert!(multi_ctx.set_active_engine(Some(ENGINE_ZH_PINYIN)).is_err());
     assert!(!zh_pinyin::dict::is_loaded());
 }
+
+#[test]
+fn router_non_xkb_macro_expands_via_unicode_commit_preserving_boundary() {
+    let mut macros = MacroTable::new();
+    macros.insert("vnd", "100₫");
+    macros.insert("em", "—");
+    macros.insert("dc", "được");
+    macros.insert("ml", "a₫\r\nb");
+
+    let mut router = InputRouter::new(macros);
+
+    let (dc_ops, dc_screen) =
+        type_ascii_with_router(&mut router, "dc ", InputMode::Vietnamese, AppProfile::StandardVi);
+    assert_eq!(dc_screen, "được ");
+    assert!(
+        dc_ops
+            .iter()
+            .all(|op| !matches!(op, OutputOp::UnicodeCommit(_))),
+        "XKB-encodable macro must stay on fast VkDiff path: {dc_ops:?}"
+    );
+
+    let mut ops = Vec::new();
+    for ch in "vnd".chars() {
+        let (code, shift) = char_to_key(ch);
+        let mods = if shift {
+            ModifierMask::SHIFT
+        } else {
+            ModifierMask::NONE
+        };
+        router.handle_key(code, 1, mods, InputMode::Vietnamese, AppProfile::StandardVi, &mut ops);
+        router.handle_key(code, 0, mods, InputMode::Vietnamese, AppProfile::StandardVi, &mut ops);
+    }
+    ops.clear();
+    router.handle_key(
+        EVDEV_SPACE,
+        1,
+        ModifierMask::NONE,
+        InputMode::Vietnamese,
+        AppProfile::StandardVi,
+        &mut ops,
+    );
+    router.handle_key(
+        EVDEV_SPACE,
+        0,
+        ModifierMask::NONE,
+        InputMode::Vietnamese,
+        AppProfile::StandardVi,
+        &mut ops,
+    );
+    assert_eq!(
+        ops,
+        vec![
+            OutputOp::VkDiff {
+                backspaces: 3,
+                text: String::new(),
+                browser_safe: false,
+            },
+            OutputOp::UnicodeCommit("100₫ ".to_string()),
+        ]
+    );
+
+    ops.clear();
+    for ch in "em".chars() {
+        let (code, _) = char_to_key(ch);
+        router.handle_key(
+            code,
+            1,
+            ModifierMask::NONE,
+            InputMode::Vietnamese,
+            AppProfile::BrowserSafe,
+            &mut ops,
+        );
+        router.handle_key(
+            code,
+            0,
+            ModifierMask::NONE,
+            InputMode::Vietnamese,
+            AppProfile::BrowserSafe,
+            &mut ops,
+        );
+    }
+    ops.clear();
+    router.handle_key(
+        EVDEV_ENTER,
+        1,
+        ModifierMask::NONE,
+        InputMode::Vietnamese,
+        AppProfile::BrowserSafe,
+        &mut ops,
+    );
+    router.handle_key(
+        EVDEV_ENTER,
+        0,
+        ModifierMask::NONE,
+        InputMode::Vietnamese,
+        AppProfile::BrowserSafe,
+        &mut ops,
+    );
+    assert_eq!(
+        ops,
+        vec![
+            OutputOp::VkDiff {
+                backspaces: 2,
+                text: String::new(),
+                browser_safe: true,
+            },
+            OutputOp::UnicodeCommit("—".to_string()),
+            OutputOp::VkKeyTap {
+                evdev_code: EVDEV_ENTER,
+                shift: false,
+            },
+        ]
+    );
+
+    ops.clear();
+    for ch in "ml".chars() {
+        let (code, _) = char_to_key(ch);
+        router.handle_key(
+            code,
+            1,
+            ModifierMask::NONE,
+            InputMode::Vietnamese,
+            AppProfile::StandardVi,
+            &mut ops,
+        );
+        router.handle_key(
+            code,
+            0,
+            ModifierMask::NONE,
+            InputMode::Vietnamese,
+            AppProfile::StandardVi,
+            &mut ops,
+        );
+    }
+    ops.clear();
+    router.handle_key(
+        EVDEV_SPACE,
+        1,
+        ModifierMask::NONE,
+        InputMode::Vietnamese,
+        AppProfile::StandardVi,
+        &mut ops,
+    );
+    router.handle_key(
+        EVDEV_SPACE,
+        0,
+        ModifierMask::NONE,
+        InputMode::Vietnamese,
+        AppProfile::StandardVi,
+        &mut ops,
+    );
+    assert_eq!(
+        ops,
+        vec![
+            OutputOp::VkDiff {
+                backspaces: 2,
+                text: String::new(),
+                browser_safe: false,
+            },
+            OutputOp::UnicodeCommit("a₫".to_string()),
+            OutputOp::VkKeyTap {
+                evdev_code: EVDEV_ENTER,
+                shift: false,
+            },
+            OutputOp::UnicodeCommit("b ".to_string()),
+        ]
+    );
+}

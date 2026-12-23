@@ -255,4 +255,44 @@ impl PinyinDict {
         }
         out
     }
+
+    pub fn compose_greedy_phrases(&self, canonical_tokens: &[&str]) -> Vec<String> {
+        let mut results = Vec::with_capacity(2);
+        if let Some(greedy) = self.compose_with_max_span(canonical_tokens, 4) {
+            results.push(greedy);
+        }
+        if let Some(single_char) = self.compose_with_max_span(canonical_tokens, 1)
+            && !results.iter().any(|existing| existing == &single_char)
+        {
+            results.push(single_char);
+        }
+        results
+    }
+
+    fn compose_with_max_span(
+        &self,
+        canonical_tokens: &[&str],
+        span_cap: usize,
+    ) -> Option<String> {
+        let mut composed = String::new();
+        let mut idx = 0;
+        while idx < canonical_tokens.len() {
+            let max_span = (canonical_tokens.len() - idx).min(span_cap);
+            let mut matched = false;
+            for span in (1..=max_span).rev() {
+                if let Some(entry) = self.lookup_syllables_key(&canonical_tokens[idx..idx + span])
+                    && let Some(&top) = entry.candidates.first()
+                {
+                    composed.push_str(top);
+                    idx += span;
+                    matched = true;
+                    break;
+                }
+            }
+            if !matched {
+                return None;
+            }
+        }
+        (!composed.is_empty()).then_some(composed)
+    }
 }

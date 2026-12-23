@@ -512,3 +512,134 @@ fn interleaved_vi_zh_vi_router_flow_has_zero_interference() {
     assert!(registry.get(ENGINE_VI_TELEX).is_some());
     assert!(registry.get(ENGINE_ZH_PINYIN).is_none());
 }
+
+#[test]
+fn zh_pinyin_punctuation_uppercase_zero_and_cleaned_dictionary() {
+    let mut engine = ZhPinyinEngine::new();
+
+    let composing_punct = [
+        (',', "你好，"),
+        ('.', "你好。"),
+        ('?', "你好？"),
+        ('!', "你好！"),
+        (';', "你好；"),
+        (':', "你好："),
+        ('(', "你好（"),
+        (')', "你好）"),
+        ('<', "你好《"),
+        ('>', "你好》"),
+        ('\\', "你好、"),
+        ('"', "你好“"),
+        ('"', "你好”"),
+        ('0', "你好0"),
+        ('A', "你好A"),
+        ('Z', "你好Z"),
+    ];
+    for (ch, expected) in composing_punct {
+        feed_chars(&mut engine, "nihao");
+        assert_eq!(
+            engine.handle_key(EngineKey::Char(ch)),
+            EngineAction::CommitUnicode(expected.to_string()),
+            "composing punctuation/key {ch:?}"
+        );
+        assert!(!engine.is_composing());
+    }
+
+    engine.flush();
+    let idle_punct = [
+        (',', "，"),
+        ('.', "。"),
+        ('?', "？"),
+        ('!', "！"),
+        (';', "；"),
+        (':', "："),
+        ('(', "（"),
+        (')', "）"),
+        ('<', "《"),
+        ('>', "》"),
+        ('\\', "、"),
+        ('"', "“"),
+        ('"', "”"),
+    ];
+    for (ch, expected) in idle_punct {
+        assert_eq!(
+            engine.handle_key(EngineKey::Char(ch)),
+            EngineAction::CommitUnicode(expected.to_string()),
+            "idle punctuation {ch:?}"
+        );
+    }
+
+    for passthrough in ['0', 'A', 'Z', '\''] {
+        assert_eq!(
+            engine.handle_key(EngineKey::Char(passthrough)),
+            EngineAction::PassThrough,
+            "idle key {passthrough:?} should pass through"
+        );
+    }
+
+    let forbidden_variants: &[(&str, &[&str])] = &[
+        ("shuo", &["說"]),
+        ("gei", &["給"]),
+        ("hou", &["後"]),
+        ("dui", &["對", "隊", "対"]),
+        ("lai", &["來"]),
+        ("zhe", &["這"]),
+        ("le", &["樂", "楽"]),
+        ("de", &["徳"]),
+        ("gan", &["咁"]),
+    ];
+    for &(syl, forbidden) in forbidden_variants {
+        engine.flush();
+        feed_chars(&mut engine, syl);
+        let page1 = engine.candidate_state().expect("page1 state").candidates;
+        for &bad in forbidden {
+            assert!(
+                !page1.iter().any(|c| c == bad),
+                "Traditional/Kanji variant {bad:?} leaked into page 1 for {syl:?}: {page1:?}"
+            );
+        }
+    }
+
+    let everyday_phrases = [
+        ("shide", "是的"),
+        ("weixin", "微信"),
+        ("zaoan", "早安"),
+        ("wanan", "晚安"),
+        ("keyi", "可以"),
+        ("zenme", "怎么"),
+        ("weishenme", "为什么"),
+        ("meiguanxi", "没关系"),
+        ("buhaoyisi", "不好意思"),
+        ("zhende", "真的"),
+    ];
+    for (pinyin, expected) in everyday_phrases {
+        engine.flush();
+        feed_chars(&mut engine, pinyin);
+        let cands = engine.candidate_state().expect("phrase state").candidates;
+        assert_eq!(
+            cands.first().map(String::as_str),
+            Some(expected),
+            "expected {expected:?} at #1 for {pinyin:?}, got {cands:?}"
+        );
+    }
+
+    engine.flush();
+    feed_chars(&mut engine, "shide");
+    let shide_cands = engine.candidate_state().expect("shide state").candidates;
+    assert!(
+        shide_cands.iter().any(|c| c == "使得"),
+        "shide should keep secondary phrase 使得: {shide_cands:?}"
+    );
+
+    for (abbr, min_multi) in [("sh", 2usize), ("zh", 2), ("ch", 2)] {
+        engine.flush();
+        feed_chars(&mut engine, abbr);
+        let page1 = engine.candidate_state().expect("abbr page1").candidates;
+        let single_count = page1.iter().filter(|c| c.chars().count() == 1).count();
+        let multi_count = page1.iter().filter(|c| c.chars().count() >= 2).count();
+        assert!(
+            single_count >= 1 && multi_count >= min_multi,
+            "prefix {abbr:?} should interleave singles and >= {min_multi} phrases on page 1: {page1:?}"
+        );
+    }
+}

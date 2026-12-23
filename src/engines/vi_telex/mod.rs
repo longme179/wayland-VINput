@@ -156,12 +156,15 @@ impl TelexEngine {
         let old = self.active.rendered().to_string();
         self.active.push_char(ch, self.restore_double_tone_undo);
 
-        if !self.active.is_raw_locked()
-            && !self.active.has_explicit_undo()
-            && !self.active.has_pending_stop_tone()
-            && !validator::is_valid_vi_prefix(self.active.rendered())
-        {
-            self.active.force_restore_raw();
+        if !self.active.is_raw_locked() && !self.active.has_explicit_undo() {
+            let valid_prefix = if self.active.has_pending_stop_tone() {
+                validator::is_valid_vi_prefix_ignoring_stop_tone(self.active.rendered())
+            } else {
+                validator::is_valid_vi_prefix(self.active.rendered())
+            };
+            if !valid_prefix {
+                self.active.force_restore_raw();
+            }
         }
 
         compute_minimal_diff(&old, self.active.rendered())

@@ -13,9 +13,32 @@ MIN_ZERO_WEIGHT_SINGLES = 12
 MAX_PHRASES = 9500
 MAX_PHRASE_CANDIDATES = 12
 SKIPPED_SINGLE_SYLLABLES = frozenset({"m", "n", "hm"})
+EXCLUDED_LEGACY_TRADITIONAL = frozenset({"後", "麽"})
+ALLOWED_EXTRA_SIMPLIFIED = frozenset({"囧", "〇"})
 SYLLABLE_ALIASES = {
     "lue": "lve",
     "nue": "nve",
+}
+
+CURATED_PHRASES = {
+    "shi'de": (("是的", 50000),),
+    "wei'xin": (("微信", 50000),),
+    "zao'an": (("早安", 8000),),
+    "bu'ke'qi": (("不客气", 6000),),
+}
+
+FORBIDDEN_TRADITIONAL_SINGLES = {
+    "shuo": ("說",),
+    "gei": ("給",),
+    "hou": ("後",),
+    "dui": ("對", "隊", "対"),
+    "lai": ("來",),
+    "zhe": ("這",),
+    "le": ("樂", "楽"),
+    "de": ("徳",),
+    "gan": ("咁",),
+    "xian": ("咁",),
+    "me": ("麼", "麽"),
 }
 
 REQUIRED_SINGLES = {
@@ -66,7 +89,29 @@ REQUIRED_TOP_PHRASES = {
     "xi'huan": "喜欢",
     "shu'ru'fa": "输入法",
     "xi'an": "西安",
+    "shi'de": "是的",
+    "wei'xin": "微信",
+    "zao'an": "早安",
+    "wan'an": "晚安",
+    "ke'yi": "可以",
+    "zen'me": "怎么",
+    "wei'shen'me": "为什么",
+    "mei'guan'xi": "没关系",
+    "bu'hao'yi'si": "不好意思",
+    "zhen'de": "真的",
 }
+
+
+def is_simplified_char(ch: str) -> bool:
+    if ch in ALLOWED_EXTRA_SIMPLIFIED:
+        return True
+    if ch in EXCLUDED_LEGACY_TRADITIONAL:
+        return False
+    try:
+        ch.encode("gb2312")
+    except UnicodeEncodeError:
+        return False
+    return True
 
 
 def normalize_syllable(raw: str) -> str | None:
@@ -145,7 +190,13 @@ def build_entries(
     out: dict[str, tuple[list[str], int]] = {}
 
     for syl, word_weights in singles.items():
-        ranked = sorted(word_weights.items(), key=lambda item: (-item[1], item[0]))
+        filtered = {
+            word: weight
+            for word, weight in word_weights.items()
+            if is_simplified_char(word)
+        }
+        source_weights = filtered if filtered else word_weights
+        ranked = sorted(source_weights.items(), key=lambda item: (-item[1], item[0]))
         kept: list[str] = []
         top_weight = 0
         for word, weight in ranked:
@@ -158,8 +209,17 @@ def build_entries(
         if kept:
             out[syl] = (kept, top_weight)
 
-    flat_phrases: list[tuple[int, str, str]] = []
+    merged_phrases: dict[str, dict[str, int]] = defaultdict(dict)
     for key, word_weights in phrases.items():
+        merged_phrases[key].update(word_weights)
+    for key, additions in CURATED_PHRASES.items():
+        for word, weight in additions:
+            prev = merged_phrases[key].get(word, -1)
+            if weight > prev:
+                merged_phrases[key][word] = weight
+
+    flat_phrases: list[tuple[int, str, str]] = []
+    for key, word_weights in merged_phrases.items():
         for word, weight in word_weights.items():
             flat_phrases.append((weight, key, word))
     flat_phrases.sort(key=lambda item: (-item[0], item[1], item[2]))
@@ -211,6 +271,11 @@ def self_check(entries: list[tuple[str, list[str], int]], rendered: str) -> None
         assert words is not None and words[0] == expected_top, (
             f"Expected {expected_top!r} at #1 for {key!r}, got {words!r}"
         )
+
+    for syl, forbidden_chars in FORBIDDEN_TRADITIONAL_SINGLES.items():
+        words = by_key.get(syl, [])
+        for ch in forbidden_chars:
+            assert ch not in words, f"Forbidden variant {ch!r} present in syllable {syl!r}: {words!r}"
 
 
 def main() -> None:

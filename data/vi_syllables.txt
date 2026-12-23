@@ -8627,6 +8627,7 @@ quinh
 quo
 quy
 quynh
+quyu
 quyên
 quyến
 quyết
@@ -8700,6 +8701,7 @@ quý
 quých
 quýnh
 quýt
+quýu
 quăm
 quăn
 quăng
@@ -8829,14 +8831,18 @@ quỡ
 quợ
 quỳ
 quỳnh
+quỳu
 quỵ
 quỵch
 quỵnh
 quỵt
+quỵu
 quỷ
 quỷnh
+quỷu
 quỹ
 quỹnh
+quỹu
 ra
 rai
 ram
