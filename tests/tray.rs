@@ -15,7 +15,7 @@ use ksni::{Category, Tray};
 use rustix::event::{EventfdFlags, eventfd};
 use wayland_vinput::cli::{Command, launch_gui, parse_args, resolve_gui_script};
 use wayland_vinput::config::BrowserSafeStrategy;
-use wayland_vinput::engines::ENGINE_VI_TELEX;
+use wayland_vinput::engines::{ENGINE_VI_TELEX, ENGINE_ZH_PINYIN};
 use wayland_vinput::ipc::{IpcCommand, IpcServer, IpcStateEvent};
 use wayland_vinput::tray::{BadgeKind, TrayState, render_badge_icon, watch_ipc_until_stopped};
 use wayland_vinput::types::AppProfile;
@@ -117,6 +117,7 @@ fn render_badge_icon_produces_valid_distinct_argb32_badges() {
 
     for size in [32, 64] {
         let vi = render_badge_icon(BadgeKind::Vietnamese, size);
+        let zh = render_badge_icon(BadgeKind::Chinese, size);
         let en = render_badge_icon(BadgeKind::English, size);
         let off = render_badge_icon(BadgeKind::Offline, size);
 
@@ -124,7 +125,7 @@ fn render_badge_icon_produces_valid_distinct_argb32_badges() {
         let last = (size - 1) as usize;
         let mid = (size / 2) as usize;
 
-        for icon in [&vi, &en, &off] {
+        for icon in [&vi, &zh, &en, &off] {
             assert_eq!(icon.width, size);
             assert_eq!(icon.height, size);
             assert_eq!(icon.data.len(), expected_len);
@@ -144,13 +145,19 @@ fn render_badge_icon_produces_valid_distinct_argb32_badges() {
             );
         }
 
+        assert_ne!(vi.data, zh.data);
         assert_ne!(vi.data, en.data);
         assert_ne!(vi.data, off.data);
+        assert_ne!(zh.data, en.data);
+        assert_ne!(zh.data, off.data);
         assert_ne!(en.data, off.data);
 
         let vi_fill = pixel_argb(&vi, mid, size as usize / 6);
         assert_eq!(vi_fill, [255, 0, 113, 227]);
         assert!(vi_fill[3] > vi_fill[1]);
+
+        let zh_fill = pixel_argb(&zh, mid, size as usize / 6);
+        assert_eq!(zh_fill, [255, 0, 113, 227]);
 
         let en_fill = pixel_argb(&en, mid, size as usize / 6);
         assert_eq!(en_fill, [255, 72, 72, 74]);
@@ -159,6 +166,10 @@ fn render_badge_icon_produces_valid_distinct_argb32_badges() {
         assert_eq!(off_fill, [255, 44, 44, 46]);
 
         let has_bright_vi_glyph = vi
+            .data
+            .chunks_exact(4)
+            .any(|px| px[0] == 255 && px[1] >= 250 && px[2] >= 250 && px[3] >= 250);
+        let has_bright_zh_glyph = zh
             .data
             .chunks_exact(4)
             .any(|px| px[0] == 255 && px[1] >= 250 && px[2] >= 250 && px[3] >= 250);
@@ -171,6 +182,7 @@ fn render_badge_icon_produces_valid_distinct_argb32_badges() {
             .chunks_exact(4)
             .any(|px| px[0] == 255 && px[1] >= 170 && px[2] >= 170 && px[3] >= 174);
         assert!(has_bright_vi_glyph);
+        assert!(has_bright_zh_glyph);
         assert!(has_bright_en_glyph);
         assert!(has_off_glyph);
     }
@@ -739,4 +751,168 @@ fn cli_parses_tray_and_gui_subcommands_and_resolves_gui_script() {
     let _ = fs::remove_file(&marker_file);
     let _ = fs::remove_dir_all(&xdg_root);
     let _ = fs::remove_dir_all(&home_root);
+}
+
+#[test]
+fn tray_multi_engine_metadata_badge_and_radio_menu_dispatch() {
+    let sock_path = unique_temp_path("multi-engine", "sock");
+    let _ = fs::remove_file(&sock_path);
+
+    let mut legacy_vi = sample_state(true, AppProfile::StandardVi, "helium", false);
+    legacy_vi.active_engine = None;
+
+    let mut tray = TrayState::new(sock_path.clone());
+    tray.apply_state(legacy_vi);
+    assert_eq!(tray.badge_kind(), BadgeKind::Vietnamese);
+    assert_eq!(tray.title(), "VINput · VI");
+    assert_eq!(tray.tool_tip().title, "VINput · Vietnamese (Telex)");
+    assert!(matches!(tray.menu()[1], MenuItem::Checkmark(_)));
+
+    let multi_zh = IpcStateEvent {
+        enabled: true,
+        mode: ENGINE_ZH_PINYIN.to_string(),
+        profile: AppProfile::BrowserSafe,
+        app_id: "helium".to_string(),
+        window_id: Some(55),
+        restore_double_tone_undo: false,
+        browser_safe_strategy: BrowserSafeStrategy::SpaceBackspace,
+        toggle_hotkey: "ctrl+shift".to_string(),
+        active_engine: Some(ENGINE_ZH_PINYIN.to_string()),
+        enabled_engines: vec![ENGINE_VI_TELEX.to_string(), ENGINE_ZH_PINYIN.to_string()],
+        candidate: None,
+    };
+
+    tray.apply_state(multi_zh.clone());
+    assert_eq!(tray.badge_kind(), BadgeKind::Chinese);
+    assert_eq!(tray.title(), "VINput · ZH");
+    assert_eq!(tray.tool_tip().title, "VINput · Chinese (Pinyin)");
+    assert_eq!(
+        tray.icon_pixmap()[0].data,
+        render_badge_icon(BadgeKind::Chinese, 32).data
+    );
+    assert_eq!(
+        tray.icon_pixmap()[1].data,
+        render_badge_icon(BadgeKind::Chinese, 64).data
+    );
+
+    let zh_menu = tray.menu();
+    assert_eq!(zh_menu.len(), 10);
+    match &zh_menu[0] {
+        MenuItem::Standard(item) => {
+            assert_eq!(item.label, "Window: helium (Browser-Safe)  [Ctrl+Shift]");
+            assert!(!item.enabled);
+        }
+        other => panic!("expected status header, got {other:?}"),
+    }
+    match &zh_menu[1] {
+        MenuItem::RadioGroup(group) => {
+            assert_eq!(group.selected, 2);
+            let labels: Vec<&str> = group.options.iter().map(|o| o.label.as_str()).collect();
+            assert_eq!(
+                labels,
+                vec!["English", "Vietnamese (Telex)", "Chinese (Pinyin)"]
+            );
+            assert!(group.options.iter().all(|o| o.enabled));
+        }
+        other => panic!("expected multi-engine RadioGroup, got {other:?}"),
+    }
+
+    let mut multi_vi = multi_zh.clone();
+    multi_vi.active_engine = Some(ENGINE_VI_TELEX.to_string());
+    multi_vi.mode = "telex".to_string();
+    tray.apply_state(multi_vi);
+    assert_eq!(tray.badge_kind(), BadgeKind::Vietnamese);
+    assert_eq!(tray.title(), "VINput · VI");
+    assert_eq!(tray.tool_tip().title, "VINput · Vietnamese (Telex)");
+    match &tray.menu()[1] {
+        MenuItem::RadioGroup(group) => assert_eq!(group.selected, 1),
+        other => panic!("expected RadioGroup, got {other:?}"),
+    }
+
+    let mut multi_en = multi_zh.clone();
+    multi_en.enabled = false;
+    multi_en.active_engine = None;
+    multi_en.mode = "telex".to_string();
+    tray.apply_state(multi_en);
+    assert_eq!(tray.badge_kind(), BadgeKind::English);
+    assert_eq!(tray.title(), "VINput · EN");
+    assert_eq!(tray.tool_tip().title, "VINput · English");
+    match &tray.menu()[1] {
+        MenuItem::RadioGroup(group) => assert_eq!(group.selected, 0),
+        other => panic!("expected RadioGroup, got {other:?}"),
+    }
+
+    let initial_srv = multi_zh.clone();
+    let sock_srv = sock_path.clone();
+    let (cmd_tx, cmd_rx) = mpsc::channel();
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+
+    let server_thread = thread::spawn(move || {
+        let mut server = IpcServer::bind(sock_srv).expect("bind multi-engine mock server");
+        let reply_json = serde_json::to_string(&initial_srv).expect("serialize state");
+        ready_tx.send(()).expect("signal ready");
+
+        let mut cmds = Vec::new();
+        while !stop_srv.load(Ordering::Relaxed) {
+            server.accept_ready(&initial_srv);
+            let fds: Vec<i32> = server.client_fds().map(|fd| fd.as_raw_fd()).collect();
+            for fd in fds {
+                cmds.clear();
+                server.drain_client_commands(fd, false, &mut cmds);
+                for (client_fd, res) in cmds.drain(..) {
+                    if let Ok(cmd) = res {
+                        let _ = cmd_tx.send(cmd);
+                        server.send_to(client_fd, &reply_json);
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    });
+
+    ready_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("server ready");
+
+    tray.apply_state(multi_zh);
+    let menu = tray.menu();
+    if let MenuItem::RadioGroup(group) = &menu[1] {
+        (group.select)(&mut tray, 0);
+        assert_eq!(
+            cmd_rx.recv_timeout(Duration::from_secs(2)).expect("select EN"),
+            IpcCommand::SetActiveEngine { engine: None }
+        );
+
+        (group.select)(&mut tray, 1);
+        assert_eq!(
+            cmd_rx.recv_timeout(Duration::from_secs(2)).expect("select VI"),
+            IpcCommand::SetActiveEngine {
+                engine: Some(ENGINE_VI_TELEX.to_string()),
+            }
+        );
+
+        (group.select)(&mut tray, 2);
+        assert_eq!(
+            cmd_rx.recv_timeout(Duration::from_secs(2)).expect("select ZH"),
+            IpcCommand::SetActiveEngine {
+                engine: Some(ENGINE_ZH_PINYIN.to_string()),
+            }
+        );
+    } else {
+        panic!("expected RadioGroup at menu[1]");
+    }
+
+    tray.activate(0, 0);
+    assert_eq!(
+        cmd_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("activate toggle"),
+        IpcCommand::Toggle
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    server_thread.join().expect("server thread");
+    let _ = fs::remove_file(&sock_path);
 }

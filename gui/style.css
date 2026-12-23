@@ -42,6 +42,7 @@ window.vinput-window.vinput-light {
   --vinput-picker-btn-bg: #ffffff;
   --vinput-popover-bg: #ffffff;
   --vinput-popover-border: rgba(0, 0, 0, 0.10);
+  --vinput-cand-badge-ink: #0066cc;
 }
 
 window.vinput-window.vinput-dark {
@@ -81,6 +82,7 @@ window.vinput-window.vinput-dark {
   --vinput-picker-btn-bg: #3a3a3c;
   --vinput-popover-bg: #2c2c2e;
   --vinput-popover-border: rgba(255, 255, 255, 0.12);
+  --vinput-cand-badge-ink: #40a3ff;
 }
 
 window.vinput-window .vinput-sidebar-pane {
@@ -718,4 +720,91 @@ window.vinput-window button.vinput-preset-item:hover {
 window.vinput-window button.vinput-preset-item.active {
   color: var(--vinput-accent-text);
   font-weight: 600;
+}
+
+window.vinput-window.vinput-candidate-window {
+  background-color: transparent;
+  box-shadow: none;
+  border: none;
+}
+
+window.vinput-window .vinput-candidate-card {
+  background-color: var(--vinput-card);
+  border-radius: 12px;
+  border: 1px solid var(--vinput-hairline);
+  padding: 10px 12px;
+  box-shadow: none;
+}
+
+window.vinput-window .vinput-cand-badge {
+  font-family: "JetBrainsMono Nerd Font", "Adwaita Mono", monospace;
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background-color: var(--vinput-accent-tint);
+  color: var(--vinput-cand-badge-ink);
+  border: 1px solid var(--vinput-hairline);
+}
+
+window.vinput-window .vinput-cand-preedit {
+  font-family: "JetBrainsMono Nerd Font", "Adwaita Mono", monospace;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--vinput-ink);
+}
+
+window.vinput-window .vinput-cand-page {
+  font-size: 11px;
+  font-weight: 600;
+  font-feature-settings: "tnum";
+  color: var(--vinput-ink-secondary);
+}
+
+window.vinput-window button.vinput-cand-item {
+  border-radius: 6px;
+  min-height: 22px;
+  padding: 3px 9px;
+  background-color: transparent;
+  color: var(--vinput-ink);
+  border: 1px solid transparent;
+  box-shadow: none;
+  transition: background-color 100ms ease, color 100ms ease;
+}
+
+window.vinput-window button.vinput-cand-item:hover {
+  background-color: var(--vinput-hover);
+}
+
+window.vinput-window button.vinput-cand-item.selected {
+  background-color: var(--vinput-accent-solid);
+  color: #ffffff;
+  border-color: transparent;
+}
+
+window.vinput-window button.vinput-cand-item.selected:hover {
+  background-color: var(--vinput-accent-solid-hover);
+  color: #ffffff;
+}
+
+window.vinput-window .vinput-cand-index {
+  font-family: "JetBrainsMono Nerd Font", "Adwaita Mono", monospace;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--vinput-ink-secondary);
+}
+
+window.vinput-window button.vinput-cand-item.selected .vinput-cand-index {
+  color: rgba(255, 255, 255, 0.92);
+}
+
+window.vinput-window .vinput-cand-text {
+  font-size: 15px;
+  font-weight: 400;
+  color: var(--vinput-ink);
+}
+
+window.vinput-window button.vinput-cand-item.selected .vinput-cand-text {
+  font-weight: 600;
+  color: #ffffff;
 }

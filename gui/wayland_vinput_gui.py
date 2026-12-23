@@ -20,6 +20,7 @@ from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango
 
 import config_store
 import ipc_client
+import ui_common
 
 APP_ID = "io.github.longme179.WaylandVinput"
 RECONNECT_INTERVAL_MS = 1500
@@ -46,15 +47,11 @@ STRATEGY_OPTIONS: tuple[tuple[str, str], ...] = (
     ("shift-left", "Shift + Left"),
 )
 
-THEME_SPECS: tuple[tuple[str, str, Adw.ColorScheme], ...] = (
-    ("system", "System", Adw.ColorScheme.DEFAULT),
-    ("light", "Light", Adw.ColorScheme.FORCE_LIGHT),
-    ("dark", "Dark", Adw.ColorScheme.FORCE_DARK),
+THEME_LABELS: tuple[tuple[str, str], ...] = (
+    ("system", "System"),
+    ("light", "Light"),
+    ("dark", "Dark"),
 )
-
-_THEME_SCHEMES_BY_KEY: dict[str, Adw.ColorScheme] = {
-    key: scheme for key, _, scheme in THEME_SPECS
-}
 
 PROFILE_TABS: tuple[tuple[str, str, str], ...] = (
     (
@@ -372,19 +369,34 @@ def format_diagnostics_text(
 ) -> str:
     daemon = diag.get("daemon", {})
     tray = diag.get("tray", {})
+    candidates = diag.get("candidates", {})
     hotkey_text = safe_format_hotkey_label(toggle_hotkey)
     lines = [
         "VINput Diagnostics",
         f"Active hotkey: {hotkey_text} ({toggle_hotkey})",
         f"Daemon service: {format_service_summary(daemon)}",
         f"Tray service: {format_service_summary(tray)}",
+        f"Candidate popup: {format_service_summary(candidates)}",
         f"Socket: {diag.get('socket_path', '')} ({'present' if diag.get('socket_exists') else 'missing'})",
         f"Config: {diag.get('config_path', '')} ({'present' if diag.get('config_exists') else 'defaults'})",
     ]
     if live_state is not None:
-        mode = "VI" if live_state.get("enabled") else "EN"
+        active_engine = live_state.get("active_engine")
+        if isinstance(active_engine, str) and active_engine:
+            mode = config_store.engine_short_badge(active_engine)
+        elif live_state.get("enabled"):
+            mode = "VI"
+        else:
+            mode = "EN"
+        engines = live_state.get("enabled_engines")
+        engines_str = (
+            ",".join(e for e in engines if isinstance(e, str))
+            if isinstance(engines, list)
+            else "vi-telex"
+        )
         lines.append(
-            f"Live state: mode={mode} app={live_state.get('app_id', '') or '<none>'} "
+            f"Live state: mode={mode} engines={engines_str} "
+            f"app={live_state.get('app_id', '') or '<none>'} "
             f"profile={live_state.get('profile', '')} "
             f"restore_double_tone_undo={live_state.get('restore_double_tone_undo')}"
         )
@@ -429,21 +441,6 @@ def populate_keycap_box(
         box.append(cap)
 
 
-def load_app_css(display: Gdk.Display | None = None) -> Gtk.CssProvider:
-    provider = Gtk.CssProvider()
-    css_path = GUI_DIR / "style.css"
-    if css_path.is_file():
-        provider.load_from_path(str(css_path))
-    target_display = display if display is not None else Gdk.Display.get_default()
-    if target_display is not None:
-        Gtk.StyleContext.add_provider_for_display(
-            target_display,
-            provider,
-            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
-        )
-    return provider
-
-
 class VinputWindow(Adw.ApplicationWindow):
     def __init__(
         self,
@@ -478,6 +475,7 @@ class VinputWindow(Adw.ApplicationWindow):
 
         self._destroyed: bool = False
         self._live_state: dict | None = None
+        self._last_ipc_event: dict | None = None
         self._syncing_controls: bool = False
         self._watcher = ipc_client.AsyncSocketWatcher(self.socket_path)
         self._capture_lease = ipc_client.HotkeyCaptureLease(self.socket_path)
@@ -534,13 +532,7 @@ class VinputWindow(Adw.ApplicationWindow):
             return config_store.DaemonConfig()
 
     def _sync_theme_class(self, is_dark: bool | None = None) -> None:
-        dark = self._style_manager.get_dark() if is_dark is None else bool(is_dark)
-        if dark:
-            self.remove_css_class("vinput-light")
-            self.add_css_class("vinput-dark")
-        else:
-            self.remove_css_class("vinput-dark")
-            self.add_css_class("vinput-light")
+        ui_common.sync_theme_class(self, self._style_manager, is_dark)
 
     def _on_style_dark_changed(self, _manager: Adw.StyleManager, _pspec: object) -> None:
         self._sync_theme_class()
@@ -553,7 +545,7 @@ class VinputWindow(Adw.ApplicationWindow):
                 btn.remove_css_class("active")
 
     def _apply_theme_preference(self, theme: str, persist: bool = True) -> bool:
-        scheme = _THEME_SCHEMES_BY_KEY.get(theme)
+        scheme = ui_common.THEME_SCHEMES.get(theme)
         if scheme is None:
             return False
         self._ui_theme = theme
@@ -677,23 +669,16 @@ class VinputWindow(Adw.ApplicationWindow):
         self.reload_btn.connect("clicked", self._on_reload_clicked)
         header.pack_end(self.reload_btn)
 
-        mode_segmented = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
-        mode_segmented.add_css_class("vinput-mode-segmented")
-        mode_segmented.set_valign(Gtk.Align.CENTER)
-
-        self.seg_vi_btn = Gtk.Button(label="VI")
-        self.seg_vi_btn.add_css_class("vinput-mode-seg")
-        self.seg_vi_btn.set_tooltip_text("Switch to Vietnamese (Telex)")
-        self.seg_vi_btn.connect("clicked", lambda _b: self._set_live_enabled(True))
-
-        self.seg_en_btn = Gtk.Button(label="EN")
-        self.seg_en_btn.add_css_class("vinput-mode-seg")
-        self.seg_en_btn.set_tooltip_text("Switch to English passthrough")
-        self.seg_en_btn.connect("clicked", lambda _b: self._set_live_enabled(False))
-
-        mode_segmented.append(self.seg_vi_btn)
-        mode_segmented.append(self.seg_en_btn)
-        header.pack_end(mode_segmented)
+        self.mode_segmented = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
+        self.mode_segmented.set_homogeneous(True)
+        self.mode_segmented.add_css_class("vinput-mode-segmented")
+        self.mode_segmented.set_valign(Gtk.Align.CENTER)
+        self.mode_seg_buttons: dict[str, Gtk.Button] = {}
+        self._mode_switcher_engines: tuple[str, ...] = ()
+        self.seg_vi_btn: Gtk.Button | None = None
+        self.seg_en_btn: Gtk.Button | None = None
+        self._rebuild_mode_switcher()
+        header.pack_end(self.mode_segmented)
 
         toolbar_view.add_top_bar(header)
 
@@ -819,6 +804,22 @@ class VinputWindow(Adw.ApplicationWindow):
 
         page.append(shortcuts_group)
 
+        languages_group = Adw.PreferencesGroup(title="Input Languages")
+        self.engine_switch_rows: dict[str, Adw.SwitchRow] = {}
+        for engine_id, _badge, display_name, subtitle in config_store.ENGINE_SPECS:
+            row = Adw.SwitchRow(
+                title=display_name,
+                subtitle=subtitle,
+                use_markup=False,
+            )
+            row.connect(
+                "notify::active",
+                lambda r, _pspec, eid=engine_id: self._on_engine_toggled(eid, r),
+            )
+            languages_group.add(row)
+            self.engine_switch_rows[engine_id] = row
+        page.append(languages_group)
+
         behavior_group = Adw.PreferencesGroup(title="Typing Behavior")
 
         self.strict_undo_row = Adw.SwitchRow(
@@ -863,7 +864,7 @@ class VinputWindow(Adw.ApplicationWindow):
         theme_segmented.add_css_class("vinput-theme-segmented")
         theme_segmented.set_valign(Gtk.Align.CENTER)
 
-        for theme_key, theme_label, _ in THEME_SPECS:
+        for theme_key, theme_label in THEME_LABELS:
             btn = Gtk.Button(label=theme_label)
             btn.add_css_class("vinput-theme-seg")
             btn.connect(
@@ -1165,6 +1166,14 @@ class VinputWindow(Adw.ApplicationWindow):
         self.diag_tray_row.add_suffix(self.diag_tray_badge)
         health_group.add(self.diag_tray_row)
 
+        self.diag_candidates_row = Adw.ActionRow(use_markup=False)
+        self.diag_candidates_row.set_title("Candidate Popup")
+        self.diag_candidates_badge = Gtk.Label(label="Unknown")
+        self.diag_candidates_badge.add_css_class("vinput-status-tag")
+        self.diag_candidates_badge.set_valign(Gtk.Align.CENTER)
+        self.diag_candidates_row.add_suffix(self.diag_candidates_badge)
+        health_group.add(self.diag_candidates_row)
+
         self.diag_socket_row = Adw.ActionRow(use_markup=False)
         self.diag_socket_row.set_title("IPC Socket")
         self.diag_socket_badge = Gtk.Label(label="Missing")
@@ -1243,8 +1252,45 @@ class VinputWindow(Adw.ApplicationWindow):
         label.remove_css_class("muted")
         label.add_css_class("ok" if ok else "muted")
 
+    def _rebuild_mode_switcher(self) -> None:
+        engines = tuple(self.config.enabled_engines)
+        if not engines:
+            engines = config_store.DEFAULT_ENABLED_ENGINES
+        if engines == self._mode_switcher_engines and self.seg_en_btn is not None:
+            return
+        self._mode_switcher_engines = engines
+        _clear_box(self.mode_segmented)
+        self.mode_seg_buttons.clear()
+
+        for engine_id in engines:
+            badge = config_store.engine_short_badge(engine_id)
+            display_name = config_store.engine_display_name(engine_id)
+            btn = Gtk.Button(label=badge)
+            btn.add_css_class("vinput-mode-seg")
+            btn.set_tooltip_text(f"Switch to {display_name}")
+            btn.connect("clicked", lambda _b, eid=engine_id: self._set_live_engine(eid))
+            self.mode_segmented.append(btn)
+            self.mode_seg_buttons[engine_id] = btn
+
+        self.seg_vi_btn = self.mode_seg_buttons.get("vi-telex")
+
+        self.seg_en_btn = Gtk.Button(label="EN")
+        self.seg_en_btn.add_css_class("vinput-mode-seg")
+        self.seg_en_btn.set_tooltip_text("Switch to English passthrough")
+        self.seg_en_btn.connect("clicked", lambda _b: self._set_live_engine(None))
+        self.mode_segmented.append(self.seg_en_btn)
+
+    def _sync_engine_controls(self) -> None:
+        enabled_set = set(self.config.enabled_engines)
+        only_one = len(enabled_set) <= 1
+        for engine_id, row in self.engine_switch_rows.items():
+            is_on = engine_id in enabled_set
+            row.set_active(is_on)
+            row.set_sensitive(not (only_one and is_on))
+
     def _sync_config_controls(self) -> None:
         with self._suppressing_control_signals():
+            self._sync_engine_controls()
             self.strict_undo_row.set_active(not self.config.restore_double_tone_undo)
             profile_idx = _profile_index(self.config.default_profile)
             self.default_profile_row.set_selected(
@@ -1254,9 +1300,11 @@ class VinputWindow(Adw.ApplicationWindow):
             self.strategy_row.set_selected(
                 strategy_idx if strategy_idx is not None else 0
             )
+        self._rebuild_mode_switcher()
 
     def _sync_all_config_views(self) -> None:
         self._sync_config_controls()
+        self._update_live_mode_ui()
         self._refresh_hotkey_ui()
         self._rebuild_active_profile_group()
         self._rebuild_macro_rows()
@@ -1274,6 +1322,10 @@ class VinputWindow(Adw.ApplicationWindow):
 
     def _refresh_hotkey_ui(self, preview_caps: tuple[str, ...] | None = None) -> None:
         hotkey = self.config.toggle_hotkey
+        if self.config.enabled_engines == ["vi-telex"]:
+            self.toggle_hotkey_row.set_title("Toggle Vietnamese / English")
+        else:
+            self.toggle_hotkey_row.set_title("Cycle Input Language")
         if self._recorder.active:
             self.record_hotkey_btn.set_label("Cancel")
             self.record_hotkey_btn.add_css_class("recording")
@@ -1468,8 +1520,9 @@ class VinputWindow(Adw.ApplicationWindow):
         self._refresh_hotkey_ui()
         self._show_toast(f"Toggle hotkey set to {label}")
 
-    def _sync_config_from_ipc_state(self, state: dict) -> bool:
+    def _sync_config_from_ipc_state(self, state: dict) -> tuple[bool, bool]:
         hotkey_changed = False
+        engines_changed = False
         if "restore_double_tone_undo" in state:
             self.config.restore_double_tone_undo = bool(
                 state["restore_double_tone_undo"]
@@ -1478,6 +1531,19 @@ class VinputWindow(Adw.ApplicationWindow):
             strategy = str(state["browser_safe_strategy"])
             if _strategy_index(strategy) is not None:
                 self.config.browser_safe_strategy = strategy
+        if "enabled_engines" in state:
+            try:
+                normalized_engines = config_store.normalize_enabled_engines(
+                    state["enabled_engines"]
+                )
+            except ValueError:
+                normalized_engines = None
+            if (
+                normalized_engines is not None
+                and normalized_engines != self.config.enabled_engines
+            ):
+                self.config.enabled_engines = normalized_engines
+                engines_changed = True
         if "toggle_hotkey" in state:
             raw_hotkey = state["toggle_hotkey"]
             if isinstance(raw_hotkey, str):
@@ -1489,14 +1555,29 @@ class VinputWindow(Adw.ApplicationWindow):
                     self.config.toggle_hotkey = normalized
                     self._invalidate_conflict_cache()
                     hotkey_changed = True
-        return hotkey_changed
+        return (hotkey_changed, engines_changed)
+
+    def _resolved_active_engine(self, state: dict) -> str | None:
+        if "active_engine" in state:
+            raw = state["active_engine"]
+            return raw if isinstance(raw, str) and raw else None
+        if bool(state.get("enabled", False)):
+            if self.config.enabled_engines:
+                return self.config.enabled_engines[0]
+            return "vi-telex"
+        return None
 
     def _update_live_mode_ui(self) -> None:
         state = self._live_state
+        self._rebuild_mode_switcher()
 
-        for cls in ("active-vi", "active-en"):
-            self.seg_vi_btn.remove_css_class(cls)
-            self.seg_en_btn.remove_css_class(cls)
+        all_seg_buttons = list(self.mode_seg_buttons.values())
+        if self.seg_en_btn is not None:
+            all_seg_buttons.append(self.seg_en_btn)
+
+        for btn in all_seg_buttons:
+            btn.remove_css_class("active-vi")
+            btn.remove_css_class("active-en")
         for cls in ("mode-vi", "mode-en", "mode-off"):
             self.focus_mode_label.remove_css_class(cls)
         for cls in ("online", "offline"):
@@ -1505,33 +1586,38 @@ class VinputWindow(Adw.ApplicationWindow):
         if state is None:
             self.conn_dot.add_css_class("offline")
             self.conn_label.set_label("Offline")
-            self.seg_vi_btn.set_sensitive(False)
-            self.seg_en_btn.set_sensitive(False)
+            for btn in all_seg_buttons:
+                btn.set_sensitive(False)
             self.focus_app_label.set_label("No active window")
             self.focus_profile_label.set_label("Changes save directly to config.toml")
             self.focus_mode_label.set_label("Daemon Offline")
             self.focus_mode_label.add_css_class("mode-off")
             return
 
-        enabled = bool(state.get("enabled", False))
+        active_engine = self._resolved_active_engine(state)
         app_id = str(state.get("app_id", "") or "")
         profile = str(state.get("profile", self.config.default_profile))
         profile_label = profile_display_name(profile)
 
         self.conn_dot.add_css_class("online")
         self.conn_label.set_label("Running")
-        self.seg_vi_btn.set_sensitive(True)
-        self.seg_en_btn.set_sensitive(True)
+        for btn in all_seg_buttons:
+            btn.set_sensitive(True)
 
         self.focus_app_label.set_label(app_id if app_id else "No focused window")
         self.focus_profile_label.set_label(profile_label)
 
-        if enabled:
-            self.seg_vi_btn.add_css_class("active-vi")
-            self.focus_mode_label.set_label("Vietnamese (Telex)")
+        if active_engine is not None:
+            active_btn = self.mode_seg_buttons.get(active_engine)
+            if active_btn is not None:
+                active_btn.add_css_class("active-vi")
+            self.focus_mode_label.set_label(
+                config_store.engine_display_name(active_engine)
+            )
             self.focus_mode_label.add_css_class("mode-vi")
         else:
-            self.seg_en_btn.add_css_class("active-en")
+            if self.seg_en_btn is not None:
+                self.seg_en_btn.add_css_class("active-en")
             self.focus_mode_label.set_label("English")
             self.focus_mode_label.add_css_class("mode-en")
 
@@ -1539,10 +1625,14 @@ class VinputWindow(Adw.ApplicationWindow):
         if "enabled" not in event:
             return
         self._live_state = event
-        hotkey_changed = self._sync_config_from_ipc_state(event)
-        self._update_live_mode_ui()
+        stripped = {k: v for k, v in event.items() if k != "candidate"}
+        if stripped == self._last_ipc_event:
+            return
+        self._last_ipc_event = stripped
+        hotkey_changed, engines_changed = self._sync_config_from_ipc_state(event)
         self._sync_config_controls()
-        if hotkey_changed and not self._recorder.active:
+        self._update_live_mode_ui()
+        if (hotkey_changed or engines_changed) and not self._recorder.active:
             self._refresh_hotkey_ui()
 
     def _connect_ipc(self) -> None:
@@ -1552,6 +1642,7 @@ class VinputWindow(Adw.ApplicationWindow):
         self._remove_watch()
         if not self._watcher.connect():
             self._live_state = None
+            self._last_ipc_event = None
             self._update_live_mode_ui()
             self._schedule_reconnect()
             return
@@ -1563,6 +1654,7 @@ class VinputWindow(Adw.ApplicationWindow):
         fd = self._watcher.fileno()
         if not alive or fd is None:
             self._live_state = None
+            self._last_ipc_event = None
             self._update_live_mode_ui()
             self._schedule_reconnect()
             return
@@ -1585,6 +1677,7 @@ class VinputWindow(Adw.ApplicationWindow):
             self._watch_source_id = None
             self._watcher.close()
             self._live_state = None
+            self._last_ipc_event = None
             self._update_live_mode_ui()
             self._schedule_reconnect()
             return False
@@ -1683,10 +1776,10 @@ class VinputWindow(Adw.ApplicationWindow):
         if meta is not None:
             self._activate_page(*meta)
 
-    def _set_live_enabled(self, enabled: bool) -> None:
+    def _set_live_engine(self, engine_id: str | None) -> None:
         try:
             reply = ipc_client.send_command(
-                {"cmd": "set_enabled", "enabled": enabled},
+                {"cmd": "set_active_engine", "engine": engine_id},
                 self.socket_path,
             )
         except OSError:
@@ -1696,6 +1789,71 @@ class VinputWindow(Adw.ApplicationWindow):
             self._show_toast(f"Mode change failed: {reply.get('error', 'unknown')}")
             return
         self._apply_ipc_event(reply)
+
+    def _on_engine_toggled(self, engine_id: str, row: Adw.SwitchRow) -> None:
+        if self._syncing_controls:
+            return
+        want_enabled = row.get_active()
+        current_set = set(self.config.enabled_engines)
+        target_set = (current_set | {engine_id}) if want_enabled else (current_set - {engine_id})
+        next_engines = [
+            spec_id
+            for spec_id, _, _, _ in config_store.ENGINE_SPECS
+            if spec_id in target_set
+        ]
+        if not next_engines:
+            self._sync_config_controls()
+            self._show_toast("At least one input language must stay enabled")
+            return
+        if next_engines == self.config.enabled_engines:
+            self._sync_config_controls()
+            return
+
+        previous_engines = list(self.config.enabled_engines)
+        self.config.enabled_engines = next_engines
+        display_name = config_store.engine_display_name(engine_id)
+        state_label = "enabled" if want_enabled else "disabled"
+
+        try:
+            reply = ipc_client.send_command(
+                {
+                    "cmd": "set_enabled_engines",
+                    "engines": next_engines,
+                    "persist": True,
+                },
+                self.socket_path,
+            )
+        except OSError:
+            try:
+                config_store.save_config_atomic(self.config, self.config_path)
+            except (OSError, ValueError) as err:
+                self.config.enabled_engines = previous_engines
+                self._sync_config_controls()
+                self._update_live_mode_ui()
+                self._refresh_hotkey_ui()
+                self._show_toast(f"Failed to save config: {err}")
+                return
+            self._sync_config_controls()
+            self._update_live_mode_ui()
+            self._refresh_hotkey_ui()
+            self._show_toast(
+                f"{display_name} {state_label} (saved; daemon offline)"
+            )
+            return
+
+        if reply.get("ok") is False:
+            self.config.enabled_engines = previous_engines
+            self._sync_config_controls()
+            self._update_live_mode_ui()
+            self._refresh_hotkey_ui()
+            self._show_toast(
+                f"Daemon rejected update: {reply.get('error', 'unknown')}"
+            )
+            return
+
+        self._apply_ipc_event(reply)
+        self._refresh_hotkey_ui()
+        self._show_toast(f"{display_name} {state_label}")
 
     def _on_reload_clicked(self, _btn: Gtk.Button) -> None:
         if self._recorder.active or self._capture_lease.is_active:
@@ -2066,6 +2224,7 @@ class VinputWindow(Adw.ApplicationWindow):
 
         daemon = diag["daemon"]
         tray = diag["tray"]
+        candidates = diag["candidates"]
         self.diag_daemon_row.set_subtitle(format_service_summary(daemon))
         daemon_state = str(daemon.get("active_state", "unknown"))
         self._set_badge_style(
@@ -2080,6 +2239,14 @@ class VinputWindow(Adw.ApplicationWindow):
             self.diag_tray_badge,
             tray_state.capitalize(),
             tray_state == "active",
+        )
+
+        self.diag_candidates_row.set_subtitle(format_service_summary(candidates))
+        candidates_state = str(candidates.get("active_state", "unknown"))
+        self._set_badge_style(
+            self.diag_candidates_badge,
+            candidates_state.capitalize(),
+            candidates_state == "active",
         )
 
         self.diag_socket_row.set_subtitle(str(diag["socket_path"]))
@@ -2192,7 +2359,7 @@ class VinputApplication(Adw.Application):
 
     def do_startup(self) -> None:
         Adw.Application.do_startup(self)
-        load_app_css()
+        ui_common.load_vinput_css()
 
     def do_activate(self) -> None:
         if self.window is None:

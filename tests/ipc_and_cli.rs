@@ -23,7 +23,9 @@ use wayland_vinput::ipc::{
     IpcCommand, IpcErrorReply, IpcServer, IpcStateEvent, fetch_status, send_command, watch_events,
 };
 use wayland_vinput::loop_runner::{
-    DaemonStats, HotkeyCaptureLease, IpcCommandCtx, handle_ipc_command, reconcile_hotkey_capture,
+    CANDIDATE_POINTER_FLUSH_DELAY, DaemonStats, HotkeyCaptureLease, IpcCommandCtx,
+    handle_ipc_command, handle_pointer_flush, reconcile_candidate_pointer_flush,
+    reconcile_hotkey_capture,
 };
 use wayland_vinput::router::{InputRouter, OutputOp};
 use wayland_vinput::types::{AppProfile, ModifierMask, WindowId};
@@ -440,6 +442,7 @@ fn client_helpers_and_cli_binary_end_to_end() {
         let restore_double_tone_undo = cfg.restore_double_tone_undo;
         let mut hotkeys = HotkeyTracker::with_toggle(cfg.toggle_hotkey);
         let mut hotkey_capture: Option<HotkeyCaptureLease> = None;
+        let mut pending_candidate_flush: Option<Instant> = None;
         let mut ctx = WindowContext::new(cfg);
         let mut router = InputRouter::with_options(macros, restore_double_tone_undo);
         let mut stats = DaemonStats::default();
@@ -503,6 +506,7 @@ fn client_helpers_and_cli_binary_end_to_end() {
                     router: &mut router,
                     hotkeys: &mut hotkeys,
                     hotkey_capture: &mut hotkey_capture,
+                    pending_candidate_flush: &mut pending_candidate_flush,
                     ipc_server: &mut server,
                     last_ipc_state: &mut last_state,
                     stats: &mut stats,
@@ -719,6 +723,7 @@ fn ipc_set_app_profile_and_restore_double_tone_undo_persist_broadcast_and_rollba
         let restore_double_tone_undo = cfg.restore_double_tone_undo;
         let mut hotkeys = HotkeyTracker::with_toggle(cfg.toggle_hotkey);
         let mut hotkey_capture: Option<HotkeyCaptureLease> = None;
+        let mut pending_candidate_flush: Option<Instant> = None;
         let mut ctx = WindowContext::new(cfg);
         let mut router = InputRouter::with_options(macros, restore_double_tone_undo);
         let mut stats = DaemonStats::default();
@@ -803,6 +808,7 @@ fn ipc_set_app_profile_and_restore_double_tone_undo_persist_broadcast_and_rollba
                     router: &mut router,
                     hotkeys: &mut hotkeys,
                     hotkey_capture: &mut hotkey_capture,
+                    pending_candidate_flush: &mut pending_candidate_flush,
                     ipc_server: &mut server,
                     last_ipc_state: &mut last_state,
                     stats: &mut stats,
@@ -991,6 +997,7 @@ fn ipc_set_app_profile_and_restore_double_tone_undo_persist_broadcast_and_rollba
     let mut router = InputRouter::with_options(ctx.config().macro_table(), false);
     let mut hotkeys = HotkeyTracker::with_toggle(ctx.toggle_hotkey());
     let mut hotkey_capture: Option<HotkeyCaptureLease> = None;
+    let mut pending_candidate_flush: Option<Instant> = None;
     let mut stats = DaemonStats::default();
     let mut last_state = IpcStateEvent::from_context(&ctx);
     let mut server = IpcServer::bind(fail_sock.clone()).expect("bind fail server");
@@ -1016,6 +1023,7 @@ fn ipc_set_app_profile_and_restore_double_tone_undo_persist_broadcast_and_rollba
             router: &mut router,
             hotkeys: &mut hotkeys,
             hotkey_capture: &mut hotkey_capture,
+            pending_candidate_flush: &mut pending_candidate_flush,
             ipc_server: &mut server,
             last_ipc_state: &mut last_state,
             stats: &mut stats,
@@ -1056,6 +1064,7 @@ fn ipc_set_app_profile_and_restore_double_tone_undo_persist_broadcast_and_rollba
             router: &mut router,
             hotkeys: &mut hotkeys,
             hotkey_capture: &mut hotkey_capture,
+            pending_candidate_flush: &mut pending_candidate_flush,
             ipc_server: &mut server,
             last_ipc_state: &mut last_state,
             stats: &mut stats,
@@ -1096,6 +1105,7 @@ fn ipc_set_toggle_hotkey_and_hotkey_capture_sync_persist_rollback_and_disconnect
     let mut router = InputRouter::with_options(ctx.config().macro_table(), false);
     let mut hotkeys = HotkeyTracker::with_toggle(ctx.toggle_hotkey());
     let mut hotkey_capture: Option<HotkeyCaptureLease> = None;
+    let mut pending_candidate_flush: Option<Instant> = None;
     let mut stats = DaemonStats::default();
     let mut last_state = IpcStateEvent::from_context(&ctx);
     let mut server = IpcServer::bind(sock_path.clone()).expect("bind hotkey ipc server");
@@ -1133,6 +1143,7 @@ fn ipc_set_toggle_hotkey_and_hotkey_capture_sync_persist_rollback_and_disconnect
                 router: &mut router,
                 hotkeys: &mut hotkeys,
                 hotkey_capture: &mut hotkey_capture,
+                pending_candidate_flush: &mut pending_candidate_flush,
                 ipc_server: &mut server,
                 last_ipc_state: &mut last_state,
                 stats: &mut stats,
@@ -1434,6 +1445,13 @@ fn cli_parses_all_ipc_subcommands_and_rejects_invalid_flags() {
                 socket: Some(PathBuf::from("/tmp/s.sock")),
             },
         ),
+        (
+            "candidate-ui",
+            Command::CandidateUi { socket: None },
+            Command::CandidateUi {
+                socket: Some(PathBuf::from("/tmp/s.sock")),
+            },
+        ),
     ];
 
     for (subcmd, without_sock, with_sock) in cases {
@@ -1454,10 +1472,99 @@ fn cli_parses_all_ipc_subcommands_and_rejects_invalid_flags() {
     assert!(help.status.success());
     let help_text = String::from_utf8(help.stdout).expect("UTF-8 help");
     for token in [
-        "--socket", "status", "toggle", "on", "off", "watch", "reload", "tray", "gui",
+        "--socket",
+        "status",
+        "toggle",
+        "on",
+        "off",
+        "watch",
+        "reload",
+        "tray",
+        "gui",
+        "candidate-ui",
     ] {
         assert!(help_text.contains(token), "missing {token} in help text");
     }
+}
+
+#[test]
+fn candidate_ui_cli_resolves_script_via_env_xdg_and_home() {
+    let bin = env!("CARGO_BIN_EXE_wayland-vinput");
+    let fake_script = unique_temp_path("cand-override", "py");
+    fs::write(
+        &fake_script,
+        "import os\nprint(f\"{os.getpid()}|{os.environ.get('WAYLAND_VINPUT_SOCKET', '')}\")\n",
+    )
+    .expect("write temp candidate script");
+
+    let sock = PathBuf::from("/tmp/candidate-cli-test.sock");
+    let child = ProcessCommand::new(bin)
+        .args(["candidate-ui", "--socket"])
+        .arg(&sock)
+        .env("WAYLAND_VINPUT_CANDIDATES", &fake_script)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn candidate-ui via env override");
+    let expected_pid = child.id();
+    let out_env = child
+        .wait_with_output()
+        .expect("wait for candidate-ui via env override");
+    assert!(out_env.status.success());
+    assert_eq!(
+        String::from_utf8(out_env.stdout).expect("UTF-8 stdout").trim(),
+        format!("{expected_pid}|{}", sock.display())
+    );
+
+    let xdg_root = unique_temp_path("cand-xdg", "dir");
+    let xdg_script = xdg_root.join("wayland-vinput/gui/wayland_vinput_candidates.py");
+    fs::create_dir_all(xdg_script.parent().expect("parent")).expect("create xdg dir");
+    fs::write(&xdg_script, "print('cand-xdg-ok')\n").expect("write xdg script");
+
+    let out_xdg = ProcessCommand::new(bin)
+        .arg("candidate-ui")
+        .env("WAYLAND_VINPUT_CANDIDATES", "")
+        .env("XDG_DATA_HOME", &xdg_root)
+        .output()
+        .expect("run candidate-ui via XDG_DATA_HOME");
+    assert!(out_xdg.status.success());
+    assert_eq!(
+        String::from_utf8(out_xdg.stdout).expect("UTF-8 stdout").trim(),
+        "cand-xdg-ok"
+    );
+
+    let home_root = unique_temp_path("cand-home", "dir");
+    let home_script =
+        home_root.join(".local/share/wayland-vinput/gui/wayland_vinput_candidates.py");
+    fs::create_dir_all(home_script.parent().expect("parent")).expect("create home dir");
+    fs::write(&home_script, "print('cand-home-ok')\n").expect("write home script");
+
+    let out_home = ProcessCommand::new(bin)
+        .arg("candidate-ui")
+        .env("WAYLAND_VINPUT_CANDIDATES", "")
+        .env("XDG_DATA_HOME", "")
+        .env("HOME", &home_root)
+        .output()
+        .expect("run candidate-ui via HOME");
+    assert!(out_home.status.success());
+    assert_eq!(
+        String::from_utf8(out_home.stdout).expect("UTF-8 stdout").trim(),
+        "cand-home-ok"
+    );
+
+    let out_missing = ProcessCommand::new(bin)
+        .arg("candidate-ui")
+        .env(
+            "WAYLAND_VINPUT_CANDIDATES",
+            "/nonexistent/wayland_vinput_candidates.py",
+        )
+        .output()
+        .expect("run candidate-ui with missing script");
+    assert!(!out_missing.status.success());
+
+    let _ = fs::remove_file(&fake_script);
+    let _ = fs::remove_dir_all(&xdg_root);
+    let _ = fs::remove_dir_all(&home_root);
 }
 
 #[test]
@@ -1467,6 +1574,7 @@ fn example_config_parses_cleanly() {
     assert_eq!(cfg.default_profile, AppProfile::StandardVi);
     assert!(!cfg.restore_double_tone_undo);
     assert_eq!(cfg.toggle_hotkey, ToggleHotkey::default());
+    assert_eq!(cfg.enabled_engines, vec![ENGINE_VI_TELEX.to_string()]);
     assert_eq!(cfg.profile_for_app("kitty"), AppProfile::AutoEn);
     assert_eq!(cfg.profile_for_app("helium"), AppProfile::BrowserSafe);
     assert_eq!(
@@ -1544,6 +1652,7 @@ fn ipc_engine_commands_and_backward_compatible_state_serialization() {
     let mut ctx = WindowContext::new(cfg);
     let mut hotkeys = HotkeyTracker::with_toggle(ctx.toggle_hotkey());
     let mut hotkey_capture: Option<HotkeyCaptureLease> = None;
+    let mut pending_candidate_flush: Option<Instant> = None;
     let mut stats = DaemonStats::default();
     let mut last_state = IpcStateEvent::from_context(&ctx);
     let serialized_state = serde_json::to_string(&last_state).expect("serialize state");
@@ -1614,6 +1723,7 @@ fn ipc_engine_commands_and_backward_compatible_state_serialization() {
             router: &mut router,
             hotkeys: &mut hotkeys,
             hotkey_capture: &mut hotkey_capture,
+            pending_candidate_flush: &mut pending_candidate_flush,
             ipc_server: &mut server,
             last_ipc_state: &mut last_state,
             stats: &mut stats,
@@ -1674,6 +1784,7 @@ fn ipc_engine_commands_and_backward_compatible_state_serialization() {
             router: &mut router,
             hotkeys: &mut hotkeys,
             hotkey_capture: &mut hotkey_capture,
+            pending_candidate_flush: &mut pending_candidate_flush,
             ipc_server: &mut server,
             last_ipc_state: &mut last_state,
             stats: &mut stats,
@@ -1728,6 +1839,7 @@ fn ipc_engine_commands_and_backward_compatible_state_serialization() {
             router: &mut router,
             hotkeys: &mut hotkeys,
             hotkey_capture: &mut hotkey_capture,
+            pending_candidate_flush: &mut pending_candidate_flush,
             ipc_server: &mut server,
             last_ipc_state: &mut last_state,
             stats: &mut stats,
@@ -1778,6 +1890,7 @@ fn ipc_engine_commands_and_backward_compatible_state_serialization() {
             router: &mut router,
             hotkeys: &mut hotkeys,
             hotkey_capture: &mut hotkey_capture,
+            pending_candidate_flush: &mut pending_candidate_flush,
             ipc_server: &mut server,
             last_ipc_state: &mut last_state,
             stats: &mut stats,
@@ -1804,6 +1917,184 @@ fn ipc_engine_commands_and_backward_compatible_state_serialization() {
         pending_ops,
         vec![OutputOp::UnicodeCommit("你好".to_string())]
     );
+
+    drop(reader);
+    drop(server);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn candidate_pointer_flush_defers_for_pinyin_cancels_on_select_and_flushes_sync_for_telex() {
+    let dir = unique_temp_path("cand-ptr-flush", "dir");
+    fs::create_dir_all(&dir).expect("create temp dir");
+    let sock_path = dir.join("daemon.sock");
+    let cfg_path = dir.join("config.toml");
+    fs::write(
+        &cfg_path,
+        "default_profile = \"standard-vi\"\nenabled_engines = [\"vi-telex\", \"zh-pinyin\"]\n",
+    )
+    .expect("write config");
+
+    let cfg = load_config(Some(&cfg_path)).expect("load config");
+    let mut router = InputRouter::from_config(&cfg);
+    let mut ctx = WindowContext::new(cfg);
+    let mut hotkeys = HotkeyTracker::with_toggle(ctx.toggle_hotkey());
+    let mut hotkey_capture: Option<HotkeyCaptureLease> = None;
+    let mut pending_flush: Option<Instant> = None;
+    let mut stats = DaemonStats::default();
+    let mut last_state = IpcStateEvent::from_context(&ctx);
+    let mut server = IpcServer::bind(sock_path.clone()).expect("bind server");
+
+    let client = UnixStream::connect(&sock_path).expect("connect client");
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("read timeout");
+    wait_for_client_fds(&mut server, &last_state, 1);
+    let mut reader = BufReader::new(client);
+    assert_eq!(read_json_line::<IpcStateEvent>(&mut reader), last_state);
+
+    let fd = server
+        .client_fds()
+        .next()
+        .expect("client fd")
+        .as_raw_fd();
+
+    let mut ops = Vec::new();
+    let key_a = lookup_char('a').expect("key a").evdev_code;
+    router.handle_key_for_engine(
+        key_a,
+        1,
+        ModifierMask::NONE,
+        ctx.active_engine(),
+        ctx.active_profile(),
+        &mut ops,
+    );
+    router.handle_key_for_engine(
+        key_a,
+        0,
+        ModifierMask::NONE,
+        ctx.active_engine(),
+        ctx.active_profile(),
+        &mut ops,
+    );
+    ops.clear();
+    assert!(router.is_composing());
+
+    let t0 = Instant::now();
+    assert!(handle_pointer_flush(&ctx, &mut router, &mut pending_flush, t0));
+    assert_eq!(pending_flush, None);
+    assert!(!router.is_composing());
+
+    assert_eq!(
+        ctx.set_active_engine(Some(ENGINE_ZH_PINYIN)),
+        Ok(true)
+    );
+    for ch in "nihao".chars() {
+        let code = lookup_char(ch).expect("pinyin key").evdev_code;
+        router.handle_key_for_engine(
+            code,
+            1,
+            ModifierMask::NONE,
+            ctx.active_engine(),
+            ctx.active_profile(),
+            &mut ops,
+        );
+        router.handle_key_for_engine(
+            code,
+            0,
+            ModifierMask::NONE,
+            ctx.active_engine(),
+            ctx.active_profile(),
+            &mut ops,
+        );
+    }
+    assert!(ops.is_empty());
+    assert!(router.is_composing_engine(ctx.active_engine()));
+    last_state = IpcStateEvent::from_context_with_candidate(
+        &ctx,
+        router.candidate_state(ctx.active_engine()),
+    );
+    assert!(last_state.candidate.is_some());
+
+    assert!(!handle_pointer_flush(&ctx, &mut router, &mut pending_flush, t0));
+    assert_eq!(pending_flush, Some(t0 + CANDIDATE_POINTER_FLUSH_DELAY));
+    assert!(router.is_composing_engine(ctx.active_engine()));
+
+    assert!(!reconcile_candidate_pointer_flush(
+        &mut server,
+        &ctx,
+        &mut router,
+        &mut last_state,
+        &mut pending_flush,
+        t0 + Duration::from_millis(100),
+    ));
+    assert!(router.is_composing_engine(ctx.active_engine()));
+
+    {
+        let mut cmd_ctx = IpcCommandCtx {
+            config_path: Some(cfg_path.as_path()),
+            context: &mut ctx,
+            router: &mut router,
+            hotkeys: &mut hotkeys,
+            hotkey_capture: &mut hotkey_capture,
+            pending_candidate_flush: &mut pending_flush,
+            ipc_server: &mut server,
+            last_ipc_state: &mut last_state,
+            stats: &mut stats,
+            pending_ops: &mut ops,
+        };
+        handle_ipc_command(
+            fd,
+            Ok(IpcCommand::SelectCandidate { index: 0 }),
+            &mut cmd_ctx,
+        );
+    }
+    assert_eq!(pending_flush, None);
+    assert_eq!(ops, vec![OutputOp::UnicodeCommit("你好".to_string())]);
+    let selected_reply: IpcStateEvent = read_json_line(&mut reader);
+    assert_eq!(selected_reply.candidate, None);
+    ops.clear();
+
+    for ch in "nihao".chars() {
+        let code = lookup_char(ch).expect("pinyin key").evdev_code;
+        router.handle_key_for_engine(
+            code,
+            1,
+            ModifierMask::NONE,
+            ctx.active_engine(),
+            ctx.active_profile(),
+            &mut ops,
+        );
+        router.handle_key_for_engine(
+            code,
+            0,
+            ModifierMask::NONE,
+            ctx.active_engine(),
+            ctx.active_profile(),
+            &mut ops,
+        );
+    }
+    last_state = IpcStateEvent::from_context_with_candidate(
+        &ctx,
+        router.candidate_state(ctx.active_engine()),
+    );
+    assert!(last_state.candidate.is_some());
+
+    let t1 = t0 + Duration::from_secs(1);
+    assert!(!handle_pointer_flush(&ctx, &mut router, &mut pending_flush, t1));
+    assert_eq!(pending_flush, Some(t1 + CANDIDATE_POINTER_FLUSH_DELAY));
+    assert!(reconcile_candidate_pointer_flush(
+        &mut server,
+        &ctx,
+        &mut router,
+        &mut last_state,
+        &mut pending_flush,
+        t1 + CANDIDATE_POINTER_FLUSH_DELAY,
+    ));
+    assert_eq!(pending_flush, None);
+    assert!(!router.is_composing_engine(ctx.active_engine()));
+    let expired_reply: IpcStateEvent = read_json_line(&mut reader);
+    assert_eq!(expired_reply.candidate, None);
 
     drop(reader);
     drop(server);

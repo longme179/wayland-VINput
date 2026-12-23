@@ -8,6 +8,10 @@ restore_double_tone_undo = false
 
 toggle_hotkey = "ctrl+shift"
 
+# Enabled input engines in toggle cycle order.
+# Add "zh-pinyin" for Simplified Chinese Pinyin: enabled_engines = ["vi-telex", "zh-pinyin"]
+enabled_engines = ["vi-telex"]
+
 [profiles]
 auto_en = [
 	"kitty",

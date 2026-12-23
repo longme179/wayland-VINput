@@ -16,6 +16,7 @@ use rustix::event::{EventfdFlags, PollFd, PollFlags, Timespec, eventfd, poll};
 use rustix::io::Errno;
 
 use crate::cli::launch_gui;
+use crate::engines::{ENGINE_VI_TELEX, ENGINE_ZH_PINYIN, EngineRegistry};
 use crate::hotkey::ToggleHotkey;
 use crate::ipc::{
     IpcCommand, IpcErrorReply, IpcStateEvent, default_socket_path, ignore_sigpipe, send_command,
@@ -39,6 +40,13 @@ static VIETNAMESE_PIXMAPS: LazyLock<Vec<Icon>> = LazyLock::new(|| {
     ]
 });
 
+static CHINESE_PIXMAPS: LazyLock<Vec<Icon>> = LazyLock::new(|| {
+    vec![
+        render_badge_icon(BadgeKind::Chinese, 32),
+        render_badge_icon(BadgeKind::Chinese, 64),
+    ]
+});
+
 static ENGLISH_PIXMAPS: LazyLock<Vec<Icon>> = LazyLock::new(|| {
     vec![
         render_badge_icon(BadgeKind::English, 32),
@@ -56,6 +64,7 @@ static OFFLINE_PIXMAPS: LazyLock<Vec<Icon>> = LazyLock::new(|| {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BadgeKind {
     Vietnamese,
+    Chinese,
     English,
     Offline,
 }
@@ -96,11 +105,41 @@ impl TrayState {
 
     pub fn badge_kind(&self) -> BadgeKind {
         match self.active_state() {
-            Some(state) if state.enabled => BadgeKind::Vietnamese,
-            Some(_) => BadgeKind::English,
+            Some(state) => match resolved_active_engine(state) {
+                Some(ENGINE_VI_TELEX) => BadgeKind::Vietnamese,
+                Some(ENGINE_ZH_PINYIN) => BadgeKind::Chinese,
+                Some(_) => BadgeKind::Vietnamese,
+                None => BadgeKind::English,
+            },
             None => BadgeKind::Offline,
         }
     }
+}
+
+fn resolved_active_engine(state: &IpcStateEvent) -> Option<&str> {
+    if let Some(engine_id) = state.active_engine.as_deref() {
+        return Some(engine_id);
+    }
+    if state.enabled {
+        return state
+            .enabled_engines
+            .first()
+            .map(String::as_str)
+            .or(Some(ENGINE_VI_TELEX));
+    }
+    None
+}
+
+fn engine_display_name(engine_id: &str) -> String {
+    EngineRegistry::descriptor_for(engine_id)
+        .map(|desc| desc.display_name.to_string())
+        .unwrap_or_else(|| engine_id.to_string())
+}
+
+fn engine_short_badge(engine_id: &str) -> String {
+    EngineRegistry::descriptor_for(engine_id)
+        .map(|desc| desc.short_badge.to_string())
+        .unwrap_or_else(|| engine_id.to_ascii_uppercase())
 }
 
 fn profile_short_label(profile: AppProfile) -> &'static str {
@@ -183,26 +222,31 @@ impl ksni::Tray for TrayState {
     }
 
     fn title(&self) -> String {
-        match self.badge_kind() {
-            BadgeKind::Vietnamese => "VINput · VI".into(),
-            BadgeKind::English => "VINput · EN".into(),
-            BadgeKind::Offline => "VINput · Offline".into(),
+        match self.active_state() {
+            Some(state) => match resolved_active_engine(state) {
+                Some(engine_id) => format!("VINput · {}", engine_short_badge(engine_id)),
+                None => "VINput · EN".into(),
+            },
+            None => "VINput · Offline".into(),
         }
     }
 
     fn icon_pixmap(&self) -> Vec<Icon> {
         match self.badge_kind() {
             BadgeKind::Vietnamese => VIETNAMESE_PIXMAPS.clone(),
+            BadgeKind::Chinese => CHINESE_PIXMAPS.clone(),
             BadgeKind::English => ENGLISH_PIXMAPS.clone(),
             BadgeKind::Offline => OFFLINE_PIXMAPS.clone(),
         }
     }
 
     fn tool_tip(&self) -> ToolTip {
-        let title = match self.badge_kind() {
-            BadgeKind::Vietnamese => "VINput · Vietnamese (Telex)".into(),
-            BadgeKind::English => "VINput · English".into(),
-            BadgeKind::Offline => "VINput · Daemon Offline".into(),
+        let title = match self.active_state() {
+            Some(state) => match resolved_active_engine(state) {
+                Some(engine_id) => format!("VINput · {}", engine_display_name(engine_id)),
+                None => "VINput · English".into(),
+            },
+            None => "VINput · Daemon Offline".into(),
         };
         let description = match self.active_state() {
             Some(state) => {
@@ -231,19 +275,38 @@ impl ksni::Tray for TrayState {
     fn menu(&self) -> Vec<MenuItem<Self>> {
         let active = self.active_state();
         let online = active.is_some();
-        let enabled = active.is_some_and(|s| s.enabled);
+        let active_engine = active.and_then(resolved_active_engine);
+        let enabled_engines: &[String] = active.map_or(&[], |s| s.enabled_engines.as_slice());
+        let multi_engine = enabled_engines.len() >= 2;
         let app_id = active.map(|s| s.app_id.as_str()).unwrap_or("");
         let has_app = online && !app_id.is_empty();
+        let hotkey = active
+            .map(|s| format_hotkey_label(&s.toggle_hotkey))
+            .unwrap_or_default();
 
         let status_label = match active {
             Some(state) if !state.app_id.is_empty() => {
-                format!(
-                    "Window: {} ({})",
-                    state.app_id,
-                    profile_short_label(state.profile)
-                )
+                if multi_engine && !hotkey.is_empty() {
+                    format!(
+                        "Window: {} ({})  [{hotkey}]",
+                        state.app_id,
+                        profile_short_label(state.profile)
+                    )
+                } else {
+                    format!(
+                        "Window: {} ({})",
+                        state.app_id,
+                        profile_short_label(state.profile)
+                    )
+                }
             }
-            Some(state) => format!("VINput ({})", profile_short_label(state.profile)),
+            Some(state) => {
+                if multi_engine && !hotkey.is_empty() {
+                    format!("VINput ({})  [{hotkey}]", profile_short_label(state.profile))
+                } else {
+                    format!("VINput ({})", profile_short_label(state.profile))
+                }
+            }
             None => "Daemon offline (reconnecting...)".to_string(),
         };
 
@@ -255,16 +318,72 @@ impl ksni::Tray for TrayState {
 
         let selected_profile = active.map_or(0, |s| profile_to_radio_index(s.profile));
         let strict_undo_checked = active.is_some_and(|s| !s.restore_double_tone_undo);
-        let toggle_label = match active {
-            Some(state) => {
-                let hotkey = format_hotkey_label(&state.toggle_hotkey);
-                if hotkey.is_empty() {
-                    "Vietnamese (Telex)".to_string()
-                } else {
-                    format!("Vietnamese (Telex)  [{hotkey}]")
-                }
+        let mode_item: MenuItem<Self> = if multi_engine {
+            let selected = match active_engine {
+                Some(engine_id) => enabled_engines
+                    .iter()
+                    .position(|id| id == engine_id)
+                    .map_or(0, |idx| idx + 1),
+                None => 0,
+            };
+            let mut options = Vec::with_capacity(enabled_engines.len() + 1);
+            options.push(RadioItem {
+                label: "English".into(),
+                enabled: online,
+                ..Default::default()
+            });
+            for engine_id in enabled_engines {
+                options.push(RadioItem {
+                    label: engine_display_name(engine_id),
+                    enabled: online,
+                    ..Default::default()
+                });
             }
-            None => "Vietnamese (Telex)".to_string(),
+            let engines_for_select = enabled_engines.to_vec();
+            RadioGroup {
+                selected,
+                select: Box::new(move |this: &mut Self, index| {
+                    if this.active_state().is_none() {
+                        return;
+                    }
+                    let engine = if index == 0 {
+                        None
+                    } else {
+                        let Some(engine_id) = engines_for_select.get(index - 1) else {
+                            return;
+                        };
+                        Some(engine_id.clone())
+                    };
+                    dispatch_ipc_command(
+                        this.socket_path.clone(),
+                        IpcCommand::SetActiveEngine { engine },
+                    );
+                }),
+                options,
+            }
+            .into()
+        } else {
+            let single_name = enabled_engines
+                .first()
+                .map(|id| engine_display_name(id))
+                .unwrap_or_else(|| "Vietnamese (Telex)".to_string());
+            let toggle_label = if hotkey.is_empty() {
+                single_name
+            } else {
+                format!("{single_name}  [{hotkey}]")
+            };
+            CheckmarkItem {
+                label: toggle_label,
+                checked: active_engine.is_some(),
+                enabled: online,
+                activate: Box::new(|this: &mut Self| {
+                    if this.active_state().is_some() {
+                        dispatch_ipc_command(this.socket_path.clone(), IpcCommand::Toggle);
+                    }
+                }),
+                ..Default::default()
+            }
+            .into()
         };
 
         vec![
@@ -274,18 +393,7 @@ impl ksni::Tray for TrayState {
                 ..Default::default()
             }
             .into(),
-            CheckmarkItem {
-                label: toggle_label,
-                checked: enabled,
-                enabled: online,
-                activate: Box::new(|this: &mut Self| {
-                    if this.active_state().is_some() {
-                        dispatch_ipc_command(this.socket_path.clone(), IpcCommand::Toggle);
-                    }
-                }),
-                ..Default::default()
-            }
-            .into(),
+            mode_item,
             MenuItem::Separator,
             SubMenu {
                 label: profile_submenu_label,
@@ -429,6 +537,17 @@ fn glyph_distance(kind: BadgeKind, x: f32, y: f32) -> f32 {
             ],
             GLYPH_STROKE_WIDE,
         ),
+        BadgeKind::Chinese => (
+            &[
+                (-0.48, -0.34, -0.12, -0.34),
+                (-0.12, -0.34, -0.48, 0.34),
+                (-0.48, 0.34, -0.12, 0.34),
+                (0.12, -0.34, 0.12, 0.34),
+                (0.12, 0.00, 0.48, 0.00),
+                (0.48, -0.34, 0.48, 0.34),
+            ],
+            GLYPH_STROKE_NARROW,
+        ),
         BadgeKind::English => (
             &[
                 (-0.48, -0.34, -0.48, 0.34),
@@ -482,7 +601,7 @@ pub fn render_badge_icon(kind: BadgeKind, size: i32) -> Icon {
     let px_unit = inv_size;
 
     let (fill_rgb, rim_rgb, glyph_rgb, rim_width_px, rim_strength) = match kind {
-        BadgeKind::Vietnamese => (
+        BadgeKind::Vietnamese | BadgeKind::Chinese => (
             [0.0, 113.0, 227.0],
             [255.0, 255.0, 255.0],
             [255.0, 255.0, 255.0],
@@ -522,7 +641,7 @@ pub fn render_badge_icon(kind: BadgeKind, size: i32) -> Icon {
                     let inner_border_sd = badge_sd + rim_width_px * px_unit;
                     (0.5 + inner_border_sd / px_unit).clamp(0.0, 1.0)
                 }
-                BadgeKind::Vietnamese | BadgeKind::English => {
+                BadgeKind::Vietnamese | BadgeKind::Chinese | BadgeKind::English => {
                     let edge_factor =
                         ((badge_sd + rim_width_px * px_unit) / (rim_width_px * px_unit))
                             .clamp(0.0, 1.0);
@@ -798,7 +917,10 @@ pub fn run_tray(socket_path: Option<&Path>) -> io::Result<()> {
         signal.as_fd(),
         RECONNECT_DELAY,
         &should_stop,
-        |next_state| {
+        |mut next_state| {
+            if let Some(ev) = next_state.as_mut() {
+                ev.candidate = None;
+            }
             if next_state == last_state {
                 return;
             }

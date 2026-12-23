@@ -26,6 +26,7 @@ use crate::types::InputMode;
 
 const NIRI_RECONNECT_INTERVAL: Duration = Duration::from_secs(1);
 const HOTKEY_CAPTURE_TIMEOUT: Duration = Duration::from_secs(30);
+pub const CANDIDATE_POINTER_FLUSH_DELAY: Duration = Duration::from_millis(200);
 
 pub struct SignalFd {
     fd: OwnedFd,
@@ -359,6 +360,41 @@ pub fn reconcile_hotkey_capture(
     }
 }
 
+pub fn handle_pointer_flush(
+    context: &WindowContext,
+    router: &mut InputRouter,
+    pending_candidate_flush: &mut Option<Instant>,
+    now: Instant,
+) -> bool {
+    let active_engine = context.active_engine();
+    if router.uses_candidates(active_engine) && router.is_composing_engine(active_engine) {
+        *pending_candidate_flush = Some(now + CANDIDATE_POINTER_FLUSH_DELAY);
+        false
+    } else {
+        *pending_candidate_flush = None;
+        router.flush();
+        true
+    }
+}
+
+pub fn reconcile_candidate_pointer_flush(
+    ipc_server: &mut IpcServer,
+    context: &WindowContext,
+    router: &mut InputRouter,
+    last_ipc_state: &mut IpcStateEvent,
+    pending_candidate_flush: &mut Option<Instant>,
+    now: Instant,
+) -> bool {
+    if pending_candidate_flush.is_some_and(|at| now >= at) {
+        *pending_candidate_flush = None;
+        router.flush();
+        sync_ipc_state(ipc_server, context, router, last_ipc_state);
+        true
+    } else {
+        false
+    }
+}
+
 fn sync_ipc_state(
     ipc_server: &mut IpcServer,
     context: &WindowContext,
@@ -404,6 +440,7 @@ pub struct IpcCommandCtx<'a> {
     pub router: &'a mut InputRouter,
     pub hotkeys: &'a mut HotkeyTracker,
     pub hotkey_capture: &'a mut Option<HotkeyCaptureLease>,
+    pub pending_candidate_flush: &'a mut Option<Instant>,
     pub ipc_server: &'a mut IpcServer,
     pub last_ipc_state: &'a mut IpcStateEvent,
     pub stats: &'a mut DaemonStats,
@@ -446,6 +483,7 @@ pub fn handle_ipc_command(
         }
         Ok(IpcCommand::Toggle) => {
             let new_engine = ctx.context.cycle_active_engine().map(str::to_string);
+            *ctx.pending_candidate_flush = None;
             ctx.router.flush();
             ctx.stats.toggles += 1;
             if !sync_ipc_state(ctx.ipc_server, ctx.context, ctx.router, ctx.last_ipc_state) {
@@ -464,6 +502,7 @@ pub fn handle_ipc_command(
             } else {
                 InputMode::English
             };
+            *ctx.pending_candidate_flush = None;
             if ctx.context.set_active_mode(mode) {
                 ctx.router.flush();
             }
@@ -474,6 +513,7 @@ pub fn handle_ipc_command(
         Ok(IpcCommand::SetActiveEngine { engine }) => {
             match ctx.context.set_active_engine(engine.as_deref()) {
                 Ok(changed) => {
+                    *ctx.pending_candidate_flush = None;
                     if changed {
                         ctx.router.flush();
                     }
@@ -502,6 +542,7 @@ pub fn handle_ipc_command(
             {
                 return;
             }
+            *ctx.pending_candidate_flush = None;
             if ctx.context.set_normalized_enabled_engines(normalized) {
                 ctx.router.reload_from_config(ctx.context.config());
             }
@@ -523,6 +564,7 @@ pub fn handle_ipc_command(
                 );
                 return;
             }
+            *ctx.pending_candidate_flush = None;
             if !sync_ipc_state(ctx.ipc_server, ctx.context, ctx.router, ctx.last_ipc_state) {
                 send_ipc_state(ctx.ipc_server, fd, ctx.last_ipc_state);
             }
@@ -530,6 +572,7 @@ pub fn handle_ipc_command(
         Ok(IpcCommand::ReloadConfig) => match load_config(ctx.config_path) {
             Ok(new_cfg) => {
                 let toggle_hotkey = new_cfg.toggle_hotkey;
+                *ctx.pending_candidate_flush = None;
                 ctx.context.reload_config(new_cfg);
                 ctx.router.reload_from_config(ctx.context.config());
                 ctx.hotkeys.set_toggle_hotkey(toggle_hotkey);
@@ -563,6 +606,7 @@ pub fn handle_ipc_command(
                 return;
             }
             if ctx.context.set_app_profile(trimmed, profile) {
+                *ctx.pending_candidate_flush = None;
                 ctx.router.flush();
             }
             if !sync_ipc_state(ctx.ipc_server, ctx.context, ctx.router, ctx.last_ipc_state) {
@@ -731,6 +775,7 @@ pub fn run_daemon(
 
     let mut hotkeys = HotkeyTracker::with_toggle(context.toggle_hotkey());
     let mut hotkey_capture: Option<HotkeyCaptureLease> = None;
+    let mut pending_candidate_flush: Option<Instant> = None;
     let mut stats = DaemonStats::default();
     let deadline = duration.map(|d| Instant::now() + d);
 
@@ -752,6 +797,14 @@ pub fn run_daemon(
             break;
         }
         reconcile_hotkey_capture(&ipc_server, &mut hotkeys, &mut hotkey_capture, now);
+        reconcile_candidate_pointer_flush(
+            &mut ipc_server,
+            &context,
+            &mut router,
+            &mut last_ipc_state,
+            &mut pending_candidate_flush,
+            now,
+        );
         if niri_ipc.is_none() && next_niri_retry.is_some_and(|at| now >= at) {
             match NiriIpc::connect_from_env() {
                 Ok(Some(ipc)) => {
@@ -774,6 +827,7 @@ pub fn run_daemon(
                 deadline,
                 next_niri_retry,
                 hotkey_capture.map(HotkeyCaptureLease::expires_at),
+                pending_candidate_flush,
             ],
         );
 
@@ -865,6 +919,7 @@ pub fn run_daemon(
                 Ok(Some(libc::SIGHUP)) => match load_config(config_path) {
                     Ok(new_cfg) => {
                         let toggle_hotkey = new_cfg.toggle_hotkey;
+                        pending_candidate_flush = None;
                         context.reload_config(new_cfg);
                         router.reload_from_config(context.config());
                         hotkeys.set_toggle_hotkey(toggle_hotkey);
@@ -915,6 +970,7 @@ pub fn run_daemon(
                     dispatcher.on_focus_changed();
                 }
                 if delta.focus_changed || delta.mode_changed {
+                    pending_candidate_flush = None;
                     router.flush();
                 }
             }
@@ -944,6 +1000,7 @@ pub fn run_daemon(
                         router: &mut router,
                         hotkeys: &mut hotkeys,
                         hotkey_capture: &mut hotkey_capture,
+                        pending_candidate_flush: &mut pending_candidate_flush,
                         ipc_server: &mut ipc_server,
                         last_ipc_state: &mut last_ipc_state,
                         stats: &mut stats,
@@ -997,6 +1054,7 @@ pub fn run_daemon(
                     HotkeyOutcome::ToggleLanguage { swallow } => {
                         stats.toggles += 1;
                         let new_engine = context.cycle_active_engine().map(str::to_string);
+                        pending_candidate_flush = None;
                         router.flush();
                         sync_ipc_state(&mut ipc_server, &context, &router, &mut last_ipc_state);
                         if !swallow {
@@ -1016,6 +1074,9 @@ pub fn run_daemon(
                     }
                     HotkeyOutcome::SwallowKey => {}
                     HotkeyOutcome::None => {
+                        if ev.value != 0 {
+                            pending_candidate_flush = None;
+                        }
                         let start = collect_stats.then(Instant::now);
                         let active_engine = context.active_engine();
                         ops_buf.clear();
@@ -1071,8 +1132,13 @@ pub fn run_daemon(
             let flushes = devices.drain_pointer_flushes(fd, dead_hint);
             if flushes > 0 {
                 hotkeys.on_pointer_activity();
-                router.flush();
-                if last_ipc_state.candidate.is_some() {
+                let flushed_sync = handle_pointer_flush(
+                    &context,
+                    &mut router,
+                    &mut pending_candidate_flush,
+                    Instant::now(),
+                );
+                if flushed_sync && last_ipc_state.candidate.is_some() {
                     sync_ipc_state(&mut ipc_server, &context, &router, &mut last_ipc_state);
                 }
                 stats.pointer_flushes += flushes as u64;

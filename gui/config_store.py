@@ -51,6 +51,26 @@ VALID_BROWSER_SAFE_STRATEGIES: tuple[str, ...] = ("space-backspace", "shift-left
 VALID_UI_THEMES: tuple[str, ...] = ("system", "light", "dark")
 DEFAULT_UI_THEME: str = "system"
 
+ENGINE_SPECS: tuple[tuple[str, str, str, str], ...] = (
+    (
+        "vi-telex",
+        "VI",
+        "Vietnamese (Telex)",
+        "Direct Vietnamese Telex typing via static XKB keymap",
+    ),
+    (
+        "zh-pinyin",
+        "ZH",
+        "Chinese (Pinyin)",
+        "Simplified Chinese Pinyin with 1-9 candidate popup",
+    ),
+)
+VALID_ENGINES: tuple[str, ...] = tuple(spec[0] for spec in ENGINE_SPECS)
+DEFAULT_ENABLED_ENGINES: tuple[str, ...] = ("vi-telex",)
+_ENGINE_SPEC_BY_ID: dict[str, tuple[str, str, str, str]] = {
+    spec[0]: spec for spec in ENGINE_SPECS
+}
+
 DEFAULT_TOGGLE_HOTKEY: str = "ctrl+shift"
 TOGGLE_HOTKEY_PRESETS: tuple[tuple[str, str], ...] = (
     ("ctrl+shift", "Ctrl + Shift (Modifier tap)"),
@@ -151,6 +171,46 @@ _KDL_INCLUDE_RE = re.compile(r'^include(?:\s+[^\s"{}]+)*\s+"([^"]+)"')
 _KDL_BINDS_RE = re.compile(r"^binds(?:\s|\{|$)")
 DAEMON_UNIT = "wayland-vinput.service"
 TRAY_UNIT = "wayland-vinput-tray.service"
+CANDIDATES_UNIT = "wayland-vinput-candidates.service"
+
+
+def normalize_enabled_engines(raw: object) -> list[str]:
+    if not isinstance(raw, list) or not all(isinstance(item, str) for item in raw):
+        raise ValueError("enabled_engines must be a list of strings")
+    normalized: list[str] = []
+    for entry in raw:
+        trimmed = entry.strip()
+        if not trimmed:
+            raise ValueError("enabled_engines must not contain empty engine ids")
+        if trimmed not in _ENGINE_SPEC_BY_ID:
+            available = ", ".join(VALID_ENGINES)
+            raise ValueError(
+                f"unknown input engine {trimmed!r} (available: {available})"
+            )
+        if trimmed not in normalized:
+            normalized.append(trimmed)
+    if not normalized:
+        raise ValueError("enabled_engines must contain at least one engine")
+    return normalized
+
+
+def engine_short_badge(engine_id: str | None) -> str:
+    if not engine_id:
+        return "IM"
+    spec = _ENGINE_SPEC_BY_ID.get(engine_id)
+    if spec is not None:
+        return spec[1]
+    cleaned = engine_id.strip()
+    return cleaned[:2].upper() if cleaned else "IM"
+
+
+def engine_display_name(engine_id: str | None) -> str:
+    if not engine_id:
+        return "English"
+    spec = _ENGINE_SPEC_BY_ID.get(engine_id)
+    if spec is not None:
+        return spec[2]
+    return engine_id
 
 
 def _parse_toggle_hotkey(raw: str) -> tuple[tuple[str, ...], _HotkeyKeyDef | None]:
@@ -235,6 +295,9 @@ class DaemonConfig:
     browser_safe_strategy: str = "space-backspace"
     restore_double_tone_undo: bool = False
     toggle_hotkey: str = DEFAULT_TOGGLE_HOTKEY
+    enabled_engines: list[str] = field(
+        default_factory=lambda: list(DEFAULT_ENABLED_ENGINES)
+    )
     auto_en_apps: list[str] = field(default_factory=lambda: list(DEFAULT_AUTO_EN_APPS))
     browser_safe_apps: list[str] = field(
         default_factory=lambda: list(DEFAULT_BROWSER_SAFE_APPS)
@@ -295,6 +358,9 @@ def parse_config_str(raw: str) -> DaemonConfig:
         if not isinstance(raw_hotkey, str):
             raise ValueError("toggle_hotkey must be a string")
         cfg.toggle_hotkey = normalize_toggle_hotkey(raw_hotkey)
+
+    if "enabled_engines" in parsed:
+        cfg.enabled_engines = normalize_enabled_engines(parsed["enabled_engines"])
 
     if "profiles" in parsed:
         profiles = parsed["profiles"]
@@ -357,15 +423,16 @@ def serialize_config(cfg: DaemonConfig) -> str:
             f"invalid browser_safe_strategy: {cfg.browser_safe_strategy!r}"
         )
     canonical_hotkey = normalize_toggle_hotkey(cfg.toggle_hotkey)
+    normalized_engines = normalize_enabled_engines(cfg.enabled_engines)
 
     lines: list[str] = [
         f"default_profile = {_toml_string(cfg.default_profile)}",
         f"browser_safe_strategy = {_toml_string(cfg.browser_safe_strategy)}",
         f"restore_double_tone_undo = {'true' if cfg.restore_double_tone_undo else 'false'}",
         f"toggle_hotkey = {_toml_string(canonical_hotkey)}",
-        "",
-        "[profiles]",
     ]
+    lines.extend(_format_toml_array("enabled_engines", normalized_engines))
+    lines.extend(["", "[profiles]"])
     lines.extend(_format_toml_array("auto_en", cfg.auto_en_apps))
     lines.extend(_format_toml_array("browser_safe", cfg.browser_safe_apps))
     lines.extend(_format_toml_array("standard_vi", cfg.standard_vi_apps))
@@ -641,6 +708,7 @@ def collect_diagnostics(
     return {
         "daemon": _query_systemd_unit(DAEMON_UNIT),
         "tray": _query_systemd_unit(TRAY_UNIT),
+        "candidates": _query_systemd_unit(CANDIDATES_UNIT),
         "socket_path": str(sock),
         "socket_exists": sock.exists(),
         "config_path": str(cfg),

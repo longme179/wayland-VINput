@@ -29,6 +29,7 @@ class TestConfigStore(unittest.TestCase):
         self.assertEqual(cfg.browser_safe_strategy, "space-backspace")
         self.assertFalse(cfg.restore_double_tone_undo)
         self.assertEqual(cfg.toggle_hotkey, "ctrl+shift")
+        self.assertEqual(cfg.enabled_engines, ["vi-telex"])
         self.assertEqual(tuple(cfg.auto_en_apps), config_store.DEFAULT_AUTO_EN_APPS)
         self.assertEqual(
             tuple(cfg.browser_safe_apps), config_store.DEFAULT_BROWSER_SAFE_APPS
@@ -67,6 +68,7 @@ class TestConfigStore(unittest.TestCase):
         self.assertEqual(cfg.browser_safe_strategy, "space-backspace")
         self.assertFalse(cfg.restore_double_tone_undo)
         self.assertEqual(cfg.toggle_hotkey, "ctrl+shift")
+        self.assertEqual(cfg.enabled_engines, ["vi-telex"])
         self.assertEqual(cfg.standard_vi_apps, ["org.telegram.desktop"])
         self.assertEqual(cfg.macros["ko"], "không")
         self.assertEqual(cfg.macros["vn"], "Việt Nam")
@@ -77,6 +79,7 @@ class TestConfigStore(unittest.TestCase):
             browser_safe_strategy="shift-left",
             restore_double_tone_undo=True,
             toggle_hotkey="alt+z",
+            enabled_engines=["vi-telex", "zh-pinyin"],
             auto_en_apps=["kitty", 'weird"app\\path*'],
             browser_safe_apps=["helium", "firefox"],
             standard_vi_apps=["org.telegram.desktop"],
@@ -94,6 +97,7 @@ class TestConfigStore(unittest.TestCase):
         self.assertEqual(raw_parsed["browser_safe_strategy"], "shift-left")
         self.assertTrue(raw_parsed["restore_double_tone_undo"])
         self.assertEqual(raw_parsed["toggle_hotkey"], "alt+z")
+        self.assertEqual(raw_parsed["enabled_engines"], ["vi-telex", "zh-pinyin"])
 
         macro_section = serialized.split("[macros]\n", 1)[1].strip().splitlines()
         macro_keys = [line.split(" = ", 1)[0] for line in macro_section]
@@ -112,6 +116,48 @@ class TestConfigStore(unittest.TestCase):
         bad_cfg = config_store.DaemonConfig(toggle_hotkey="ctrl")
         with self.assertRaises(ValueError):
             config_store.serialize_config(bad_cfg)
+
+    def test_enabled_engines_normalization_and_validation(self) -> None:
+        self.assertEqual(
+            config_store.normalize_enabled_engines(
+                [" vi-telex ", "zh-pinyin", "vi-telex"]
+            ),
+            ["vi-telex", "zh-pinyin"],
+        )
+        self.assertEqual(config_store.engine_short_badge("vi-telex"), "VI")
+        self.assertEqual(config_store.engine_short_badge("zh-pinyin"), "ZH")
+        self.assertEqual(config_store.engine_short_badge("ja-romaji"), "JA")
+        self.assertEqual(config_store.engine_short_badge(None), "IM")
+        self.assertEqual(
+            config_store.engine_display_name("vi-telex"), "Vietnamese (Telex)"
+        )
+        self.assertEqual(
+            config_store.engine_display_name("zh-pinyin"), "Chinese (Pinyin)"
+        )
+        self.assertEqual(config_store.engine_display_name(None), "English")
+
+        parsed = config_store.parse_config_str(
+            'enabled_engines = ["zh-pinyin", "vi-telex", "zh-pinyin"]\n'
+        )
+        self.assertEqual(parsed.enabled_engines, ["zh-pinyin", "vi-telex"])
+
+        for bad in ([], [""], ["unknown-lang"], ["vi-telex", 123], "vi-telex"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    config_store.normalize_enabled_engines(bad)
+
+        with self.assertRaises(ValueError):
+            config_store.parse_config_str("enabled_engines = []\n")
+        with self.assertRaises(ValueError):
+            config_store.parse_config_str('enabled_engines = ["bogus"]\n')
+        with self.assertRaises(ValueError):
+            config_store.serialize_config(
+                config_store.DaemonConfig(enabled_engines=[])
+            )
+        with self.assertRaises(ValueError):
+            config_store.serialize_config(
+                config_store.DaemonConfig(enabled_engines=["bogus"])
+            )
 
     def test_normalize_toggle_hotkey_keycaps_and_validation(self) -> None:
         self.assertEqual(
@@ -415,6 +461,10 @@ class TestConfigStore(unittest.TestCase):
             self.assertTrue(diag["config_exists"])
             self.assertIn("daemon", diag)
             self.assertIn("tray", diag)
+            self.assertIn("candidates", diag)
+            self.assertEqual(
+                diag["candidates"]["unit"], config_store.CANDIDATES_UNIT
+            )
 
 
 class TestIpcClient(unittest.TestCase):
@@ -1260,6 +1310,549 @@ class TestGuiCssAndWindow(unittest.TestCase):
             self.skipTest("wayland-vinput binary not built yet")
         output = config_store.run_simulate("nhungw loook turrn ", binary=binary)
         self.assertIn("final: nhưng look turn ", output)
+
+    def test_candidate_payload_parsing_and_popup_window(self) -> None:
+        import gi
+
+        gi.require_version("Gtk", "4.0")
+        gi.require_version("Adw", "1")
+        from gi.repository import Adw
+
+        import wayland_vinput_candidates
+
+        parse = wayland_vinput_candidates.parse_candidate_payload
+        self.assertIsNone(parse({}))
+        self.assertIsNone(parse({"enabled": True, "mode": "telex"}))
+        self.assertIsNone(parse({"candidate": None}))
+        self.assertIsNone(parse({"candidate": {}}))
+        self.assertIsNone(parse({"candidate": {"preedit": "", "candidates": []}}))
+
+        parsed = parse(
+            {
+                "enabled": True,
+                "active_engine": "zh-pinyin",
+                "candidate": {
+                    "engine_id": "zh-pinyin",
+                    "preedit": "ni'hao",
+                    "candidates": ["你好", "拟好", "泥嚎"],
+                    "selected": 1,
+                    "page": 0,
+                    "total_pages": 3,
+                },
+            }
+        )
+        self.assertEqual(
+            parsed,
+            {
+                "engine_id": "zh-pinyin",
+                "badge": "ZH",
+                "preedit": "ni'hao",
+                "candidates": ["你好", "拟好", "泥嚎"],
+                "selected": 1,
+                "page": 0,
+                "total_pages": 3,
+                "page_label": "1 / 3",
+            },
+        )
+
+        bare = parse(
+            {
+                "engine_id": "zh-pinyin",
+                "preedit": "a<b&c",
+                "candidates": [f"c{i}" for i in range(12)],
+                "selected": 99,
+                "page": 5,
+                "total_pages": 2,
+            }
+        )
+        self.assertIsNotNone(bare)
+        assert bare is not None
+        self.assertEqual(len(bare["candidates"]), 9)
+        self.assertEqual(bare["selected"], 8)
+        self.assertEqual(bare["page"], 1)
+        self.assertEqual(bare["page_label"], "2 / 2")
+
+        preedit_only = parse(
+            {
+                "active_engine": "zh-pinyin",
+                "candidate": {
+                    "preedit": "xyz",
+                    "candidates": [],
+                    "selected": True,
+                    "page": False,
+                    "total_pages": 0,
+                },
+            }
+        )
+        self.assertEqual(
+            preedit_only,
+            {
+                "engine_id": "zh-pinyin",
+                "badge": "ZH",
+                "preedit": "xyz",
+                "candidates": [],
+                "selected": 0,
+                "page": 0,
+                "total_pages": 0,
+                "page_label": "",
+            },
+        )
+
+        Adw.init()
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            cfg_path = Path(tmp) / "config.toml"
+            prefs_path = Path(tmp) / "gui.json"
+            sock_path = Path(tmp) / "cand.sock"
+            received_cmds: list[dict] = []
+            cmd_received = threading.Event()
+            server_ready = threading.Event()
+            stop_server = threading.Event()
+            snapshot = {"enabled": True, "active_engine": "zh-pinyin"}
+
+            def serve() -> None:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv:
+                    srv.bind(str(sock_path))
+                    srv.listen(4)
+                    srv.settimeout(0.1)
+                    server_ready.set()
+                    while not stop_server.is_set():
+                        try:
+                            conn, _ = srv.accept()
+                        except TimeoutError:
+                            continue
+                        with conn:
+                            conn.settimeout(1.0)
+                            conn.sendall((json.dumps(snapshot) + "\n").encode("utf-8"))
+                            buf = bytearray()
+                            try:
+                                cmd = ipc_client._read_json_line(conn, buf)
+                            except OSError:
+                                continue
+                            received_cmds.append(cmd)
+                            conn.sendall((json.dumps(snapshot) + "\n").encode("utf-8"))
+                            cmd_received.set()
+
+            thread = threading.Thread(target=serve, daemon=True)
+            thread.start()
+            self.assertTrue(server_ready.wait(2.0))
+            style_manager = Adw.StyleManager.get_default()
+            try:
+                config_store.save_gui_theme_atomic("dark", prefs_path)
+                win = wayland_vinput_candidates.CandidateWindow(
+                    application=None,
+                    config_path=cfg_path,
+                    socket_path=sock_path,
+                    connect_ipc=False,
+                    use_layer_shell=False,
+                )
+                try:
+                    self.assertTrue(win.has_css_class("vinput-candidate-window"))
+                    self.assertTrue(win.has_css_class("vinput-dark"))
+                    self.assertFalse(win.badge_label.get_use_markup())
+                    self.assertFalse(win.preedit_label.get_use_markup())
+                    self.assertFalse(win.page_label.get_use_markup())
+                    for _btn, idx_lbl, txt_lbl in win._candidate_slots:
+                        self.assertFalse(idx_lbl.get_use_markup())
+                        self.assertFalse(txt_lbl.get_use_markup())
+
+                    win.apply_event(
+                        {
+                            "enabled": True,
+                            "active_engine": "zh-pinyin",
+                            "candidate": {
+                                "engine_id": "zh-pinyin",
+                                "preedit": "ni'hao & <ok>",
+                                "candidates": ["你好", "拟<好>&"],
+                                "selected": 1,
+                                "page": 0,
+                                "total_pages": 2,
+                            },
+                        }
+                    )
+                    self.assertTrue(win.get_visible())
+                    self.assertEqual(win.badge_label.get_label(), "ZH")
+                    self.assertEqual(win.preedit_label.get_label(), "ni'hao & <ok>")
+                    self.assertEqual(win.page_label.get_label(), "1 / 2")
+                    self.assertTrue(win._candidate_slots[0][0].get_visible())
+                    self.assertFalse(
+                        win._candidate_slots[0][0].has_css_class("selected")
+                    )
+                    self.assertTrue(win._candidate_slots[1][0].get_visible())
+                    self.assertTrue(
+                        win._candidate_slots[1][0].has_css_class("selected")
+                    )
+                    self.assertEqual(
+                        win._candidate_slots[1][2].get_label(), "拟<好>&"
+                    )
+                    self.assertFalse(win._candidate_slots[2][0].get_visible())
+
+                    self.assertEqual(win._candidate_clicks[1].get_button(), 1)
+                    win._candidate_clicks[1].emit("pressed", 1, 4.0, 4.0)
+                    self.assertTrue(cmd_received.wait(2.0))
+                    self.assertEqual(
+                        received_cmds,
+                        [{"cmd": "select_candidate", "index": 1}],
+                    )
+
+                    cmd_received.clear()
+                    win._candidate_slots[1][0].emit("clicked")
+                    self.assertFalse(cmd_received.wait(0.15))
+                    self.assertEqual(len(received_cmds), 1)
+
+                    burst = [
+                        {
+                            "enabled": True,
+                            "active_engine": "zh-pinyin",
+                            "candidate": {
+                                "engine_id": "zh-pinyin",
+                                "preedit": "n",
+                                "candidates": ["你"],
+                                "selected": 0,
+                                "page": 0,
+                                "total_pages": 1,
+                            },
+                        },
+                        {
+                            "enabled": True,
+                            "active_engine": "zh-pinyin",
+                            "candidate": {
+                                "engine_id": "zh-pinyin",
+                                "preedit": "ni",
+                                "candidates": ["你", "拟"],
+                                "selected": 0,
+                                "page": 0,
+                                "total_pages": 1,
+                            },
+                        },
+                    ]
+                    from gi.repository import GLib
+
+                    with (
+                        mock.patch.object(
+                            win._watcher,
+                            "drain_events",
+                            return_value=(burst, True),
+                        ),
+                        mock.patch.object(
+                            win, "apply_event", wraps=win.apply_event
+                        ) as mock_apply,
+                    ):
+                        self.assertTrue(win._on_ipc_io(0, GLib.IOCondition.IN))
+                        mock_apply.assert_called_once_with(burst[-1])
+                    self.assertEqual(win.preedit_label.get_label(), "ni")
+
+                    win.apply_event({"enabled": True, "active_engine": "vi-telex"})
+                    self.assertFalse(win.get_visible())
+
+                    config_store.save_gui_theme_atomic("light", prefs_path)
+                    win._apply_theme_from_prefs()
+                    self.assertTrue(win.has_css_class("vinput-light"))
+                    self.assertFalse(win.has_css_class("vinput-dark"))
+                finally:
+                    win.destroy()
+
+                fresh_cfg_path = Path(tmp) / "fresh_profile" / "config.toml"
+                self.assertFalse(fresh_cfg_path.parent.exists())
+                fresh_win = wayland_vinput_candidates.CandidateWindow(
+                    application=None,
+                    config_path=fresh_cfg_path,
+                    socket_path=sock_path,
+                    connect_ipc=False,
+                    use_layer_shell=False,
+                )
+                try:
+                    self.assertTrue(fresh_cfg_path.parent.is_dir())
+                    self.assertIsNotNone(fresh_win._prefs_monitor)
+                finally:
+                    fresh_win.destroy()
+
+                sig_target = (
+                    wayland_vinput_candidates.GLibUnix
+                    if wayland_vinput_candidates.GLibUnix is not None
+                    else GLib
+                )
+                sig_attr = (
+                    "signal_add"
+                    if wayland_vinput_candidates.GLibUnix is not None
+                    else "unix_signal_add"
+                )
+                with (
+                    mock.patch.object(
+                        wayland_vinput_candidates,
+                        "layer_shell_is_supported",
+                        return_value=False,
+                    ),
+                    mock.patch.object(sig_target, sig_attr),
+                    mock.patch.object(
+                        wayland_vinput_candidates,
+                        "CandidateApplication",
+                    ) as mock_app_cls,
+                ):
+                    mock_app_cls.return_value.run.return_value = 0
+                    rc = wayland_vinput_candidates.main(["--windowed"])
+                    self.assertEqual(rc, 0)
+                    mock_app_cls.assert_called_once()
+                    self.assertTrue(mock_app_cls.call_args.kwargs["windowed"])
+            finally:
+                style_manager.set_color_scheme(Adw.ColorScheme.DEFAULT)
+                stop_server.set()
+                thread.join(timeout=2.0)
+
+    def test_gui_multi_engine_header_switcher_and_input_languages_toggles(self) -> None:
+        import gi
+
+        gi.require_version("Gtk", "4.0")
+        gi.require_version("Adw", "1")
+        from gi.repository import Adw
+
+        import wayland_vinput_gui
+
+        Adw.init()
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            cfg_path = Path(tmp) / "config.toml"
+            sock_path = Path(tmp) / "multi.sock"
+            received_cmds: list[dict] = []
+            reject_next = {"enabled": False}
+            server_ready = threading.Event()
+            stop_server = threading.Event()
+            state: dict[str, object] = {
+                "enabled": True,
+                "mode": "telex",
+                "profile": "standard-vi",
+                "app_id": "helium",
+                "window_id": 7,
+                "restore_double_tone_undo": False,
+                "browser_safe_strategy": "space-backspace",
+                "toggle_hotkey": "ctrl+shift",
+                "active_engine": "vi-telex",
+                "enabled_engines": ["vi-telex"],
+            }
+
+            def serve() -> None:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv:
+                    srv.bind(str(sock_path))
+                    srv.listen(8)
+                    srv.settimeout(0.1)
+                    server_ready.set()
+                    while not stop_server.is_set():
+                        try:
+                            conn, _ = srv.accept()
+                        except TimeoutError:
+                            continue
+                        with conn:
+                            conn.settimeout(1.0)
+                            conn.sendall((json.dumps(state) + "\n").encode("utf-8"))
+                            buf = bytearray()
+                            try:
+                                cmd = ipc_client._read_json_line(conn, buf)
+                            except OSError:
+                                continue
+                            received_cmds.append(cmd)
+                            if reject_next["enabled"]:
+                                reject_next["enabled"] = False
+                                reply: dict[str, object] = {
+                                    "ok": False,
+                                    "error": "rejected by daemon",
+                                }
+                            elif cmd.get("cmd") == "set_enabled_engines":
+                                engines = list(cmd["engines"])
+                                state["enabled_engines"] = engines
+                                if state["active_engine"] not in engines:
+                                    state["active_engine"] = engines[0]
+                                state["enabled"] = state["active_engine"] is not None
+                                reply = dict(state)
+                            elif cmd.get("cmd") == "set_active_engine":
+                                eng = cmd.get("engine")
+                                state["active_engine"] = eng
+                                state["enabled"] = eng is not None
+                                state["mode"] = (
+                                    "telex"
+                                    if eng in (None, "vi-telex")
+                                    else str(eng)
+                                )
+                                reply = dict(state)
+                            else:
+                                reply = dict(state)
+                            conn.sendall((json.dumps(reply) + "\n").encode("utf-8"))
+
+            thread = threading.Thread(target=serve, daemon=True)
+            thread.start()
+            self.assertTrue(server_ready.wait(2.0))
+            try:
+                with mock.patch.object(
+                    config_store, "find_niri_hotkey_conflict", return_value=None
+                ):
+                    win = wayland_vinput_gui.VinputWindow(
+                        application=None,
+                        config_path=cfg_path,
+                        socket_path=sock_path,
+                        connect_ipc=False,
+                    )
+                    try:
+                        self.assertTrue(win.mode_segmented.get_homogeneous())
+                        self.assertFalse(hasattr(win, "_set_live_enabled"))
+                        win._apply_ipc_event(dict(state))
+                        with (
+                            mock.patch.object(
+                                win,
+                                "_sync_config_controls",
+                                wraps=win._sync_config_controls,
+                            ) as mock_sync_ctrl,
+                            mock.patch.object(
+                                win,
+                                "_update_live_mode_ui",
+                                wraps=win._update_live_mode_ui,
+                            ) as mock_update_mode,
+                        ):
+                            win._apply_ipc_event(
+                                {
+                                    **state,
+                                    "candidate": {
+                                        "engine_id": "zh-pinyin",
+                                        "preedit": "ni",
+                                        "candidates": ["你"],
+                                        "selected": 0,
+                                        "page": 0,
+                                        "total_pages": 1,
+                                    },
+                                }
+                            )
+                            win._apply_ipc_event(
+                                {
+                                    **state,
+                                    "candidate": {
+                                        "engine_id": "zh-pinyin",
+                                        "preedit": "nihao",
+                                        "candidates": ["你好"],
+                                        "selected": 0,
+                                        "page": 0,
+                                        "total_pages": 1,
+                                    },
+                                }
+                            )
+                            mock_sync_ctrl.assert_not_called()
+                            mock_update_mode.assert_not_called()
+
+                            win._live_state = None
+                            win._last_ipc_event = None
+                            win._apply_ipc_event(dict(state))
+                            mock_sync_ctrl.assert_called_once()
+                            mock_update_mode.assert_called_once()
+
+                        self.assertEqual(list(win.mode_seg_buttons.keys()), ["vi-telex"])
+                        self.assertTrue(win.engine_switch_rows["vi-telex"].get_active())
+                        self.assertFalse(
+                            win.engine_switch_rows["vi-telex"].get_sensitive()
+                        )
+                        self.assertFalse(
+                            win.engine_switch_rows["zh-pinyin"].get_active()
+                        )
+                        self.assertTrue(
+                            win.engine_switch_rows["zh-pinyin"].get_sensitive()
+                        )
+                        self.assertEqual(
+                            win.toggle_hotkey_row.get_title(),
+                            "Toggle Vietnamese / English",
+                        )
+
+                        win.engine_switch_rows["zh-pinyin"].set_active(True)
+                        self.assertEqual(
+                            received_cmds[-1],
+                            {
+                                "cmd": "set_enabled_engines",
+                                "engines": ["vi-telex", "zh-pinyin"],
+                                "persist": True,
+                            },
+                        )
+                        self.assertEqual(
+                            list(win.mode_seg_buttons.keys()),
+                            ["vi-telex", "zh-pinyin"],
+                        )
+                        self.assertTrue(
+                            win.engine_switch_rows["vi-telex"].get_sensitive()
+                        )
+                        self.assertTrue(
+                            win.engine_switch_rows["zh-pinyin"].get_sensitive()
+                        )
+                        self.assertEqual(
+                            win.toggle_hotkey_row.get_title(),
+                            "Cycle Input Language",
+                        )
+
+                        win.mode_seg_buttons["zh-pinyin"].emit("clicked")
+                        self.assertEqual(
+                            received_cmds[-1],
+                            {"cmd": "set_active_engine", "engine": "zh-pinyin"},
+                        )
+                        self.assertTrue(
+                            win.mode_seg_buttons["zh-pinyin"].has_css_class("active-vi")
+                        )
+                        self.assertFalse(
+                            win.mode_seg_buttons["vi-telex"].has_css_class("active-vi")
+                        )
+                        self.assertEqual(
+                            win.focus_mode_label.get_label(), "Chinese (Pinyin)"
+                        )
+
+                        win.seg_en_btn.emit("clicked")
+                        self.assertEqual(
+                            received_cmds[-1],
+                            {"cmd": "set_active_engine", "engine": None},
+                        )
+                        self.assertTrue(win.seg_en_btn.has_css_class("active-en"))
+                        self.assertEqual(win.focus_mode_label.get_label(), "English")
+
+                        reject_next["enabled"] = True
+                        win.engine_switch_rows["zh-pinyin"].set_active(False)
+                        self.assertEqual(
+                            win.config.enabled_engines, ["vi-telex", "zh-pinyin"]
+                        )
+                        self.assertTrue(
+                            win.engine_switch_rows["zh-pinyin"].get_active()
+                        )
+
+                        diag_text = wayland_vinput_gui.format_diagnostics_text(
+                            win._last_diagnostics,
+                            win._live_state,
+                            win.config.toggle_hotkey,
+                        )
+                        self.assertIn("Candidate popup:", diag_text)
+                        self.assertIn("engines=vi-telex,zh-pinyin", diag_text)
+                    finally:
+                        win.destroy()
+
+                    offline_win = wayland_vinput_gui.VinputWindow(
+                        application=None,
+                        config_path=cfg_path,
+                        socket_path=Path(tmp) / "missing.sock",
+                        connect_ipc=False,
+                    )
+                    try:
+                        offline_win.engine_switch_rows["zh-pinyin"].set_active(True)
+                        saved_cfg = config_store.load_config(cfg_path)
+                        self.assertEqual(
+                            saved_cfg.enabled_engines, ["vi-telex", "zh-pinyin"]
+                        )
+                        with mock.patch.object(
+                            config_store,
+                            "save_config_atomic",
+                            side_effect=OSError("disk full"),
+                        ):
+                            offline_win.engine_switch_rows["zh-pinyin"].set_active(
+                                False
+                            )
+                            self.assertEqual(
+                                offline_win.config.enabled_engines,
+                                ["vi-telex", "zh-pinyin"],
+                            )
+                            self.assertTrue(
+                                offline_win.engine_switch_rows["zh-pinyin"].get_active()
+                            )
+                    finally:
+                        offline_win.destroy()
+            finally:
+                stop_server.set()
+                thread.join(timeout=2.0)
 
 
 if __name__ == "__main__":
