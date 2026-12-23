@@ -1,8 +1,22 @@
-# wayland-vinput (VINput)
+<div align="center">
+  <img src="packaging/wayland-vinput.svg" alt="VINput icon" width="76" height="76" />
+  <h1>wayland-vinput (VINput)</h1>
+  <p>Standalone, low-latency Vietnamese Telex input method for Wayland (built for Niri), pairing a single-threaded Rust daemon with a lightweight system tray and a clean GTK4/libadwaita settings app.</p>
+  <p><strong><a href="#english">English</a></strong> &nbsp;|&nbsp; <strong><a href="#tiếng-việt">Tiếng Việt</a></strong></p>
+</div>
 
-Standalone, low-latency Vietnamese Telex input method for Wayland (built for Niri), pairing a single-threaded Rust daemon with a lightweight system tray and a clean GTK4/libadwaita settings app.
-
-**[English](#english)** | **[Tiếng Việt](#tiếng-việt)**
+<table width="100%">
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/general-dark.png" alt="VINput Settings General page in Dark Mode" width="100%" /><br />
+      <sub><strong>Dark Mode</strong> · General, Live Hotkey &amp; Typing Behavior</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/general-light.png" alt="VINput Settings General page in Light Mode" width="100%" /><br />
+      <sub><strong>Light Mode</strong> · Automatic Light &amp; Dark theme parity</sub>
+    </td>
+  </tr>
+</table>
 
 ---
 
@@ -17,6 +31,43 @@ Typing Vietnamese on Wayland compositors (especially inside browsers like Chromi
 - **Smart per-window profiles (Niri)**: Automatically remembers `VI` / `EN` per window. Defaults terminals, IDEs, and games to English (`Auto-English`), protects browser address bars (`Browser-Safe`), and keeps chat/document apps in Vietnamese (`Standard VI`).
 - **Customizable Vi-En hotkey**: Switch with modifier-only taps (`Ctrl+Shift`, `Alt+Shift`, `Ctrl+Alt`, `Super+Shift`) or swallowed shortcuts (`Alt+Z`, `Ctrl+Space`, ``Alt+` ``, `F12`). Record any shortcut directly in Settings, with automatic Niri `config.kdl` conflict warnings.
 - **Native desktop companions**: Lightweight Rust system tray (`ksni`, ~7 MB RAM) with left-click toggle and right-click quick settings, plus an on-demand GTK4/libadwaita Settings app following [DESIGN.md](DESIGN.md) (Light and Dark modes).
+
+### Interface Preview
+
+<table width="100%">
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/recording-dark.png" alt="Recording a custom Vi-En toggle shortcut" width="100%" /><br />
+      <sub><strong>Live Shortcut Recorder</strong> · Record modifier taps or key chords with Niri conflict checks</sub>
+    </td>
+    <td width="50%" align="center">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/profiles-dark.png" />
+        <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/profiles-light.png" />
+        <img src="docs/screenshots/profiles-dark.png" alt="App Profiles 3-tab view" width="100%" />
+      </picture><br />
+      <sub><strong>App Profiles</strong> · 3-tab switcher with live Niri window picker</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/macros-dark.png" />
+        <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/macros-light.png" />
+        <img src="docs/screenshots/macros-dark.png" alt="Macros editor with case-mirroring preview" width="100%" />
+      </picture><br />
+      <sub><strong>Macros</strong> · Shorthand expansion with automatic capitalization preview</sub>
+    </td>
+    <td width="50%" align="center">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/sandbox-dark.png" />
+        <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/sandbox-light.png" />
+        <img src="docs/screenshots/sandbox-dark.png" alt="Live Typing Sandbox, Telex trace, and System Health" width="100%" />
+      </picture><br />
+      <sub><strong>Sandbox &amp; Health</strong> · Live test pad, Telex engine trace, and service status</sub>
+    </td>
+  </tr>
+</table>
 
 ---
 
@@ -249,6 +300,43 @@ Gõ tiếng Việt trên Wayland (đặc biệt trên các trình duyệt nhân 
 - **Tự nhận diện ứng dụng theo cửa sổ (Niri)**: Nhớ riêng trạng thái `VI` / `EN` cho từng cửa sổ. Tự động chuyển sang tiếng Anh khi vào terminal, trình code hay game (`Auto-English`), chống nhảy chữ trên thanh địa chỉ trình duyệt (`Browser-Safe`), và bật sẵn tiếng Việt cho các ứng dụng nhắn tin/soạn thảo (`Standard VI`).
 - **Tự do đổi phím tắt chuyển VI-EN**: Hỗ trợ cả kiểu bấm thả phím bổ trợ (`Ctrl+Shift`, `Alt+Shift`, `Ctrl+Alt`, `Super+Shift`) lẫn tổ hợp phím nhấn không làm rò ký tự (`Alt+Z`, `Ctrl+Space`, ``Alt+` ``, `F12`). Có thể ghi phím trực tiếp trong cài đặt kèm cảnh báo nếu bị trùng phím tắt với `config.kdl` của Niri.
 - **Khay hệ thống và giao diện cài đặt gọn gàng**: Icon khay hệ thống viết bằng Rust (`ksni`, ~7 MB RAM) hỗ trợ click chuột trái để đổi nhanh VI/EN và chuột phải mở menu cài đặt nhanh, đi kèm cửa sổ cài đặt GTK4/libadwaita thiết kế sạch theo chuẩn [DESIGN.md](DESIGN.md) (tự đổi Dark / Light mode theo máy).
+
+### Xem nhanh giao diện
+
+<table width="100%">
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/recording-dark.png" alt="Ghi phím tắt chuyển VI-EN trực tiếp" width="100%" /><br />
+      <sub><strong>Ghi phím tắt trực tiếp</strong> · Nhấn ghi tổ hợp mới kèm cảnh báo trùng Niri <code>config.kdl</code></sub>
+    </td>
+    <td width="50%" align="center">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/profiles-dark.png" />
+        <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/profiles-light.png" />
+        <img src="docs/screenshots/profiles-dark.png" alt="Quản lý App Profiles theo 3 nhóm" width="100%" />
+      </picture><br />
+      <sub><strong>App Profiles</strong> · Chia 3 nhóm gọn gàng, chọn nhanh từ cửa sổ Niri đang mở</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/macros-dark.png" />
+        <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/macros-light.png" />
+        <img src="docs/screenshots/macros-dark.png" alt="Quản lý từ gõ tắt Macros" width="100%" />
+      </picture><br />
+      <sub><strong>Gõ tắt (Macros)</strong> · Xem trước tự động giữ chữ hoa và bảng 2 cột rõ ràng</sub>
+    </td>
+    <td width="50%" align="center">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/sandbox-dark.png" />
+        <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/sandbox-light.png" />
+        <img src="docs/screenshots/sandbox-dark.png" alt="Gõ thử Sandbox và tình trạng hệ thống" width="100%" />
+      </picture><br />
+      <sub><strong>Gõ thử &amp; Chẩn đoán</strong> · Ô gõ thử trực tiếp, trace bộ gõ Telex và tình trạng service</sub>
+    </td>
+  </tr>
+</table>
 
 ---
 
