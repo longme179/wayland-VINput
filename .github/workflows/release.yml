@@ -86,7 +86,7 @@ jobs:
           ### Highlights
           - Single self-contained Rust binary (`daemon`, `tray`, native 3-tier Wayland overlay, pure-Rust Iced 0.14 Settings GUI, and built-in `install`/`uninstall`).
           - Zero Python, GTK4, or Libadwaita runtime dependencies (`ldd` links only `libc`, `libm`, `libgcc_s`).
-          - Accurate Vietnamese Telex engine (14,449-syllable dictionary, modern tone placement, free-order `đ`, double-letter English recovery, mixed-token protection, quiet Backspace unlock).
+          - Accurate Vietnamese Telex engine (14,974-syllable dictionary, modern tone placement, full `uwo`/`uwow`/`bwow` `ươ` support, free-order `đ`, zero-loss English double-letter recovery, Vietnamese possessive `'s` protection, editable macro undo, quiet Backspace unlock).
           - Opt-in Simplified Chinese Pinyin (`zh-pinyin`) with lazy dictionary loading and native Pango/Cairo candidate popup.
           - Multi-compositor per-window memory and App Profiles (Niri, Hyprland, Sway, and generic `zwlr_foreign_toplevel_manager_v1`).
 
