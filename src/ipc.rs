@@ -151,6 +151,8 @@ pub enum IpcCommand {
 pub struct IpcWindowInfo {
     pub id: u64,
     pub app_id: String,
+    #[serde(default)]
+    pub title: String,
     pub is_focused: bool,
 }
 

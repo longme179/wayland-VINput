@@ -70,6 +70,13 @@ fn toolbar<'a>(app: &'a VinputApp, p: VinputPalette) -> Element<'a, Message> {
         .style(text_input_style(p, true))
         .width(Length::Fill);
 
+    let merge_btn = flat_button(
+        "Merge Office Defaults",
+        ButtonTone::Secondary,
+        p,
+        Some(Message::MergeOfficeProfiles),
+    );
+
     let picker_btn = flat_button(
         if app.window_picker_open {
             "Close Picker"
@@ -85,8 +92,8 @@ fn toolbar<'a>(app: &'a VinputApp, p: VinputPalette) -> Element<'a, Message> {
         Some(Message::ToggleWindowPicker),
     );
 
-    row![search, picker_btn]
-        .spacing(10)
+    row![search, merge_btn, picker_btn]
+        .spacing(8)
         .align_y(Alignment::Center)
         .into()
 }

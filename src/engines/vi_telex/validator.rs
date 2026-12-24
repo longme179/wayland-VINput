@@ -1,6 +1,6 @@
 use std::sync::OnceLock;
 
-use super::vowel::{BaseVowel, Tone, VowelShape, decompose_vowel};
+use super::vowel::{BaseVowel, Letter, LetterKind, Tone, VowelShape, decompose_vowel};
 
 static SYLLABLES: OnceLock<Vec<&'static str>> = OnceLock::new();
 
@@ -20,7 +20,7 @@ pub fn syllable_count() -> usize {
 }
 
 pub fn is_valid_syllable(word: &str) -> bool {
-    if word.is_empty() || word.len() > 24 {
+    if word.is_empty() || word.len() > 11 {
         return false;
     }
 
@@ -111,6 +111,53 @@ pub fn is_valid_vi_prefix_ignoring_stop_tone(word: &str) -> bool {
     is_valid_vi_prefix_inner(word, true)
 }
 
+pub fn is_valid_vi_prefix_letters(letters: &[Letter], allow_stop_coda_tone: bool) -> bool {
+    if letters.is_empty() {
+        return true;
+    }
+    if letters.len() > 7 {
+        return false;
+    }
+    let mut slots = [Slot {
+        ascii: '\0',
+        is_vowel: false,
+        is_d_stroke: false,
+        base: None,
+        shape: VowelShape::Plain,
+        tone: Tone::None,
+    }; 8];
+    for (idx, letter) in letters.iter().enumerate() {
+        slots[idx] = match letter.kind {
+            LetterKind::DStroke => Slot {
+                ascii: 'd',
+                is_vowel: false,
+                is_d_stroke: true,
+                base: None,
+                shape: VowelShape::Plain,
+                tone: Tone::None,
+            },
+            LetterKind::Vowel { base, shape, tone } => Slot {
+                ascii: base.as_ascii(),
+                is_vowel: true,
+                is_d_stroke: false,
+                base: Some(base),
+                shape,
+                tone,
+            },
+            LetterKind::Consonant(ch) if ch.is_ascii_alphabetic() => Slot {
+                ascii: ch.to_ascii_lowercase(),
+                is_vowel: false,
+                is_d_stroke: false,
+                base: None,
+                shape: VowelShape::Plain,
+                tone: Tone::None,
+            },
+            LetterKind::Consonant(_) => return false,
+        };
+    }
+    validate_slots(&slots[..letters.len()], allow_stop_coda_tone)
+}
+
 fn is_valid_vi_prefix_inner(word: &str, allow_stop_coda_tone: bool) -> bool {
     if word.is_empty() {
         return true;
@@ -137,8 +184,10 @@ fn is_valid_vi_prefix_inner(word: &str, allow_stop_coda_tone: bool) -> bool {
         len += 1;
     }
 
-    let slots = &slots[..len];
+    validate_slots(&slots[..len], allow_stop_coda_tone)
+}
 
+fn validate_slots(slots: &[Slot], allow_stop_coda_tone: bool) -> bool {
     let Some(parts) = split_syllable_parts(slots) else {
         return false;
     };

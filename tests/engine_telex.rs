@@ -1326,17 +1326,21 @@ fn undo_stack_restores_previous_word_for_tone_edit() {
 }
 
 #[test]
-fn undo_stack_evicts_oldest_word_past_depth_five() {
+fn undo_stack_evicts_oldest_word_past_max_depth() {
     let mut engine = TelexEngine::new(MacroTable::new());
-    let (mut screen, _) = simulate_type(&mut engine, "mot hai ba bon nam sau ");
-    assert_eq!(screen, "mot hai ba bon nam sau ");
+    let words = [
+        "mot", "hai", "ba", "bon", "nam", "sau", "bay", "tam", "chin", "muoi", "mot", "hai", "ba",
+    ];
+    let sentence = format!("{} ", words.join(" "));
+    let (mut screen, _) = simulate_type(&mut engine, &sentence);
+    assert_eq!(screen, sentence);
 
-    for expected_word in ["sau", "nam", "bon", "ba", "hai"] {
+    for expected_word in words[1..].iter().rev() {
         assert_eq!(
             simulate_backspace(&mut engine, &mut screen),
             BackspaceOutcome::RestoredPreviousWord
         );
-        assert_eq!(engine.current_text(), expected_word);
+        assert_eq!(engine.current_text(), *expected_word);
         for _ in 0..expected_word.chars().count() {
             simulate_backspace(&mut engine, &mut screen);
         }
@@ -1347,6 +1351,35 @@ fn undo_stack_evicts_oldest_word_past_depth_five() {
         BackspaceOutcome::PassThrough
     );
     assert!(!engine.is_composing());
+}
+
+#[test]
+fn backspace_restores_word_across_punctuation_and_double_space() {
+    for (initial, seps, append, expected) in [
+        ("chao, ", 2usize, "f", "chào"),
+        ("ban. ", 2, "j", "bạn"),
+        ("(chao) ", 2, "f", "(chào"),
+        ("chao  ", 2, "f", "chào"),
+    ] {
+        let mut engine = TelexEngine::new(MacroTable::new());
+        let (mut screen, _) = simulate_type(&mut engine, initial);
+        assert_eq!(screen, initial);
+
+        for idx in 0..seps {
+            let outcome = simulate_backspace(&mut engine, &mut screen);
+            let expected_outcome = if idx + 1 == seps {
+                BackspaceOutcome::RestoredPreviousWord
+            } else {
+                BackspaceOutcome::PassThrough
+            };
+            assert_eq!(outcome, expected_outcome, "initial={initial} step={idx}");
+        }
+        for ch in append.chars() {
+            let diff = engine.feed_char(ch);
+            apply_diff(&mut screen, &diff);
+        }
+        assert_eq!(screen, expected, "initial={initial}");
+    }
 }
 
 #[test]
@@ -1915,7 +1948,7 @@ fn p22_toned_macro_backspace_raw_sync_stop_coda_and_syllables() {
         ("quyuj ", "quỵu "),
         ("was ", "ứa "),
         ("won ", "ươn "),
-        ("wi-fi ", "ưi-fi "),
+        ("wi-fi ", "wi-fi "),
     ];
     for (input, expected) in syllable_cases {
         assert_eq!(type_word(input), expected, "syllable case {input:?}");
@@ -2251,4 +2284,120 @@ fn bench_feed_key() {
         p99 <= 20_000,
         "release p99 latency {p99} ns exceeded 20 us (20_000 ns)"
     );
+}
+
+#[test]
+fn p31_office_bilingual_email_url_formula_camelcase_doubles_and_raw_restore() {
+    let mut macros = MacroTable::new();
+    macros.insert("vn", "Việt Nam");
+    macros.insert("ko", "không");
+
+    for (input, expected) in [
+        ("docs@company.com ", "docs@company.com "),
+        ("contact@fpt.vn ", "contact@fpt.vn "),
+        ("dantri.com.vn ", "dantri.com.vn "),
+        ("xong. vn ", "xong. Việt Nam "),
+        ("@Hungf ", "@Hùng "),
+        ("https://docs.google.com/test/list ", "https://docs.google.com/test/list "),
+        ("https://www.google.com ", "https://www.google.com "),
+        ("www.google.com ", "www.google.com "),
+        ("www.docs.company.vn ", "www.docs.company.vn "),
+        ("(https://docs.google.com) chaoj ", "(https://docs.google.com) chạo "),
+        ("=MAX(A1:A10) ", "=MAX(A1:A10) "),
+        ("=NOW() ", "=NOW() "),
+        ("=OR(A1,B1) ", "=OR(A1,B1) "),
+        ("=ROW(A1) ", "=ROW(A1) "),
+        ("=COS(0) ", "=COS(0) "),
+        ("= cos ", "= có "),
+        ("macOS ", "macOS "),
+        ("eDocs ", "eDocs "),
+        ("iS ", "iS "),
+        ("vCard ", "vCard "),
+        ("VIetej ", "VIệt "),
+        ("VIETEJ NAM ", "VIỆT NAM "),
+        ("passport ", "passport "),
+        ("passcode ", "passcode "),
+        ("offsite ", "offsite "),
+        ("offshore ", "offshore "),
+        ("diffs ", "diffs "),
+        ("errs ", "errs "),
+        ("ARR ", "ARR "),
+        ("wi-fi ", "wi-fi "),
+        ("guwir ", "gửi "),
+        ("nguwir ", "ngửi "),
+    ] {
+        let mut engine = TelexEngine::new(macros.clone());
+        let (screen, _) = simulate_type(&mut engine, input);
+        assert_eq!(screen, expected, "input={input:?}");
+    }
+
+    let mut engine = TelexEngine::new(macros.clone());
+    let (mut screen, _) = simulate_type(&mut engine, "docs");
+    assert_eq!(screen, "dóc");
+    let diff = engine.restore_raw_word().expect("active word should restore");
+    apply_diff(&mut screen, &diff);
+    assert_eq!(screen, "docs");
+    assert!(engine.restore_raw_word().is_none());
+
+    let mut committed_engine = TelexEngine::new(macros);
+    let (mut screen2, _) = simulate_type(&mut committed_engine, "test ");
+    assert_eq!(screen2, "tét ");
+    let diff2 = committed_engine
+        .restore_raw_word()
+        .expect("committed word should restore");
+    apply_diff(&mut screen2, &diff2);
+    assert_eq!(screen2, "test ");
+    assert!(committed_engine.restore_raw_word().is_none());
+}
+
+#[test]
+fn p32_prefixed_macros_and_dynamic_date_time_tokens() {
+    use wayland_vinput::engines::vi_telex::expand_dynamic_tokens_at;
+
+    assert_eq!(
+        expand_dynamic_tokens_at("{date} | {date_iso} | {date_vn} | {time}", 2026, 12, 24, 9, 5),
+        "24/12/2026 | 2026-12-24 | ngày 24 tháng 12 năm 2026 | 09:05"
+    );
+
+    let mut macros = MacroTable::new();
+    macros.insert(";sig", "Trân trọng,\nKim Long");
+    macros.insert("/mail", "long@company.vn");
+    macros.insert("q1", "Quý 1");
+
+    let mut engine = TelexEngine::new(macros.clone());
+    let (screen, _) = simulate_type(&mut engine, ";sig ");
+    assert_eq!(screen, "Trân trọng,\nKim Long ");
+
+    let mut engine2 = TelexEngine::new(macros.clone());
+    let (screen2, _) = simulate_type(&mut engine2, ";unknown ");
+    assert_eq!(screen2, ";unknown ");
+
+    let mut engine3 = TelexEngine::new(macros.clone());
+    let (screen3, _) = simulate_type(&mut engine3, "xong; tieeps ");
+    assert_eq!(screen3, "xong; tiếp ");
+
+    let mut engine4 = TelexEngine::new(macros.clone());
+    let (screen4, _) = simulate_type(&mut engine4, "/mail ");
+    assert_eq!(screen4, "long@company.vn ");
+
+    let mut engine5 = TelexEngine::new(macros.clone());
+    let (screen5, _) = simulate_type(&mut engine5, "q1 ");
+    assert_eq!(screen5, "Quý 1 ");
+
+    let mut engine6 = TelexEngine::new(macros.clone());
+    let (screen6, _) = simulate_type(&mut engine6, "https://docs.google.com ");
+    assert_eq!(screen6, "https://docs.google.com ");
+
+    let mut engine7 = TelexEngine::new(macros.clone());
+    let (screen7, _) = simulate_type(&mut engine7, ";sig ");
+    assert_eq!(screen7, "Trân trọng,\nKim Long ");
+    assert!(engine7.restore_raw_word().is_none());
+
+    let mut engine8 = TelexEngine::new(macros);
+    let _ = engine8.feed_char('=');
+    assert!(wayland_vinput::engines::InputEngine::has_flushable_state(&engine8));
+    let _ = engine8.deactivate();
+    assert!(!wayland_vinput::engines::InputEngine::has_flushable_state(&engine8));
+    let (screen8, _) = simulate_type(&mut engine8, "chaof ");
+    assert_eq!(screen8, "chào ");
 }

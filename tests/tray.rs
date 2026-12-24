@@ -17,10 +17,12 @@ use wayland_vinput::config::BrowserSafeStrategy;
 use wayland_vinput::engines::{CandidateState, ENGINE_VI_TELEX, ENGINE_ZH_PINYIN};
 use wayland_vinput::ipc::{IpcCommand, IpcServer, IpcStateEvent};
 use wayland_vinput::overlay::{
-    MAX_CANDIDATE_CARD_WIDTH, OverlayTheme, PILL_BUFFER_HEIGHT, PILL_BUFFER_WIDTH,
-    PILL_LOGICAL_HEIGHT, PILL_LOGICAL_WIDTH, UnifiedOverlay, compute_near_cursor_margins,
+    FOCUS_MODE_POPUP_DURATION, MAX_CANDIDATE_CARD_WIDTH, MODE_POPUP_DURATION, OverlayTheme,
+    PILL_BUFFER_HEIGHT, PILL_BUFFER_WIDTH, PILL_LOGICAL_HEIGHT, PILL_LOGICAL_WIDTH,
+    UnifiedOverlay, compute_near_cursor_margins, is_lockscreen_or_unfocused_transition,
     is_valid_caret_rect, load_overlay_theme, render_candidate_card,
     render_candidate_card_with_hover, render_pill_argb8888, should_show_mode_popup,
+    should_show_mode_popup_with_options,
 };
 use wayland_vinput::tray::{BadgeKind, TrayState, render_badge_icon, watch_ipc_until_stopped};
 use wayland_vinput::types::AppProfile;
@@ -215,7 +217,7 @@ fn tray_state_metadata_and_menu_structure_reflect_offline_and_online_profiles() 
     assert_eq!(offline_pixmaps[1].width, 64);
 
     let offline_menu = tray.menu();
-    assert_eq!(offline_menu.len(), 10);
+    assert_eq!(offline_menu.len(), 11);
     match &offline_menu[0] {
         MenuItem::Standard(item) => {
             assert_eq!(item.label, "Daemon offline (reconnecting...)");
@@ -241,7 +243,7 @@ fn tray_state_metadata_and_menu_structure_reflect_offline_and_online_profiles() 
                 MenuItem::RadioGroup(RadioGroup { options, .. }) => {
                     assert_eq!(options.len(), 3);
                     assert_eq!(options[0].label, "Standard Vietnamese");
-                    assert_eq!(options[1].label, "Browser-Safe (Omnibox)");
+                    assert_eq!(options[1].label, "Browser-Safe (Web / Office / Chat)");
                     assert_eq!(options[2].label, "Auto-English (Terminal / IDE)");
                     assert!(options.iter().all(|opt| !opt.enabled));
                 }
@@ -258,23 +260,30 @@ fn tray_state_metadata_and_menu_structure_reflect_offline_and_online_profiles() 
         }
         other => panic!("expected strict undo checkmark, got {other:?}"),
     }
-    assert!(matches!(offline_menu[5], MenuItem::Separator));
-    match &offline_menu[6] {
+    match &offline_menu[5] {
+        MenuItem::Checkmark(item) => {
+            assert_eq!(item.label, "Show Mode Popup");
+            assert!(item.enabled);
+        }
+        other => panic!("expected Show Mode Popup checkmark, got {other:?}"),
+    }
+    assert!(matches!(offline_menu[6], MenuItem::Separator));
+    match &offline_menu[7] {
         MenuItem::Standard(item) => {
             assert_eq!(item.label, "Open Settings...");
             assert!(item.enabled);
         }
         other => panic!("expected Open Settings item, got {other:?}"),
     }
-    match &offline_menu[7] {
+    match &offline_menu[8] {
         MenuItem::Standard(item) => {
             assert_eq!(item.label, "Reload Config");
             assert!(!item.enabled);
         }
         other => panic!("expected Reload Config item, got {other:?}"),
     }
-    assert!(matches!(offline_menu[8], MenuItem::Separator));
-    match &offline_menu[9] {
+    assert!(matches!(offline_menu[9], MenuItem::Separator));
+    match &offline_menu[10] {
         MenuItem::Standard(item) => {
             assert_eq!(item.label, "Restart Daemon");
             assert!(item.enabled);
@@ -367,7 +376,7 @@ fn tray_state_metadata_and_menu_structure_reflect_offline_and_online_profiles() 
         assert_eq!(tip.description, expected_tip_desc);
 
         let menu = tray.menu();
-        assert_eq!(menu.len(), 10);
+        assert_eq!(menu.len(), 11);
         match &menu[0] {
             MenuItem::Standard(item) => {
                 assert_eq!(item.label, expected_header);
@@ -410,7 +419,7 @@ fn tray_state_metadata_and_menu_structure_reflect_offline_and_online_profiles() 
             }
             other => panic!("expected strict undo checkmark, got {other:?}"),
         }
-        match &menu[7] {
+        match &menu[8] {
             MenuItem::Standard(item) => {
                 assert_eq!(item.label, "Reload Config");
                 assert!(item.enabled);
@@ -524,7 +533,7 @@ fn tray_actions_send_expected_ipc_commands_over_socket() {
         }
     );
 
-    if let MenuItem::Standard(item) = &menu[7] {
+    if let MenuItem::Standard(item) = &menu[8] {
         (item.activate)(&mut tray);
     }
     assert_eq!(
@@ -727,7 +736,7 @@ fn tray_multi_engine_metadata_badge_and_radio_menu_dispatch() {
     );
 
     let zh_menu = tray.menu();
-    assert_eq!(zh_menu.len(), 10);
+    assert_eq!(zh_menu.len(), 11);
     match &zh_menu[0] {
         MenuItem::Standard(item) => {
             assert_eq!(item.label, "Window: helium (Browser-Safe)  [Ctrl+Shift]");
@@ -919,6 +928,31 @@ fn should_show_mode_popup_filters_startup_window_switches_and_candidates() {
     assert_eq!(
         should_show_mode_popup(Some(&en_global), &vi_global),
         Some(BadgeKind::Vietnamese)
+    );
+
+    assert_eq!(
+        should_show_mode_popup_with_options(Some(&vi_win1), &zh_win1, false, true),
+        None
+    );
+    assert_eq!(
+        should_show_mode_popup_with_options(Some(&vi_win1), &zh_win1, true, false),
+        Some((BadgeKind::Chinese, MODE_POPUP_DURATION))
+    );
+    assert_eq!(
+        should_show_mode_popup_with_options(Some(&vi_win1), &en_win2, true, true),
+        Some((BadgeKind::English, FOCUS_MODE_POPUP_DURATION))
+    );
+
+    let mut lockscreen_state = en_win1.clone();
+    lockscreen_state.window_id = None;
+    lockscreen_state.app_id.clear();
+    assert!(is_lockscreen_or_unfocused_transition(
+        Some(&vi_win1),
+        &lockscreen_state
+    ));
+    assert_eq!(
+        should_show_mode_popup_with_options(Some(&vi_win1), &lockscreen_state, true, true),
+        None
     );
 }
 

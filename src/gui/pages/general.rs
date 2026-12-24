@@ -196,6 +196,7 @@ fn shortcuts_section<'a>(app: &'a VinputApp, p: VinputPalette) -> Element<'a, Me
         );
     }
 
+    let raw_restore_caps = vec!["Alt".to_string(), "Backspace".to_string()];
     let emergency_caps = vec![
         "Ctrl".to_string(),
         "Alt".to_string(),
@@ -203,6 +204,13 @@ fn shortcuts_section<'a>(app: &'a VinputApp, p: VinputPalette) -> Element<'a, Me
         "Esc".to_string(),
     ];
     card_rows = card_rows
+        .push(hairline_h(p))
+        .push(preference_row(
+            "Restore Raw ASCII Word",
+            Some("Revert the current or just-typed word to raw ASCII (e.g. dóc → docs)".to_string()),
+            keycap_row(&raw_restore_caps, p),
+            p,
+        ))
         .push(hairline_h(p))
         .push(preference_row(
             "Emergency Ungrab",
@@ -224,7 +232,7 @@ fn languages_section<'a>(app: &'a VinputApp, p: VinputPalette) -> Element<'a, Me
         (
             ENGINE_VI_TELEX,
             "Vietnamese (Telex)",
-            "14,974-syllable dictionary, modern tone placement, free-order đ",
+            "14,956-syllable dictionary, modern tone placement, free-order đ",
         ),
         (
             ENGINE_ZH_PINYIN,
@@ -288,6 +296,7 @@ fn typing_behavior_section<'a>(app: &'a VinputApp, p: VinputPalette) -> Element<
     let strategy_options = vec![
         StrategyChoice(BrowserSafeStrategy::SpaceBackspace),
         StrategyChoice(BrowserSafeStrategy::ShiftLeft),
+        StrategyChoice(BrowserSafeStrategy::Direct),
     ];
     let strategy_picker = pick_list(
         strategy_options,
@@ -338,7 +347,7 @@ fn appearance_section<'a>(app: &'a VinputApp, p: VinputPalette) -> Element<'a, M
     ];
     let mut seg = Row::new().spacing(2).align_y(Alignment::Center);
     for pref in options {
-        let active = app.theme_pref == pref;
+        let active = app.gui_prefs.theme == pref;
         let tone = if active {
             ButtonTone::SegmentActiveNeutral
         } else {
@@ -355,15 +364,47 @@ fn appearance_section<'a>(app: &'a VinputApp, p: VinputPalette) -> Element<'a, M
         .padding(3)
         .style(segmented_track_style(p, true));
 
-    let card_rows = preference_row(
-        "Theme",
-        Some("Synced automatically with the native Wayland overlay via gui.json".to_string()),
-        track,
-        p,
+    let popup_switch = toggler(app.gui_prefs.show_mode_popup)
+        .size(20)
+        .style(toggler_style(p))
+        .on_toggle(Message::SetShowModePopup);
+
+    let focus_popup_switch = toggler(
+        app.gui_prefs.show_mode_popup && app.gui_prefs.show_mode_popup_on_focus_change,
+    )
+    .size(20)
+    .style(toggler_style(p))
+    .on_toggle_maybe(
+        app.gui_prefs
+            .show_mode_popup
+            .then_some(Message::SetShowModePopupOnFocusChange),
     );
 
+    let card_rows = column![
+        preference_row(
+            "Theme",
+            Some("Synced automatically with the native Wayland overlay via gui.json".to_string()),
+            track,
+            p,
+        ),
+        hairline_h(p),
+        preference_row(
+            "Show Mode Popup",
+            Some("Show floating VI / ZH / EN badge near cursor (turn off while screen sharing)".to_string()),
+            popup_switch,
+            p,
+        ),
+        hairline_h(p),
+        preference_row(
+            "Show Badge on Window Switch",
+            Some("Optional 0.7s badge when switching between windows with different languages (skipped on lockscreen)".to_string()),
+            focus_popup_switch,
+            p,
+        ),
+    ];
+
     column![
-        section_heading("Appearance", p),
+        section_heading("Appearance & Overlay", p),
         inset_card(card_rows, p),
         Space::new().height(8),
     ]

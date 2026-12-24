@@ -669,16 +669,11 @@ impl DeviceManager {
         out: &mut Vec<RawKeyEvent>,
         disconnected_keys: &mut Vec<u16>,
     ) {
-        let Some(path) = self
-            .keyboards
-            .iter()
-            .find_map(|(path, kb)| (kb.as_raw_fd() == fd).then(|| path.clone()))
-        else {
-            return;
-        };
-
-        let mut remove = false;
-        if let Some(kb) = self.keyboards.get_mut(&path) {
+        let mut remove_path: Option<PathBuf> = None;
+        for (path, kb) in &mut self.keyboards {
+            if kb.as_raw_fd() != fd {
+                continue;
+            }
             loop {
                 match kb.device.fetch_events() {
                     Ok(events) => {
@@ -693,36 +688,54 @@ impl DeviceManager {
                     }
                     Err(err) if err.kind() == ErrorKind::WouldBlock => {
                         if dead_hint {
-                            remove = true;
+                            remove_path = Some(path.clone());
                         }
                         break;
                     }
                     Err(err) if is_device_gone(&err) || dead_hint => {
-                        remove = true;
+                        remove_path = Some(path.clone());
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+            break;
+        }
+
+        if let Some(path) = remove_path {
+            self.remove_keyboard(&path, disconnected_keys);
+        }
+    }
+
+    pub fn discard_stale_pointer_events(&mut self) {
+        let mut dead_paths = Vec::new();
+        for (path, dev) in &mut self.pointers {
+            loop {
+                match dev.fetch_events() {
+                    Ok(events) => {
+                        for _ in events {}
+                    }
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+                    Err(err) if is_device_gone(&err) => {
+                        dead_paths.push(path.clone());
                         break;
                     }
                     Err(_) => break,
                 }
             }
         }
-
-        if remove {
-            self.remove_keyboard(&path, disconnected_keys);
+        for path in dead_paths {
+            self.pointers.remove(&path);
         }
     }
 
     pub fn drain_pointer_flushes(&mut self, fd: RawFd, dead_hint: bool) -> usize {
-        let Some(path) = self
-            .pointers
-            .iter()
-            .find_map(|(path, dev)| (dev.as_raw_fd() == fd).then(|| path.clone()))
-        else {
-            return 0;
-        };
-
         let mut flushes = 0usize;
-        let mut remove = false;
-        if let Some(dev) = self.pointers.get_mut(&path) {
+        let mut remove_path: Option<PathBuf> = None;
+        for (path, dev) in &mut self.pointers {
+            if dev.as_raw_fd() != fd {
+                continue;
+            }
             loop {
                 match dev.fetch_events() {
                     Ok(events) => {
@@ -734,20 +747,21 @@ impl DeviceManager {
                     }
                     Err(err) if err.kind() == ErrorKind::WouldBlock => {
                         if dead_hint {
-                            remove = true;
+                            remove_path = Some(path.clone());
                         }
                         break;
                     }
                     Err(err) if is_device_gone(&err) || dead_hint => {
-                        remove = true;
+                        remove_path = Some(path.clone());
                         break;
                     }
                     Err(_) => break,
                 }
             }
+            break;
         }
 
-        if remove {
+        if let Some(path) = remove_path {
             self.pointers.remove(&path);
         }
         flushes

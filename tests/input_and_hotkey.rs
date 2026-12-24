@@ -1142,3 +1142,42 @@ fn lock_led_state_merges_capslock_and_numlock_across_keyboards() {
         }
     );
 }
+
+#[test]
+fn p30_modifier_chord_rollover_and_tap_timeout() {
+    use std::time::{Duration, Instant};
+    use wayland_vinput::hotkey::MODIFIER_CHORD_MAX_TAP;
+
+    let mut tracker = HotkeyTracker::new();
+    let t0 = Instant::now();
+
+    assert_eq!(tracker.on_key_at(KEY_A, 1, t0), HotkeyOutcome::None);
+    assert_eq!(tracker.on_key_at(KEY_LEFTCTRL, 1, t0), HotkeyOutcome::None);
+    assert_eq!(tracker.on_key_at(KEY_A, 0, t0), HotkeyOutcome::None);
+    assert_eq!(tracker.on_key_at(KEY_LEFTSHIFT, 1, t0), HotkeyOutcome::None);
+    assert_eq!(tracker.on_key_at(KEY_LEFTSHIFT, 0, t0), HotkeyOutcome::None);
+    assert_eq!(
+        tracker.on_key_at(KEY_LEFTCTRL, 0, t0 + Duration::from_millis(80)),
+        HotkeyOutcome::ToggleLanguage { swallow: false }
+    );
+
+    let t1 = t0 + Duration::from_secs(1);
+    assert_eq!(tracker.on_key_at(KEY_LEFTCTRL, 1, t1), HotkeyOutcome::None);
+    assert_eq!(tracker.on_key_at(KEY_LEFTSHIFT, 1, t1), HotkeyOutcome::None);
+    assert_eq!(
+        tracker.on_key_at(
+            KEY_LEFTSHIFT,
+            0,
+            t1 + MODIFIER_CHORD_MAX_TAP + Duration::from_millis(50)
+        ),
+        HotkeyOutcome::None
+    );
+    assert_eq!(
+        tracker.on_key_at(
+            KEY_LEFTCTRL,
+            0,
+            t1 + MODIFIER_CHORD_MAX_TAP + Duration::from_millis(60)
+        ),
+        HotkeyOutcome::None
+    );
+}

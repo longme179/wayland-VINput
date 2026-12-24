@@ -13,12 +13,16 @@ use wayland_vinput::gui::diagnostics::{
     format_rss_kb, format_service_summary, simulate_in_process,
 };
 use wayland_vinput::gui::niri_conflict::find_niri_hotkey_conflict;
-use wayland_vinput::gui::prefs::{ThemePreference, load_gui_theme, save_gui_theme_atomic};
+use wayland_vinput::gui::prefs::{
+    GuiPrefs, ThemePreference, load_gui_prefs, load_gui_theme, save_gui_prefs_atomic,
+    save_gui_theme_atomic,
+};
 use wayland_vinput::gui::recorder::{RecorderOutcome, ShortcutRecorder};
 use wayland_vinput::gui::validation::{
-    SETTINGS_APP_ID, app_pattern_error, format_macro_preview, is_strict_telex_undo,
-    macro_trigger_error, remove_app_pattern, remove_macro, restore_double_tone_for_strict_undo,
-    set_macro, toggle_enabled_engine,
+    SETTINGS_APP_ID, app_pattern_error, export_macros_text, format_macro_preview,
+    is_strict_telex_undo, macro_trigger_error, merge_office_starter_macros, parse_import_macros,
+    remove_app_pattern, remove_macro, restore_double_tone_for_strict_undo, set_macro,
+    toggle_enabled_engine,
 };
 use wayland_vinput::hotkey::ToggleHotkey;
 use wayland_vinput::installer::{InstallOptions, UninstallOptions, install_user, uninstall_user};
@@ -50,8 +54,26 @@ fn gui_prefs_round_trip_and_fallback() {
     save_gui_theme_atomic(ThemePreference::Light, Some(&path)).expect("save light");
     assert_eq!(load_gui_theme(Some(&path)), ThemePreference::Light);
 
+    let custom = GuiPrefs {
+        theme: ThemePreference::Dark,
+        show_mode_popup: false,
+        show_mode_popup_on_focus_change: true,
+    };
+    save_gui_prefs_atomic(custom, Some(&path)).expect("save full prefs");
+    assert_eq!(load_gui_prefs(Some(&path)), custom);
+    save_gui_theme_atomic(ThemePreference::Light, Some(&path)).expect("theme preserves popup flags");
+    assert_eq!(
+        load_gui_prefs(Some(&path)),
+        GuiPrefs {
+            theme: ThemePreference::Light,
+            show_mode_popup: false,
+            show_mode_popup_on_focus_change: true,
+        }
+    );
+
     fs::write(&path, "{not valid json").expect("corrupt file");
     assert_eq!(load_gui_theme(Some(&path)), ThemePreference::System);
+    assert_eq!(load_gui_prefs(Some(&path)), GuiPrefs::default());
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -59,15 +81,21 @@ fn gui_prefs_round_trip_and_fallback() {
 #[test]
 fn validation_macros_patterns_and_engines() {
     assert!(macro_trigger_error("").is_some());
-    assert!(macro_trigger_error("ko1").is_some());
+    assert!(macro_trigger_error(";").is_some());
     assert!(macro_trigger_error("việt").is_some());
+    assert!(macro_trigger_error("ko space").is_some());
     assert!(macro_trigger_error("ko").is_none());
+    assert!(macro_trigger_error("q1").is_none());
+    assert!(macro_trigger_error(";sig").is_none());
+    assert!(macro_trigger_error("/date").is_none());
+    assert!(macro_trigger_error(":mail").is_none());
 
     assert_eq!(
         format_macro_preview("ko", "không"),
         "ko → không · Ko → Không · KO → KHÔNG"
     );
     assert_eq!(format_macro_preview("k", "không"), "k → không · K → Không");
+    assert_eq!(format_macro_preview(";sig", "Line 1\nLine 2"), ";sig → Line 1 ↵ Line 2");
 
     let mut cfg = DaemonConfig::default();
     let (k, v) = set_macro(&mut cfg, " VN ", " Việt Nam ").expect("set macro");
@@ -75,6 +103,37 @@ fn validation_macros_patterns_and_engines() {
     assert_eq!(v, "Việt Nam");
     assert!(remove_macro(&mut cfg, "VN"));
     assert!(!remove_macro(&mut cfg, "vn"));
+
+    let added_starter = merge_office_starter_macros(&mut cfg);
+    assert!(added_starter >= 9);
+    assert_eq!(merge_office_starter_macros(&mut cfg), 0);
+
+    let exported = export_macros_text(&cfg);
+    let reparsed = parse_import_macros(&exported);
+    assert_eq!(reparsed.len(), cfg.macros.len());
+
+    let mixed_import = parse_import_macros(
+        "# UniKey + TOML\n[macros]\nđã: bỏ qua dòng UTF-8 không hợp lệ\n—\nko:không\n;sig:Trân trọng,\\nLong\n:mail:user@company.com\n\"/date\" = \"{date}\"\n",
+    );
+    assert_eq!(
+        mixed_import,
+        vec![
+            ("ko".to_string(), "không".to_string()),
+            (";sig".to_string(), "Trân trọng,\nLong".to_string()),
+            (":mail".to_string(), "user@company.com".to_string()),
+            ("/date".to_string(), "{date}".to_string()),
+        ]
+    );
+
+    let mut minimal_cfg = DaemonConfig {
+        browser_safe_apps: vec!["firefox".to_string()],
+        ..DaemonConfig::default()
+    };
+    assert!(minimal_cfg.merge_office_browser_safe_defaults() > 10);
+    assert_eq!(minimal_cfg.merge_office_browser_safe_defaults(), 0);
+    assert_eq!(minimal_cfg.profile_for_app("chrome-abc123-Default"), AppProfile::BrowserSafe);
+    assert_eq!(minimal_cfg.profile_for_app("Slack"), AppProfile::BrowserSafe);
+    assert_eq!(minimal_cfg.profile_for_app("org.mozilla.firefox"), AppProfile::BrowserSafe);
 
     assert!(app_pattern_error("").is_some());
     assert!(app_pattern_error("*").is_some());

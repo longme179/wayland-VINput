@@ -36,11 +36,13 @@ use crate::engines::CandidateState;
 use crate::tray::BadgeKind;
 
 pub use render::{
-    HitRect, MAX_CANDIDATE_CARD_WIDTH, MODE_POPUP_DURATION, OverlayTheme, PILL_BUFFER_HEIGHT,
-    PILL_BUFFER_SCALE, PILL_BUFFER_WIDTH, PILL_LOGICAL_HEIGHT, PILL_LOGICAL_WIDTH,
-    RenderedCandidateCard, compute_near_cursor_margins, is_valid_caret_rect, load_overlay_theme,
-    render_candidate_card, render_candidate_card_with_hover, render_pill_argb8888,
-    should_show_mode_popup,
+    FOCUS_MODE_POPUP_DURATION, HitRect, MAX_CANDIDATE_CARD_WIDTH, MODE_POPUP_DURATION,
+    OverlayPrefs, OverlayTheme, PILL_BUFFER_HEIGHT, PILL_BUFFER_SCALE, PILL_BUFFER_WIDTH,
+    PILL_LOGICAL_HEIGHT, PILL_LOGICAL_WIDTH, RenderedCandidateCard, compute_near_cursor_margins,
+    is_lockscreen_or_unfocused_transition, is_valid_caret_rect, load_overlay_prefs,
+    load_overlay_theme, render_candidate_card, render_candidate_card_with_hover,
+    render_pill_argb8888, save_show_mode_popup_pref, should_show_mode_popup,
+    should_show_mode_popup_with_options,
 };
 
 pub const DEACTIVATE_GRACE: Duration = Duration::from_millis(150);
@@ -400,6 +402,8 @@ struct OverlayState {
     probe: Option<ProbeState>,
     pointer_focus: Option<PointerFocus>,
     theme: OverlayTheme,
+    show_mode_popup: bool,
+    show_mode_popup_on_focus_change: bool,
     scale: i32,
     active_candidate: Option<CandidateState>,
     hovered_candidate: Option<usize>,
@@ -432,6 +436,8 @@ impl Default for OverlayState {
             probe: None,
             pointer_focus: None,
             theme: OverlayTheme::Dark,
+            show_mode_popup: true,
+            show_mode_popup_on_focus_change: false,
             scale: 1,
             active_candidate: None,
             hovered_candidate: None,
@@ -1149,7 +1155,10 @@ impl UnifiedOverlay {
             1
         };
         state.scale = scale;
-        state.theme = load_overlay_theme(None);
+        let prefs = load_overlay_prefs(None);
+        state.theme = prefs.theme;
+        state.show_mode_popup = prefs.show_mode_popup;
+        state.show_mode_popup_on_focus_change = prefs.show_mode_popup_on_focus_change;
 
         if let Some(shm) = state.shm.as_ref() {
             state.pill_buffers = Some(PillBuffers::allocate(shm, scale, &qh)?);
@@ -1205,21 +1214,37 @@ impl UnifiedOverlay {
         self.theme_watcher.as_ref().map(ThemeWatcher::as_fd)
     }
 
-    pub fn handle_theme_events(&mut self) {
+    pub fn overlay_popup_prefs(&self) -> (bool, bool) {
+        (
+            self.state.show_mode_popup,
+            self.state.show_mode_popup_on_focus_change,
+        )
+    }
+
+    pub fn handle_theme_events(&mut self) -> bool {
         let Some(watcher) = self.theme_watcher.as_mut() else {
-            return;
+            return false;
         };
         if !watcher.drain_gui_prefs_changed() {
-            return;
+            return false;
         }
-        let next_theme = load_overlay_theme(Some(&watcher.config_dir));
-        if next_theme != self.state.theme {
-            self.state.theme = next_theme;
+        let next_prefs = load_overlay_prefs(Some(&watcher.config_dir));
+        let popup_changed = next_prefs.show_mode_popup != self.state.show_mode_popup
+            || next_prefs.show_mode_popup_on_focus_change
+                != self.state.show_mode_popup_on_focus_change;
+        self.state.show_mode_popup = next_prefs.show_mode_popup;
+        self.state.show_mode_popup_on_focus_change = next_prefs.show_mode_popup_on_focus_change;
+        if !self.state.show_mode_popup {
+            self.hide_mode_pill();
+        }
+        if next_prefs.theme != self.state.theme {
+            self.state.theme = next_prefs.theme;
             let qh = self.event_queue.handle();
             if self.state.rerender_active_candidate_in_place(&qh) {
                 let _ = self.conn.flush();
             }
         }
+        popup_changed
     }
 
     pub(crate) fn prepare_read(&mut self) -> Option<ReadEventsGuard> {
@@ -1370,13 +1395,17 @@ impl UnifiedOverlay {
     }
 
     pub fn show_mode_pill(&mut self, kind: BadgeKind, now: Instant) {
+        self.show_mode_pill_for(kind, MODE_POPUP_DURATION, now);
+    }
+
+    pub fn show_mode_pill_for(&mut self, kind: BadgeKind, duration: Duration, now: Instant) {
         if kind == BadgeKind::Offline {
             self.hide_mode_pill();
             return;
         }
 
         self.clear_candidate_tracking();
-        self.state.hide_at = Some(now + MODE_POPUP_DURATION);
+        self.state.hide_at = Some(now + duration);
         self.state.deactivate_grace_until = None;
         let qh = self.event_queue.handle();
 

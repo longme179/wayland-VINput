@@ -105,6 +105,7 @@ impl UnicodeVkBackend for UnicodeVirtualKeyboard {
 pub struct DeliveryCore<V, U> {
     vi_vk: V,
     vi_keymap_synced: bool,
+    has_unflushed_wayland_op: bool,
     unicode_vk: Option<U>,
 }
 
@@ -113,6 +114,7 @@ impl<V: StaticVkBackend, U: UnicodeVkBackend> DeliveryCore<V, U> {
         Self {
             vi_vk,
             vi_keymap_synced: false,
+            has_unflushed_wayland_op: false,
             unicode_vk: None,
         }
     }
@@ -179,13 +181,14 @@ impl<V: StaticVkBackend, U: UnicodeVkBackend> DeliveryCore<V, U> {
     pub fn emit_unicode_commit(
         &mut self,
         text: &str,
-        phys: PhysicalModState,
+        _phys: PhysicalModState,
     ) -> Result<(), InjectorError> {
         if text.is_empty() {
             return Ok(());
         }
-        if self.vi_keymap_synced {
+        if self.vi_keymap_synced || self.has_unflushed_wayland_op {
             self.vi_vk.roundtrip()?;
+            self.has_unflushed_wayland_op = false;
         }
         if self.unicode_vk.is_none() {
             self.unicode_vk = Some(U::connect()?);
@@ -195,9 +198,6 @@ impl<V: StaticVkBackend, U: UnicodeVkBackend> DeliveryCore<V, U> {
             unicode_vk.emit_text(text)?;
             unicode_vk.roundtrip()?;
         }
-        self.vi_vk.sync_keymap(phys)?;
-        self.vi_vk.roundtrip()?;
-        self.vi_keymap_synced = true;
         Ok(())
     }
 
@@ -209,16 +209,15 @@ impl<V: StaticVkBackend, U: UnicodeVkBackend> DeliveryCore<V, U> {
         mut emit_uinput: impl FnMut(u16, i32) -> io::Result<()>,
     ) -> io::Result<DispatchSummary> {
         let mut summary = DispatchSummary::default();
-        let mut had_wayland_op = false;
 
         for op in ops.drain(..) {
             match op {
                 OutputOp::UinputKey { code, value } => {
-                    if had_wayland_op {
+                    if self.has_unflushed_wayland_op {
                         self.vi_vk
                             .roundtrip()
                             .map_err(|err| io::Error::other(err.to_string()))?;
-                        had_wayland_op = false;
+                        self.has_unflushed_wayland_op = false;
                     }
                     emit_uinput(code, value)?;
                     self.on_uinput_key();
@@ -237,7 +236,7 @@ impl<V: StaticVkBackend, U: UnicodeVkBackend> DeliveryCore<V, U> {
                 ) {
                     Ok(()) => {
                         summary.vk_diffs += 1;
-                        had_wayland_op = true;
+                        self.has_unflushed_wayland_op = true;
                     }
                     Err(InjectorError::UnsupportedChar(ch)) => {
                         summary.unsupported_char = Some(ch);
@@ -250,14 +249,14 @@ impl<V: StaticVkBackend, U: UnicodeVkBackend> DeliveryCore<V, U> {
                     self.emit_vk_key_tap(evdev_code, shift, phys)
                         .map_err(|err| io::Error::other(err.to_string()))?;
                     summary.vk_taps += 1;
-                    had_wayland_op = true;
+                    self.has_unflushed_wayland_op = true;
                 }
                 OutputOp::UnicodeCommit(text) => {
                     if !text.is_empty() {
                         self.emit_unicode_commit(&text, phys)
                             .map_err(|err| io::Error::other(err.to_string()))?;
                         summary.unicode_commits += 1;
-                        had_wayland_op = false;
+                        self.has_unflushed_wayland_op = false;
                     }
                 }
             }

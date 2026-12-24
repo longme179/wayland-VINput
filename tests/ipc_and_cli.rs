@@ -170,6 +170,7 @@ fn snapshot_on_connect_broadcast_and_broken_pipe_isolation() {
     ctx.apply_event(NiriEvent::WindowOpenedOrChanged(NiriWindow {
         id: WindowId(12),
         app_id: "helium".to_string(),
+        title: String::new(),
         is_focused: true,
     }));
     let state1 = IpcStateEvent::from_context(&ctx);
@@ -217,6 +218,7 @@ fn snapshot_on_connect_broadcast_and_broken_pipe_isolation() {
     ctx.apply_event(NiriEvent::WindowOpenedOrChanged(NiriWindow {
         id: WindowId(99),
         app_id: "kitty".to_string(),
+        title: String::new(),
         is_focused: true,
     }));
     let state3 = IpcStateEvent::from_context(&ctx);
@@ -498,6 +500,7 @@ fn client_helpers_and_cli_binary_end_to_end() {
         ctx.apply_event(NiriEvent::WindowOpenedOrChanged(NiriWindow {
             id: WindowId(7),
             app_id: "helium".to_string(),
+            title: String::new(),
             is_focused: true,
         }));
         let mut last_state = IpcStateEvent::from_context(&ctx);
@@ -780,6 +783,7 @@ fn ipc_set_app_profile_and_restore_double_tone_undo_persist_broadcast_and_rollba
         ctx.apply_event(NiriEvent::WindowOpenedOrChanged(NiriWindow {
             id: WindowId(42),
             app_id: "helium".to_string(),
+            title: String::new(),
             is_focused: true,
         }));
 
@@ -1043,6 +1047,7 @@ fn ipc_set_app_profile_and_restore_double_tone_undo_persist_broadcast_and_rollba
     ctx.apply_event(NiriEvent::WindowOpenedOrChanged(NiriWindow {
         id: WindowId(8),
         app_id: "helium".to_string(),
+        title: String::new(),
         is_focused: true,
     }));
     let mut router = InputRouter::with_options(ctx.config().macro_table(), false);
@@ -2064,6 +2069,7 @@ fn ipc_state_event_overview_open_roundtrip_and_backward_compatibility() {
     ctx.apply_event(NiriEvent::WindowOpenedOrChanged(NiriWindow {
         id: WindowId(7),
         app_id: "helium".to_string(),
+        title: String::new(),
         is_focused: true,
     }));
     assert!(!ctx.is_overview_open());
@@ -2106,6 +2112,7 @@ fn p23_hotkey_capture_bypass_solo_mod_cancel_uinput_sync_and_disconnect_release(
     ctx.apply_event(NiriEvent::WindowOpenedOrChanged(NiriWindow {
         id: WindowId(1),
         app_id: "helium".to_string(),
+        title: String::new(),
         is_focused: true,
     }));
     let mut hotkeys = HotkeyTracker::with_toggle(ctx.toggle_hotkey());

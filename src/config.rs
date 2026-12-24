@@ -48,6 +48,30 @@ const DEFAULT_BROWSER_SAFE_APPS: &[&str] = &[
     "zen",
     "librewolf",
     "microsoft-edge",
+    "org.mozilla.firefox",
+    "app.zen_browser.zen",
+    "com.google.Chrome",
+    "com.brave.Browser",
+    "org.chromium.Chromium",
+    "com.microsoft.Edge",
+    "com.vivaldi.Vivaldi",
+    "chrome-*",
+    "msedge-*",
+    "brave-*",
+    "Slack",
+    "com.slack.Slack",
+    "teams-for-linux",
+    "discord",
+    "vesktop",
+    "obsidian",
+    "md.obsidian.Obsidian",
+    "thunderbird",
+    "org.mozilla.Thunderbird",
+    "onlyoffice-desktopeditors",
+    "Zalo",
+    "notion-app",
+    "Signal",
+    "Element",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -56,6 +80,7 @@ pub enum BrowserSafeStrategy {
     #[default]
     SpaceBackspace,
     ShiftLeft,
+    Direct,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -146,6 +171,23 @@ impl DaemonConfig {
             AppProfile::StandardVi => self.standard_vi_apps.push(trimmed.to_string()),
         }
         true
+    }
+
+    pub fn merge_office_browser_safe_defaults(&mut self) -> usize {
+        let mut added = 0usize;
+        for &default_app in DEFAULT_BROWSER_SAFE_APPS {
+            let exists = self
+                .auto_en_apps
+                .iter()
+                .chain(self.browser_safe_apps.iter())
+                .chain(self.standard_vi_apps.iter())
+                .any(|existing| equals_ignore_case(existing, default_app));
+            if !exists {
+                self.browser_safe_apps.push(default_app.to_string());
+                added += 1;
+            }
+        }
+        added
     }
 }
 

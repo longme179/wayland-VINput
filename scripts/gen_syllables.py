@@ -188,6 +188,9 @@ EXCLUDED_SYLLABLES = {
     "dến", "tến", "thoé", "hoé", "vể", "mể", "mảo", "hảm", "tón",
     "nỏm", "rếu", "soả", "soà", "soẻ", "tãi", "tẻm", "thỏn", "toẻ", "tỏn",
     "ửa", "ữa", "ưởm", "ưởn", "ưởng", "ây",
+    "ưi", "ứi", "ừi", "ửi", "ữi", "ựi",
+    "ưm", "ứm", "ừm", "ửm", "ữm", "ựm",
+    "ưn", "ứn", "ừn", "ửn", "ữn", "ựn",
 }
 
 
@@ -332,7 +335,7 @@ FORBIDDEN_COLLISIONS = [
     "dóe", "doé", "nư", "să", "ră", "cáe", "báe", "úe", "ué", "uẻ", "ưin",
     "gô", "sê", "sêm", "sý", "pát", "pót", "pải", "pể", "pổ",
     "kêp", "lôp", "rôt", "bôt", "mêt", "dêp", "cảt", "sỏt", "tẽt",
-    "tươ", "sươ", "đươ", "sưởn", "tuo", "tie", "vie", "hoàa", "ây",
+    "tươ", "sươ", "đươ", "sưởn", "tuo", "tie", "vie", "hoàa", "ây", "ưi",
 ]
 
 

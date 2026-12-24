@@ -755,6 +755,7 @@ pub fn handle_ipc_command(
                     .map(|win| IpcWindowInfo {
                         id: win.id.0,
                         app_id: win.app_id,
+                        title: win.title,
                         is_focused: win.is_focused,
                     })
                     .collect(),
@@ -862,7 +863,7 @@ pub fn process_daemon_key_event(
                 emergency_exit: false,
                 toggled: false,
                 engine_changed: false,
-                sync_candidates: router.uses_candidates(active_engine),
+                sync_candidates: ev.value != 0 && router.uses_candidates(active_engine),
             }
         }
     }
@@ -1023,6 +1024,7 @@ pub fn run_daemon(
     let mut ready_kbs: Vec<(RawFd, bool)> = Vec::new();
     let mut ready_ptrs: Vec<(RawFd, bool)> = Vec::new();
     let mut ready_ipc_clients: Vec<(RawFd, bool)> = Vec::new();
+    let mut watching_pointers = false;
     let mut key_buf: Vec<RawKeyEvent> = Vec::new();
     let mut disconnected_keys: Vec<u16> = Vec::new();
     let mut ops_buf: Vec<OutputOp> = Vec::new();
@@ -1097,9 +1099,20 @@ pub fn run_daemon(
         let compositor_ready;
         let compositor_dead;
 
+        let should_watch_pointers =
+            router.has_flushable_state(context.active_engine()) || hotkeys.is_arming();
+        if should_watch_pointers && !watching_pointers {
+            devices.discard_stale_pointer_events();
+        }
+        watching_pointers = should_watch_pointers;
+
         {
             let kb_fds: Vec<BorrowedFd<'_>> = devices.keyboard_fds().collect();
-            let ptr_fds: Vec<BorrowedFd<'_>> = devices.pointer_fds().collect();
+            let ptr_fds: Vec<BorrowedFd<'_>> = if watching_pointers {
+                devices.pointer_fds().collect()
+            } else {
+                Vec::new()
+            };
             let ipc_client_fds: Vec<BorrowedFd<'_>> = ipc_server.client_fds().collect();
             let has_compositor = compositor_ipc.is_some();
             let kb_start = if has_compositor { 4 } else { 3 };

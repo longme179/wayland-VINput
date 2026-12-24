@@ -134,99 +134,62 @@ impl Tone {
         }
     }
 
-    const fn from_index(idx: usize) -> Self {
-        match idx {
-            1 => Self::Sac,
-            2 => Self::Huyen,
-            3 => Self::Hoi,
-            4 => Self::Nga,
-            5 => Self::Nang,
-            _ => Self::None,
-        }
-    }
-
     pub const fn is_allowed_on_stop_coda(self) -> bool {
         !matches!(self, Self::Huyen | Self::Hoi | Self::Nga)
     }
 }
 
 struct VowelRow {
-    base: BaseVowel,
-    shape: VowelShape,
     lower: [char; 6],
     upper: [char; 6],
 }
 
 const VOWEL_TABLE: [VowelRow; 12] = [
     VowelRow {
-        base: BaseVowel::A,
-        shape: VowelShape::Plain,
         lower: ['a', 'á', 'à', 'ả', 'ã', 'ạ'],
         upper: ['A', 'Á', 'À', 'Ả', 'Ã', 'Ạ'],
     },
     VowelRow {
-        base: BaseVowel::A,
-        shape: VowelShape::Breve,
         lower: ['ă', 'ắ', 'ằ', 'ẳ', 'ẵ', 'ặ'],
         upper: ['Ă', 'Ắ', 'Ằ', 'Ẳ', 'Ẵ', 'Ặ'],
     },
     VowelRow {
-        base: BaseVowel::A,
-        shape: VowelShape::Circumflex,
         lower: ['â', 'ấ', 'ầ', 'ẩ', 'ẫ', 'ậ'],
         upper: ['Â', 'Ấ', 'Ầ', 'Ẩ', 'Ẫ', 'Ậ'],
     },
     VowelRow {
-        base: BaseVowel::E,
-        shape: VowelShape::Plain,
         lower: ['e', 'é', 'è', 'ẻ', 'ẽ', 'ẹ'],
         upper: ['E', 'É', 'È', 'Ẻ', 'Ẽ', 'Ẹ'],
     },
     VowelRow {
-        base: BaseVowel::E,
-        shape: VowelShape::Circumflex,
         lower: ['ê', 'ế', 'ề', 'ể', 'ễ', 'ệ'],
         upper: ['Ê', 'Ế', 'Ề', 'Ể', 'Ễ', 'Ệ'],
     },
     VowelRow {
-        base: BaseVowel::I,
-        shape: VowelShape::Plain,
         lower: ['i', 'í', 'ì', 'ỉ', 'ĩ', 'ị'],
         upper: ['I', 'Í', 'Ì', 'Ỉ', 'Ĩ', 'Ị'],
     },
     VowelRow {
-        base: BaseVowel::O,
-        shape: VowelShape::Plain,
         lower: ['o', 'ó', 'ò', 'ỏ', 'õ', 'ọ'],
         upper: ['O', 'Ó', 'Ò', 'Ỏ', 'Õ', 'Ọ'],
     },
     VowelRow {
-        base: BaseVowel::O,
-        shape: VowelShape::Circumflex,
         lower: ['ô', 'ố', 'ồ', 'ổ', 'ỗ', 'ộ'],
         upper: ['Ô', 'Ố', 'Ồ', 'Ổ', 'Ỗ', 'Ộ'],
     },
     VowelRow {
-        base: BaseVowel::O,
-        shape: VowelShape::Horn,
         lower: ['ơ', 'ớ', 'ờ', 'ở', 'ỡ', 'ợ'],
         upper: ['Ơ', 'Ớ', 'Ờ', 'Ở', 'Ỡ', 'Ợ'],
     },
     VowelRow {
-        base: BaseVowel::U,
-        shape: VowelShape::Plain,
         lower: ['u', 'ú', 'ù', 'ủ', 'ũ', 'ụ'],
         upper: ['U', 'Ú', 'Ù', 'Ủ', 'Ũ', 'Ụ'],
     },
     VowelRow {
-        base: BaseVowel::U,
-        shape: VowelShape::Horn,
         lower: ['ư', 'ứ', 'ừ', 'ử', 'ữ', 'ự'],
         upper: ['Ư', 'Ứ', 'Ừ', 'Ử', 'Ữ', 'Ự'],
     },
     VowelRow {
-        base: BaseVowel::Y,
-        shape: VowelShape::Plain,
         lower: ['y', 'ý', 'ỳ', 'ỷ', 'ỹ', 'ỵ'],
         upper: ['Y', 'Ý', 'Ỳ', 'Ỷ', 'Ỹ', 'Ỵ'],
     },
@@ -258,18 +221,176 @@ pub const fn compose_vowel(
     Some(if upper { row.upper[col] } else { row.lower[col] })
 }
 
-pub fn decompose_vowel(ch: char) -> Option<(BaseVowel, VowelShape, Tone, bool)> {
-    for row in &VOWEL_TABLE {
-        for col in 0..6 {
-            if row.lower[col] == ch {
-                return Some((row.base, row.shape, Tone::from_index(col), false));
-            }
-            if row.upper[col] == ch {
-                return Some((row.base, row.shape, Tone::from_index(col), true));
-            }
-        }
+pub const fn decompose_vowel(ch: char) -> Option<(BaseVowel, VowelShape, Tone, bool)> {
+    use BaseVowel::*;
+    use Tone::*;
+    use VowelShape::*;
+
+    if ch.is_ascii() {
+        return match ch {
+            'a' => Some((A, Plain, None, false)),
+            'A' => Some((A, Plain, None, true)),
+            'e' => Some((E, Plain, None, false)),
+            'E' => Some((E, Plain, None, true)),
+            'i' => Some((I, Plain, None, false)),
+            'I' => Some((I, Plain, None, true)),
+            'o' => Some((O, Plain, None, false)),
+            'O' => Some((O, Plain, None, true)),
+            'u' => Some((U, Plain, None, false)),
+            'U' => Some((U, Plain, None, true)),
+            'y' => Some((Y, Plain, None, false)),
+            'Y' => Some((Y, Plain, None, true)),
+            _ => Option::None,
+        };
     }
-    None
+
+    match ch {
+        'á' => Some((A, Plain, Sac, false)),
+        'à' => Some((A, Plain, Huyen, false)),
+        'ả' => Some((A, Plain, Hoi, false)),
+        'ã' => Some((A, Plain, Nga, false)),
+        'ạ' => Some((A, Plain, Nang, false)),
+        'Á' => Some((A, Plain, Sac, true)),
+        'À' => Some((A, Plain, Huyen, true)),
+        'Ả' => Some((A, Plain, Hoi, true)),
+        'Ã' => Some((A, Plain, Nga, true)),
+        'Ạ' => Some((A, Plain, Nang, true)),
+
+        'ă' => Some((A, Breve, None, false)),
+        'ắ' => Some((A, Breve, Sac, false)),
+        'ằ' => Some((A, Breve, Huyen, false)),
+        'ẳ' => Some((A, Breve, Hoi, false)),
+        'ẵ' => Some((A, Breve, Nga, false)),
+        'ặ' => Some((A, Breve, Nang, false)),
+        'Ă' => Some((A, Breve, None, true)),
+        'Ắ' => Some((A, Breve, Sac, true)),
+        'Ằ' => Some((A, Breve, Huyen, true)),
+        'Ẳ' => Some((A, Breve, Hoi, true)),
+        'Ẵ' => Some((A, Breve, Nga, true)),
+        'Ặ' => Some((A, Breve, Nang, true)),
+
+        'â' => Some((A, Circumflex, None, false)),
+        'ấ' => Some((A, Circumflex, Sac, false)),
+        'ầ' => Some((A, Circumflex, Huyen, false)),
+        'ẩ' => Some((A, Circumflex, Hoi, false)),
+        'ẫ' => Some((A, Circumflex, Nga, false)),
+        'ậ' => Some((A, Circumflex, Nang, false)),
+        'Â' => Some((A, Circumflex, None, true)),
+        'Ấ' => Some((A, Circumflex, Sac, true)),
+        'Ầ' => Some((A, Circumflex, Huyen, true)),
+        'Ẩ' => Some((A, Circumflex, Hoi, true)),
+        'Ẫ' => Some((A, Circumflex, Nga, true)),
+        'Ậ' => Some((A, Circumflex, Nang, true)),
+
+        'é' => Some((E, Plain, Sac, false)),
+        'è' => Some((E, Plain, Huyen, false)),
+        'ẻ' => Some((E, Plain, Hoi, false)),
+        'ẽ' => Some((E, Plain, Nga, false)),
+        'ẹ' => Some((E, Plain, Nang, false)),
+        'É' => Some((E, Plain, Sac, true)),
+        'È' => Some((E, Plain, Huyen, true)),
+        'Ẻ' => Some((E, Plain, Hoi, true)),
+        'Ẽ' => Some((E, Plain, Nga, true)),
+        'Ẹ' => Some((E, Plain, Nang, true)),
+
+        'ê' => Some((E, Circumflex, None, false)),
+        'ế' => Some((E, Circumflex, Sac, false)),
+        'ề' => Some((E, Circumflex, Huyen, false)),
+        'ể' => Some((E, Circumflex, Hoi, false)),
+        'ễ' => Some((E, Circumflex, Nga, false)),
+        'ệ' => Some((E, Circumflex, Nang, false)),
+        'Ê' => Some((E, Circumflex, None, true)),
+        'Ế' => Some((E, Circumflex, Sac, true)),
+        'Ề' => Some((E, Circumflex, Huyen, true)),
+        'Ể' => Some((E, Circumflex, Hoi, true)),
+        'Ễ' => Some((E, Circumflex, Nga, true)),
+        'Ệ' => Some((E, Circumflex, Nang, true)),
+
+        'í' => Some((I, Plain, Sac, false)),
+        'ì' => Some((I, Plain, Huyen, false)),
+        'ỉ' => Some((I, Plain, Hoi, false)),
+        'ĩ' => Some((I, Plain, Nga, false)),
+        'ị' => Some((I, Plain, Nang, false)),
+        'Í' => Some((I, Plain, Sac, true)),
+        'Ì' => Some((I, Plain, Huyen, true)),
+        'Ỉ' => Some((I, Plain, Hoi, true)),
+        'Ĩ' => Some((I, Plain, Nga, true)),
+        'Ị' => Some((I, Plain, Nang, true)),
+
+        'ó' => Some((O, Plain, Sac, false)),
+        'ò' => Some((O, Plain, Huyen, false)),
+        'ỏ' => Some((O, Plain, Hoi, false)),
+        'õ' => Some((O, Plain, Nga, false)),
+        'ọ' => Some((O, Plain, Nang, false)),
+        'Ó' => Some((O, Plain, Sac, true)),
+        'Ò' => Some((O, Plain, Huyen, true)),
+        'Ỏ' => Some((O, Plain, Hoi, true)),
+        'Õ' => Some((O, Plain, Nga, true)),
+        'Ọ' => Some((O, Plain, Nang, true)),
+
+        'ô' => Some((O, Circumflex, None, false)),
+        'ố' => Some((O, Circumflex, Sac, false)),
+        'ồ' => Some((O, Circumflex, Huyen, false)),
+        'ổ' => Some((O, Circumflex, Hoi, false)),
+        'ỗ' => Some((O, Circumflex, Nga, false)),
+        'ộ' => Some((O, Circumflex, Nang, false)),
+        'Ô' => Some((O, Circumflex, None, true)),
+        'Ố' => Some((O, Circumflex, Sac, true)),
+        'Ồ' => Some((O, Circumflex, Huyen, true)),
+        'Ổ' => Some((O, Circumflex, Hoi, true)),
+        'Ỗ' => Some((O, Circumflex, Nga, true)),
+        'Ộ' => Some((O, Circumflex, Nang, true)),
+
+        'ơ' => Some((O, Horn, None, false)),
+        'ớ' => Some((O, Horn, Sac, false)),
+        'ờ' => Some((O, Horn, Huyen, false)),
+        'ở' => Some((O, Horn, Hoi, false)),
+        'ỡ' => Some((O, Horn, Nga, false)),
+        'ợ' => Some((O, Horn, Nang, false)),
+        'Ơ' => Some((O, Horn, None, true)),
+        'Ớ' => Some((O, Horn, Sac, true)),
+        'Ờ' => Some((O, Horn, Huyen, true)),
+        'Ở' => Some((O, Horn, Hoi, true)),
+        'Ỡ' => Some((O, Horn, Nga, true)),
+        'Ợ' => Some((O, Horn, Nang, true)),
+
+        'ú' => Some((U, Plain, Sac, false)),
+        'ù' => Some((U, Plain, Huyen, false)),
+        'ủ' => Some((U, Plain, Hoi, false)),
+        'ũ' => Some((U, Plain, Nga, false)),
+        'ụ' => Some((U, Plain, Nang, false)),
+        'Ú' => Some((U, Plain, Sac, true)),
+        'Ù' => Some((U, Plain, Huyen, true)),
+        'Ủ' => Some((U, Plain, Hoi, true)),
+        'Ũ' => Some((U, Plain, Nga, true)),
+        'Ụ' => Some((U, Plain, Nang, true)),
+
+        'ư' => Some((U, Horn, None, false)),
+        'ứ' => Some((U, Horn, Sac, false)),
+        'ừ' => Some((U, Horn, Huyen, false)),
+        'ử' => Some((U, Horn, Hoi, false)),
+        'ữ' => Some((U, Horn, Nga, false)),
+        'ự' => Some((U, Horn, Nang, false)),
+        'Ư' => Some((U, Horn, None, true)),
+        'Ứ' => Some((U, Horn, Sac, true)),
+        'Ừ' => Some((U, Horn, Huyen, true)),
+        'Ử' => Some((U, Horn, Hoi, true)),
+        'Ữ' => Some((U, Horn, Nga, true)),
+        'Ự' => Some((U, Horn, Nang, true)),
+
+        'ý' => Some((Y, Plain, Sac, false)),
+        'ỳ' => Some((Y, Plain, Huyen, false)),
+        'ỷ' => Some((Y, Plain, Hoi, false)),
+        'ỹ' => Some((Y, Plain, Nga, false)),
+        'ỵ' => Some((Y, Plain, Nang, false)),
+        'Ý' => Some((Y, Plain, Sac, true)),
+        'Ỳ' => Some((Y, Plain, Huyen, true)),
+        'Ỷ' => Some((Y, Plain, Hoi, true)),
+        'Ỹ' => Some((Y, Plain, Nga, true)),
+        'Ỵ' => Some((Y, Plain, Nang, true)),
+
+        _ => Option::None,
+    }
 }
 
 pub const fn telex_tone_key(lower: char) -> Option<Tone> {

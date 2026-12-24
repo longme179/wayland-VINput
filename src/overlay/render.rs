@@ -1,10 +1,14 @@
 use std::env;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde::Deserialize;
+
+static PREFS_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 use crate::engines::{CandidateState, ENGINE_ZH_PINYIN, EngineRegistry};
 use crate::ipc::IpcStateEvent;
@@ -15,6 +19,7 @@ use crate::tray::{
 };
 
 pub const MODE_POPUP_DURATION: Duration = Duration::from_millis(1100);
+pub const FOCUS_MODE_POPUP_DURATION: Duration = Duration::from_millis(700);
 pub const PILL_LOGICAL_WIDTH: i32 = 50;
 pub const PILL_LOGICAL_HEIGHT: i32 = 30;
 pub const PILL_BUFFER_SCALE: i32 = 2;
@@ -92,9 +97,24 @@ pub struct RenderedCandidateCard {
     pub hit_rects: Vec<HitRect>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OverlayPrefs {
+    pub theme: OverlayTheme,
+    pub show_mode_popup: bool,
+    pub show_mode_popup_on_focus_change: bool,
+}
+
 #[derive(Deserialize)]
 struct GuiPrefsFile {
     theme: Option<String>,
+    #[serde(default = "default_true")]
+    show_mode_popup: bool,
+    #[serde(default)]
+    show_mode_popup_on_focus_change: bool,
 }
 
 pub fn default_config_dir() -> Option<PathBuf> {
@@ -167,21 +187,80 @@ fn detect_system_theme() -> OverlayTheme {
     OverlayTheme::Dark
 }
 
-pub fn load_overlay_theme(config_dir: Option<&Path>) -> OverlayTheme {
+pub fn load_overlay_prefs(config_dir: Option<&Path>) -> OverlayPrefs {
     let resolved_dir = config_dir.map(Path::to_path_buf).or_else(default_config_dir);
     if let Some(dir) = resolved_dir
         && let Ok(raw) = fs::read_to_string(dir.join("gui.json"))
         && let Ok(parsed) = serde_json::from_str::<GuiPrefsFile>(&raw)
-        && let Some(theme) = parsed.theme.as_deref()
     {
-        match theme.trim().to_ascii_lowercase().as_str() {
-            "light" => return OverlayTheme::Light,
-            "dark" => return OverlayTheme::Dark,
-            "system" => return detect_system_theme(),
-            _ => {}
-        }
+        let theme = match parsed
+            .theme
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("light") => OverlayTheme::Light,
+            Some("dark") => OverlayTheme::Dark,
+            _ => detect_system_theme(),
+        };
+        return OverlayPrefs {
+            theme,
+            show_mode_popup: parsed.show_mode_popup,
+            show_mode_popup_on_focus_change: parsed.show_mode_popup_on_focus_change,
+        };
     }
-    detect_system_theme()
+    OverlayPrefs {
+        theme: detect_system_theme(),
+        show_mode_popup: true,
+        show_mode_popup_on_focus_change: false,
+    }
+}
+
+pub fn load_overlay_theme(config_dir: Option<&Path>) -> OverlayTheme {
+    load_overlay_prefs(config_dir).theme
+}
+
+pub fn save_show_mode_popup_pref(enabled: bool, config_dir: Option<&Path>) -> io::Result<()> {
+    let dir = config_dir
+        .map(Path::to_path_buf)
+        .or_else(default_config_dir)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing config directory"))?;
+    fs::create_dir_all(&dir)?;
+    let target = dir.join("gui.json");
+    let mut obj = fs::read_to_string(&target)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&raw).ok())
+        .unwrap_or_default();
+    obj.entry("theme".to_string())
+        .or_insert_with(|| serde_json::Value::String("system".to_string()));
+    obj.insert("show_mode_popup".to_string(), serde_json::Value::Bool(enabled));
+    obj.entry("show_mode_popup_on_focus_change".to_string())
+        .or_insert(serde_json::Value::Bool(false));
+
+    let mut text = serde_json::to_string_pretty(&serde_json::Value::Object(obj))
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    text.push('\n');
+
+    let seq = PREFS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = dir.join(format!(".gui.json.{}.{}.tmp", std::process::id(), seq));
+    let write_res = (|| -> io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp_path, &target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
 }
 
 pub fn is_valid_caret_rect(_x: i32, _y: i32, width: i32, height: i32) -> bool {
@@ -212,25 +291,48 @@ pub fn compute_near_cursor_margins(
     (left, top)
 }
 
-pub fn should_show_mode_popup(
+pub fn is_lockscreen_or_unfocused_transition(
     prev: Option<&IpcStateEvent>,
     next: &IpcStateEvent,
-) -> Option<BadgeKind> {
+) -> bool {
+    next.overview_open
+        || (next.window_id.is_none()
+            && next.app_id.is_empty()
+            && prev.is_some_and(|p| p.window_id.is_some()))
+}
+
+pub fn should_show_mode_popup_with_options(
+    prev: Option<&IpcStateEvent>,
+    next: &IpcStateEvent,
+    show_mode_popup: bool,
+    show_on_focus_change: bool,
+) -> Option<(BadgeKind, Duration)> {
+    if !show_mode_popup || next.candidate.is_some() || next.overview_open {
+        return None;
+    }
     let prev = prev?;
-    if next.candidate.is_some()
-        || prev.window_id != next.window_id
-        || prev.overview_open
-        || next.overview_open
-    {
+    if prev.overview_open {
         return None;
     }
     let prev_badge = badge_kind_for_state(prev);
     let next_badge = badge_kind_for_state(next);
-    if prev_badge != next_badge {
-        Some(next_badge)
-    } else {
-        None
+    if prev_badge == next_badge {
+        return None;
     }
+    if prev.window_id == next.window_id {
+        return Some((next_badge, MODE_POPUP_DURATION));
+    }
+    if show_on_focus_change && next.window_id.is_some() && !next.app_id.is_empty() {
+        return Some((next_badge, FOCUS_MODE_POPUP_DURATION));
+    }
+    None
+}
+
+pub fn should_show_mode_popup(
+    prev: Option<&IpcStateEvent>,
+    next: &IpcStateEvent,
+) -> Option<BadgeKind> {
+    should_show_mode_popup_with_options(prev, next, true, false).map(|(badge, _)| badge)
 }
 
 pub fn render_pill_argb8888(kind: BadgeKind, width: i32, height: i32) -> Vec<u8> {

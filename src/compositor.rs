@@ -140,6 +140,8 @@ struct RawHyprClient {
     class: String,
     #[serde(default, rename = "initialClass", alias = "initial_class")]
     initial_class: String,
+    #[serde(default)]
+    title: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -169,6 +171,7 @@ pub fn parse_hyprland_clients_json(
         windows.push(NiriWindow {
             id,
             app_id,
+            title: client.title,
             is_focused: focused_id == Some(id),
         });
     }
@@ -191,10 +194,12 @@ pub fn parse_hyprland_event_line(line: &str) -> Option<NiriEvent> {
             let addr = parts.next()?;
             let _workspace = parts.next()?;
             let class = parts.next()?;
+            let title = parts.next().unwrap_or("");
             let id = parse_hex_window_id(addr)?;
             Some(NiriEvent::WindowOpenedOrChanged(NiriWindow {
                 id,
                 app_id: class.to_string(),
+                title: title.to_string(),
                 is_focused: false,
             }))
         }
@@ -368,6 +373,11 @@ fn extract_sway_window(node: &Value) -> Option<NiriWindow> {
     if app_id.is_empty() && !has_pid {
         return None;
     }
+    let title = node
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
     let is_focused = node
         .get("focused")
         .and_then(Value::as_bool)
@@ -375,6 +385,7 @@ fn extract_sway_window(node: &Value) -> Option<NiriWindow> {
     Some(NiriWindow {
         id: WindowId(id),
         app_id: app_id.to_string(),
+        title,
         is_focused,
     })
 }
@@ -540,6 +551,7 @@ impl AsFd for SwayIpc {
 struct WlrToplevelEntry {
     id: WindowId,
     app_id: String,
+    title: String,
     is_focused: bool,
 }
 
@@ -606,6 +618,7 @@ impl Dispatch<ZwlrForeignToplevelManagerV1, ()> for WlrToplevelState {
                 WlrToplevelEntry {
                     id,
                     app_id: String::new(),
+                    title: String::new(),
                     is_focused: false,
                 },
             );
@@ -628,6 +641,11 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for WlrToplevelState {
     ) {
         let key = handle.id().protocol_id();
         match event {
+            zwlr_foreign_toplevel_handle_v1::Event::Title { title } => {
+                if let Some(entry) = state.entries.get_mut(&key) {
+                    entry.title = title;
+                }
+            }
             zwlr_foreign_toplevel_handle_v1::Event::AppId { app_id } => {
                 if let Some(entry) = state.entries.get_mut(&key) {
                     entry.app_id = app_id;
@@ -649,6 +667,7 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for WlrToplevelState {
                         .push(NiriEvent::WindowOpenedOrChanged(NiriWindow {
                             id: entry.id,
                             app_id: entry.app_id.clone(),
+                            title: entry.title.clone(),
                             is_focused: entry.is_focused,
                         }));
                 }
@@ -693,6 +712,7 @@ impl WlrToplevelIpc {
             .map(|entry| NiriWindow {
                 id: entry.id,
                 app_id: entry.app_id.clone(),
+                title: entry.title.clone(),
                 is_focused: entry.is_focused,
             })
             .collect();

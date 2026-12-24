@@ -44,9 +44,35 @@ impl ThemePreference {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GuiPrefs {
+    pub theme: ThemePreference,
+    pub show_mode_popup: bool,
+    pub show_mode_popup_on_focus_change: bool,
+}
+
+impl Default for GuiPrefs {
+    fn default() -> Self {
+        Self {
+            theme: ThemePreference::System,
+            show_mode_popup: true,
+            show_mode_popup_on_focus_change: false,
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct GuiPrefsFile {
+    #[serde(default)]
     theme: String,
+    #[serde(default = "default_true")]
+    show_mode_popup: bool,
+    #[serde(default)]
+    show_mode_popup_on_focus_change: bool,
 }
 
 pub fn gui_prefs_path_for_config(config_path: Option<&Path>) -> PathBuf {
@@ -59,20 +85,24 @@ pub fn gui_prefs_path_for_config(config_path: Option<&Path>) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("gui.json"))
 }
 
-pub fn load_gui_theme(path: Option<&Path>) -> ThemePreference {
+pub fn load_gui_prefs(path: Option<&Path>) -> GuiPrefs {
     let target = path
         .map(Path::to_path_buf)
         .unwrap_or_else(|| gui_prefs_path_for_config(None));
     let Ok(raw) = fs::read_to_string(&target) else {
-        return ThemePreference::System;
+        return GuiPrefs::default();
     };
     let Ok(parsed) = serde_json::from_str::<GuiPrefsFile>(&raw) else {
-        return ThemePreference::System;
+        return GuiPrefs::default();
     };
-    ThemePreference::from_str_lossy(&parsed.theme)
+    GuiPrefs {
+        theme: ThemePreference::from_str_lossy(&parsed.theme),
+        show_mode_popup: parsed.show_mode_popup,
+        show_mode_popup_on_focus_change: parsed.show_mode_popup_on_focus_change,
+    }
 }
 
-pub fn save_gui_theme_atomic(pref: ThemePreference, path: Option<&Path>) -> io::Result<PathBuf> {
+pub fn save_gui_prefs_atomic(prefs: GuiPrefs, path: Option<&Path>) -> io::Result<PathBuf> {
     let target = path
         .map(Path::to_path_buf)
         .unwrap_or_else(|| gui_prefs_path_for_config(None));
@@ -80,7 +110,9 @@ pub fn save_gui_theme_atomic(pref: ThemePreference, path: Option<&Path>) -> io::
         fs::create_dir_all(parent)?;
     }
     let payload = GuiPrefsFile {
-        theme: pref.as_str().to_string(),
+        theme: prefs.theme.as_str().to_string(),
+        show_mode_popup: prefs.show_mode_popup,
+        show_mode_popup_on_focus_change: prefs.show_mode_popup_on_focus_change,
     };
     let mut text = serde_json::to_string_pretty(&payload)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
@@ -114,4 +146,14 @@ pub fn save_gui_theme_atomic(pref: ThemePreference, path: Option<&Path>) -> io::
     }
 
     Ok(target)
+}
+
+pub fn load_gui_theme(path: Option<&Path>) -> ThemePreference {
+    load_gui_prefs(path).theme
+}
+
+pub fn save_gui_theme_atomic(pref: ThemePreference, path: Option<&Path>) -> io::Result<PathBuf> {
+    let mut prefs = load_gui_prefs(path);
+    prefs.theme = pref;
+    save_gui_prefs_atomic(prefs, path)
 }

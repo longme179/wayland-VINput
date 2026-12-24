@@ -1,6 +1,6 @@
 use std::fmt;
 use std::io;
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::process;
 use std::time::{Duration, Instant};
 
@@ -323,7 +323,7 @@ pub struct VirtualKeyboard {
     event_queue: EventQueue<AppState>,
     state: AppState,
     vk: ZwpVirtualKeyboardV1,
-    keymap_variants: [String; 2],
+    keymap_memfds: [(OwnedFd, u32); 2],
     keymap_slot: usize,
     start_time: Instant,
     mods: VkModifierState,
@@ -356,16 +356,15 @@ impl VirtualKeyboard {
         let vk = vk_manager.create_virtual_keyboard(&seat, &qh, ());
 
         let pid = process::id();
-        let keymap_variants = [
-            build_xkb_keymap_with_group_name(&format!("US-Vietnamese-{pid}-0")),
-            build_xkb_keymap_with_group_name(&format!("US-Vietnamese-{pid}-1")),
-        ];
+        let keymap_0 = build_xkb_keymap_with_group_name(&format!("US-Vietnamese-{pid}-0"));
+        let keymap_1 = build_xkb_keymap_with_group_name(&format!("US-Vietnamese-{pid}-1"));
+        let memfd_0 = write_keymap_memfd(&keymap_0).map_err(InjectorError::KeymapMemfd)?;
+        let memfd_1 = write_keymap_memfd(&keymap_1).map_err(InjectorError::KeymapMemfd)?;
+        let keymap_memfds = [memfd_0, memfd_1];
 
         let mut mods = VkModifierState::new();
         let upload_start = Instant::now();
-        let (fd, size) =
-            write_keymap_memfd(&keymap_variants[0]).map_err(InjectorError::KeymapMemfd)?;
-        vk.keymap(KEYMAP_FORMAT_XKB_V1, fd.as_fd(), size);
+        vk.keymap(KEYMAP_FORMAT_XKB_V1, keymap_memfds[0].0.as_fd(), keymap_memfds[0].1);
         mods.set_after_keymap(initial_mods, |op| {
             if let VkModOp::Modifiers { depressed, locked } = op {
                 vk.modifiers(depressed, 0, locked, 0);
@@ -382,7 +381,7 @@ impl VirtualKeyboard {
                 event_queue,
                 state,
                 vk,
-                keymap_variants,
+                keymap_memfds,
                 keymap_slot: 0,
                 start_time: Instant::now(),
                 mods,
@@ -398,8 +397,7 @@ impl VirtualKeyboard {
             apply_vk_mod_op(vk, start_time, op);
         });
         self.keymap_slot ^= 1;
-        let (fd, size) = write_keymap_memfd(&self.keymap_variants[self.keymap_slot])
-            .map_err(InjectorError::KeymapMemfd)?;
+        let (ref fd, size) = self.keymap_memfds[self.keymap_slot];
         self.vk.keymap(KEYMAP_FORMAT_XKB_V1, fd.as_fd(), size);
         let vk = &self.vk;
         self.mods.set_after_keymap(phys, |op| {
@@ -458,8 +456,8 @@ impl VirtualKeyboard {
         strategy: BrowserSafeStrategy,
         phys: PhysicalModState,
     ) -> Result<(), InjectorError> {
-        if backspaces == 0 {
-            return self.emit_diff_with_mods(0, text, phys);
+        if backspaces == 0 || strategy == BrowserSafeStrategy::Direct {
+            return self.emit_diff_with_mods(backspaces, text, phys);
         }
 
         let specs: Vec<_> = text
@@ -468,6 +466,7 @@ impl VirtualKeyboard {
             .collect::<Result<_, _>>()?;
 
         match strategy {
+            BrowserSafeStrategy::Direct => unreachable!(),
             BrowserSafeStrategy::SpaceBackspace => {
                 self.reset_synthetic_modifiers();
                 self.tap_key(EVDEV_SPACE);

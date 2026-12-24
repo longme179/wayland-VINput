@@ -12,6 +12,7 @@ use crate::injector::keymap::{
 use crate::input::KeyBitset;
 use crate::types::{AppProfile, InputMode, ModifierMask};
 
+const EVDEV_S: u16 = 31;
 const EVDEV_RIGHTSHIFT: u16 = 54;
 const EVDEV_KPASTERISK: u16 = 55;
 pub const EVDEV_NUMLOCK: u16 = 69;
@@ -134,6 +135,41 @@ fn evdev_to_engine_key(
         EVDEV_PAGEUP => Some(EngineKey::PageUp),
         EVDEV_PAGEDOWN => Some(EngineKey::PageDown),
         _ => evdev_to_ascii_with_num_lock(code, shift, caps_lock, num_lock).map(EngineKey::Char),
+    }
+}
+
+fn emit_static_vk_passthrough(key: EngineKey, shift: bool, out: &mut Vec<OutputOp>) -> bool {
+    match key {
+        EngineKey::Enter { shift: false } => {
+            out.push(OutputOp::VkKeyTap {
+                evdev_code: EVDEV_ENTER,
+                shift: false,
+            });
+            true
+        }
+        EngineKey::Tab { shift: false } => {
+            out.push(OutputOp::VkKeyTap {
+                evdev_code: EVDEV_TAB,
+                shift: false,
+            });
+            true
+        }
+        EngineKey::Space if !shift => {
+            out.push(OutputOp::VkKeyTap {
+                evdev_code: EVDEV_SPACE,
+                shift: false,
+            });
+            true
+        }
+        EngineKey::Char(ch) if lookup_char(ch).is_some() => {
+            out.push(OutputOp::VkDiff {
+                backspaces: 0,
+                text: ch.to_string(),
+                browser_safe: false,
+            });
+            true
+        }
+        _ => false,
     }
 }
 
@@ -405,6 +441,12 @@ impl InputRouter {
             .is_some_and(InputEngine::is_composing)
     }
 
+    pub fn has_flushable_state(&self, engine_id: Option<&str>) -> bool {
+        engine_id
+            .and_then(|id| self.registry.get(id))
+            .is_some_and(InputEngine::has_flushable_state)
+    }
+
     pub fn candidate_state(&self, engine_id: Option<&str>) -> Option<CandidateState> {
         engine_id
             .and_then(|id| self.registry.get(id))
@@ -497,7 +539,29 @@ impl InputRouter {
                 return;
             }
             if value == 1 {
-                self.registry.flush_all();
+                if mods == ModifierMask::ALT
+                    && code == EVDEV_BACKSPACE
+                    && let Some(engine_id) = active_engine
+                    && let Some(engine) = self.registry.get_mut(engine_id)
+                    && engine.descriptor().delivery == DeliveryKind::StaticXkb
+                    && let Some(action) = engine.restore_raw_word()
+                {
+                    self.swallowed_keys.set(code);
+                    push_engine_action(action, profile == AppProfile::BrowserSafe, out);
+                    return;
+                }
+                let is_commit_shortcut = mods == ModifierMask::CTRL
+                    && matches!(code, EVDEV_ENTER | EVDEV_KPENTER | EVDEV_S);
+                if is_commit_shortcut
+                    && let Some(engine_id) = active_engine
+                    && let Some(engine) = self.registry.get_mut(engine_id)
+                    && engine.descriptor().delivery == DeliveryKind::StaticXkb
+                {
+                    let action = engine.deactivate();
+                    push_engine_action(action, profile == AppProfile::BrowserSafe, out);
+                } else {
+                    self.registry.flush_all();
+                }
             }
             self.emit_uinput(code, value, out);
             return;
@@ -653,7 +717,9 @@ impl InputRouter {
         let action = engine.handle_key(key);
 
         if matches!(action, EngineAction::PassThrough) {
-            if value == 2 && self.swallowed_keys.contains(code) {
+            if delivery == DeliveryKind::StaticXkb && emit_static_vk_passthrough(key, shift, out) {
+                self.swallowed_keys.set(code);
+            } else if value == 2 && self.swallowed_keys.contains(code) {
                 if delivery == DeliveryKind::StaticXkb {
                     repeat_swallowed_passthrough(key, out);
                 }

@@ -19,6 +19,7 @@ const MAX_LINE_BUFFER_BYTES: usize = 1024 * 1024;
 pub struct NiriWindow {
     pub id: WindowId,
     pub app_id: String,
+    pub title: String,
     pub is_focused: bool,
 }
 
@@ -44,6 +45,8 @@ struct RawNiriWindow {
     #[serde(default)]
     app_id: Option<String>,
     #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
     is_focused: bool,
 }
 
@@ -52,6 +55,7 @@ impl From<RawNiriWindow> for NiriWindow {
         Self {
             id: WindowId(raw.id),
             app_id: raw.app_id.unwrap_or_default(),
+            title: raw.title.unwrap_or_default(),
             is_focused: raw.is_focused,
         }
     }
@@ -128,6 +132,7 @@ pub fn parse_niri_line(line: &str) -> Option<NiriEvent> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct WindowState {
     app_id: String,
+    title: String,
     profile: AppProfile,
     active_engine: Option<String>,
 }
@@ -205,6 +210,7 @@ impl WindowContext {
                         win.id,
                         WindowState {
                             app_id: win.app_id,
+                            title: win.title,
                             profile,
                             active_engine,
                         },
@@ -233,10 +239,20 @@ impl WindowContext {
                     self.focused = None;
                     self.unfocused_engine = None;
                 }
+                let title = if win.title.is_empty() {
+                    self.windows
+                        .get(&win.id)
+                        .filter(|existing| existing.app_id == win.app_id)
+                        .map(|existing| existing.title.clone())
+                        .unwrap_or_default()
+                } else {
+                    win.title
+                };
                 self.windows.insert(
                     win.id,
                     WindowState {
                         app_id: win.app_id,
+                        title,
                         profile,
                         active_engine,
                     },
@@ -348,6 +364,7 @@ impl WindowContext {
             .map(|(&id, state)| NiriWindow {
                 id,
                 app_id: state.app_id.clone(),
+                title: state.title.clone(),
                 is_focused: self.focused == Some(id),
             })
             .collect();

@@ -430,11 +430,13 @@ fn daemon_config_and_window_context_set_app_profile_updates_lists_and_open_windo
         NiriWindow {
             id: WindowId(1),
             app_id: "helium".to_string(),
+            title: String::new(),
             is_focused: true,
         },
         NiriWindow {
             id: WindowId(2),
             app_id: "kitty".to_string(),
+            title: String::new(),
             is_focused: false,
         },
     ]));
@@ -500,11 +502,13 @@ fn niri_ipc_json_parser_handles_real_26_04_payloads() {
             NiriWindow {
                 id: WindowId(3),
                 app_id: "helium".to_string(),
+                title: "Helium".to_string(),
                 is_focused: false,
             },
             NiriWindow {
                 id: WindowId(4),
                 app_id: String::new(),
+                title: "Scratch".to_string(),
                 is_focused: true,
             },
         ]))
@@ -516,6 +520,7 @@ fn niri_ipc_json_parser_handles_real_26_04_payloads() {
         Some(NiriEvent::WindowOpenedOrChanged(NiriWindow {
             id: WindowId(9),
             app_id: "antigravity-app".to_string(),
+            title: "Editor".to_string(),
             is_focused: true,
         }))
     );
@@ -598,6 +603,7 @@ fn niri_ipc_socket_reassembles_partial_chunks_and_detects_eof() {
             NiriEvent::WindowsChanged(vec![NiriWindow {
                 id: WindowId(1),
                 app_id: "helium".to_string(),
+                title: String::new(),
                 is_focused: true,
             }]),
             NiriEvent::WindowFocusChanged(Some(WindowId(1))),
@@ -617,16 +623,19 @@ fn window_context_tracks_per_window_modes_profiles_overview_and_reload() {
         NiriWindow {
             id: WindowId(1),
             app_id: "kitty".to_string(),
+            title: String::new(),
             is_focused: true,
         },
         NiriWindow {
             id: WindowId(2),
             app_id: "helium".to_string(),
+            title: String::new(),
             is_focused: false,
         },
         NiriWindow {
             id: WindowId(3),
             app_id: "org.telegram.desktop".to_string(),
+            title: String::new(),
             is_focused: false,
         },
     ]));
@@ -675,16 +684,19 @@ fn window_context_tracks_per_window_modes_profiles_overview_and_reload() {
         NiriWindow {
             id: WindowId(1),
             app_id: "kitty".to_string(),
+            title: String::new(),
             is_focused: true,
         },
         NiriWindow {
             id: WindowId(2),
             app_id: "helium".to_string(),
+            title: String::new(),
             is_focused: false,
         },
         NiriWindow {
             id: WindowId(3),
             app_id: "org.telegram.desktop".to_string(),
+            title: String::new(),
             is_focused: false,
         },
     ]));
@@ -720,6 +732,7 @@ fn window_context_tracks_per_window_modes_profiles_overview_and_reload() {
     ctx.apply_event(NiriEvent::WindowOpenedOrChanged(NiriWindow {
         id: WindowId(2),
         app_id: "helium".to_string(),
+        title: String::new(),
         is_focused: true,
     }));
     assert_eq!(ctx.active_mode(), InputMode::Vietnamese);
@@ -2119,11 +2132,13 @@ fn p23_context_overview_ignores_cycle_and_layer_shell_defaults_to_english() {
         NiriWindow {
             id: WindowId(1),
             app_id: "helium".to_string(),
+            title: String::new(),
             is_focused: true,
         },
         NiriWindow {
             id: WindowId(2),
             app_id: "kitty".to_string(),
+            title: String::new(),
             is_focused: false,
         },
     ]));
@@ -3023,15 +3038,22 @@ fn p23_vk_modifier_restore_and_delivery_core_keymap_sync() {
 
     core.emit_unicode_commit("你好", caps_and_shift)
         .expect("unicode commit");
-    assert!(core.is_vi_keymap_synced());
+    assert!(!core.is_vi_keymap_synced());
     assert_eq!(
         core.unicode_vk().expect("lazy unicode vk").log,
         vec!["u_connect", "u_emit:你好", "u_rt"]
     );
-    assert_eq!(
-        core.vi_vk().log[5..],
-        vec!["vi_rt", "sync:1:2", "vi_rt"]
-    );
+    assert_eq!(core.vi_vk().log[5..], vec!["vi_rt"]);
+
+    core.emit_vk_diff(
+        0,
+        "c",
+        false,
+        BrowserSafeStrategy::Direct,
+        PhysicalModState::default(),
+    )
+    .expect("lazy re-sync after unicode commit");
+    assert!(core.is_vi_keymap_synced());
 
     core.on_focus_changed();
     assert!(!core.is_vi_keymap_synced());
@@ -3044,21 +3066,19 @@ fn p23_vk_modifier_restore_and_delivery_core_keymap_sync() {
 
     let mut barrier_core: DeliveryCore<MockStaticVk, MockUnicodeVk> =
         DeliveryCore::new(MockStaticVk::default());
-    let mut batch = vec![
-        OutputOp::VkDiff {
-            backspaces: 1,
-            text: "se".to_string(),
-            browser_safe: false,
-        },
-        OutputOp::UinputKey {
-            code: EVDEV_LEFTCTRL,
-            value: 0,
-        },
-    ];
+    let mut batch1 = vec![OutputOp::VkDiff {
+        backspaces: 1,
+        text: "se".to_string(),
+        browser_safe: false,
+    }];
+    let mut batch2 = vec![OutputOp::UinputKey {
+        code: EVDEV_LEFTCTRL,
+        value: 0,
+    }];
     let mut uinput_log = Vec::new();
-    let summary = barrier_core
+    let s1 = barrier_core
         .dispatch_ops(
-            &mut batch,
+            &mut batch1,
             BrowserSafeStrategy::SpaceBackspace,
             caps_only,
             |code, value| {
@@ -3066,9 +3086,20 @@ fn p23_vk_modifier_restore_and_delivery_core_keymap_sync() {
                 Ok(())
             },
         )
-        .expect("dispatch_ops barrier");
-    assert_eq!(summary.vk_diffs, 1);
-    assert_eq!(summary.uinput_events, 1);
+        .expect("dispatch batch1");
+    let s2 = barrier_core
+        .dispatch_ops(
+            &mut batch2,
+            BrowserSafeStrategy::SpaceBackspace,
+            caps_only,
+            |code, value| {
+                uinput_log.push((code, value));
+                Ok(())
+            },
+        )
+        .expect("dispatch batch2");
+    assert_eq!(s1.vk_diffs, 1);
+    assert_eq!(s2.uinput_events, 1);
     assert_eq!(uinput_log, vec![(EVDEV_LEFTCTRL, 0)]);
     assert!(!barrier_core.is_vi_keymap_synced());
     assert_eq!(
@@ -3107,6 +3138,7 @@ fn p26_multi_compositor_parsers_and_window_list() {
         Some(NiriEvent::WindowOpenedOrChanged(NiriWindow {
             id: WindowId(0x30),
             app_id: "org.telegram.desktop".to_string(),
+            title: "Telegram".to_string(),
             is_focused: false,
         }))
     );
@@ -3155,6 +3187,7 @@ fn p26_multi_compositor_parsers_and_window_list() {
         Some(NiriEvent::WindowOpenedOrChanged(NiriWindow {
             id: WindowId(12),
             app_id: "firefox".to_string(),
+            title: String::new(),
             is_focused: true,
         }))
     );
@@ -3297,5 +3330,108 @@ fn p29_router_escape_nav_restores_invalid_vi_and_shift_backspace_preserves_shift
     assert!(
         out.iter().any(|op| matches!(op, OutputOp::VkKeyTap { evdev_code, shift: true } if *evdev_code == EVDEV_BACKSPACE)),
         "Shift+Backspace while composing must preserve shift=true: {out:?}"
+    );
+
+    out.clear();
+    let mut punct_router = InputRouter::new(MacroTable::new());
+    let (ops_punct, punct_screen) = type_ascii_with_router(
+        &mut punct_router,
+        "chaof, banj. ",
+        InputMode::Vietnamese,
+        AppProfile::StandardVi,
+    );
+    assert_eq!(punct_screen, "chào, bạn. ");
+    assert!(
+        !ops_punct.iter().any(|op| matches!(op, OutputOp::UinputKey { .. })),
+        "comma+space and period+space must stay on VK without uinput keymap churn: {ops_punct:?}"
+    );
+
+    out.clear();
+    for ch in ['u', 's', 'e'] {
+        let (code, _) = char_to_key(ch);
+        router.handle_key(code, 1, ModifierMask::NONE, InputMode::Vietnamese, AppProfile::StandardVi, &mut out);
+        router.handle_key(code, 0, ModifierMask::NONE, InputMode::Vietnamese, AppProfile::StandardVi, &mut out);
+    }
+    out.clear();
+    router.handle_key(
+        EVDEV_ENTER,
+        1,
+        ModifierMask::CTRL,
+        InputMode::Vietnamese,
+        AppProfile::StandardVi,
+        &mut out,
+    );
+    assert!(
+        out.iter().any(|op| matches!(op, OutputOp::VkDiff { backspaces: 1, text, .. } if text == "se")),
+        "Ctrl+Enter must deactivate and restore invalid intermediate 'ué' -> 'use': {out:?}"
+    );
+
+    let mut raw_router = InputRouter::new(MacroTable::new());
+    let (_, mut raw_screen) = type_ascii_with_router(
+        &mut raw_router,
+        "docs ",
+        InputMode::Vietnamese,
+        AppProfile::StandardVi,
+    );
+    assert_eq!(raw_screen, "dóc ");
+
+    out.clear();
+    raw_router.handle_key(
+        EVDEV_BACKSPACE,
+        1,
+        ModifierMask::ALT,
+        InputMode::Vietnamese,
+        AppProfile::StandardVi,
+        &mut out,
+    );
+    raw_router.handle_key(
+        EVDEV_BACKSPACE,
+        0,
+        ModifierMask::ALT,
+        InputMode::Vietnamese,
+        AppProfile::StandardVi,
+        &mut out,
+    );
+    apply_vk_ops(&out, &mut raw_screen);
+    assert_eq!(raw_screen, "docs ");
+    assert!(
+        !out.iter().any(|op| matches!(op, OutputOp::UinputKey { .. })),
+        "Alt+Backspace restoring a transformed word must be swallowed: {out:?}"
+    );
+
+    out.clear();
+    raw_router.handle_key(
+        EVDEV_BACKSPACE,
+        1,
+        ModifierMask::ALT,
+        InputMode::Vietnamese,
+        AppProfile::StandardVi,
+        &mut out,
+    );
+    assert_eq!(
+        out,
+        vec![OutputOp::UinputKey {
+            code: EVDEV_BACKSPACE,
+            value: 1
+        }],
+        "second Alt+Backspace on already-raw word must pass through to uinput"
+    );
+
+    out.clear();
+    raw_router.handle_key(
+        EVDEV_SPACE,
+        1,
+        ModifierMask::SHIFT,
+        InputMode::Vietnamese,
+        AppProfile::StandardVi,
+        &mut out,
+    );
+    assert_eq!(
+        out,
+        vec![OutputOp::UinputKey {
+            code: EVDEV_SPACE,
+            value: 1
+        }],
+        "idle Shift+Space must preserve Shift via uinput"
     );
 }

@@ -24,7 +24,7 @@ use crate::gui::ipc_bridge::{
 use crate::gui::niri_conflict::find_niri_hotkey_conflict;
 use crate::gui::pages;
 use crate::gui::prefs::{
-    ThemePreference, gui_prefs_path_for_config, load_gui_theme, save_gui_theme_atomic,
+    GuiPrefs, ThemePreference, gui_prefs_path_for_config, load_gui_prefs, save_gui_prefs_atomic,
 };
 use crate::gui::recorder::{RecorderOutcome, ShortcutRecorder};
 use crate::gui::theme::{
@@ -32,8 +32,9 @@ use crate::gui::theme::{
     segmented_track_style, sidebar_style, toast_style,
 };
 use crate::gui::validation::{
-    remove_app_pattern, remove_macro, restore_double_tone_for_strict_undo, set_macro,
-    toggle_enabled_engine, validate_app_pattern,
+    export_macros_text, merge_office_starter_macros, parse_import_macros, remove_app_pattern,
+    remove_macro, restore_double_tone_for_strict_undo, set_macro, toggle_enabled_engine,
+    validate_app_pattern,
 };
 use crate::gui::widgets::{
     FONT_BOLD, FONT_SEMIBOLD, brand_logo, flat_button, hairline_h, hairline_v, status_dot,
@@ -78,6 +79,8 @@ pub enum Message {
     SetDefaultProfile(AppProfile),
     SetBrowserSafeStrategy(BrowserSafeStrategy),
     SetThemePreference(ThemePreference),
+    SetShowModePopup(bool),
+    SetShowModePopupOnFocusChange(bool),
     SelectProfileTab(AppProfile),
     ProfileSearchChanged(String),
     ProfilePatternInputChanged(String),
@@ -86,6 +89,7 @@ pub enum Message {
         pattern: String,
         profile: AppProfile,
     },
+    MergeOfficeProfiles,
     ToggleWindowPicker,
     RefreshWindowPicker,
     AssignWindowProfile {
@@ -93,10 +97,16 @@ pub enum Message {
         profile: AppProfile,
     },
     MacroTriggerChanged(String),
-    MacroReplacementChanged(String),
+    MacroReplacementAction(text_editor::Action),
     MacroSearchChanged(String),
+    EditMacro(String),
+    ClearMacroEditor,
     SaveMacro,
     RemoveMacro(String),
+    ApplyOfficeStarterMacros,
+    ExportMacrosClipboard,
+    ImportMacrosClipboard,
+    ImportMacrosClipboardLoaded(Option<String>),
     SandboxEditorAction(text_editor::Action),
     ClearSandbox,
     SelectTraceEngine(String),
@@ -126,7 +136,7 @@ pub struct VinputApp {
     pub page: Page,
     pub config: DaemonConfig,
     pub live_state: Option<IpcStateEvent>,
-    pub theme_pref: ThemePreference,
+    pub gui_prefs: GuiPrefs,
     pub system_dark: bool,
     pub recorder: ShortcutRecorder,
     pub recorder_preview: Vec<String>,
@@ -140,7 +150,7 @@ pub struct VinputApp {
     pub window_picker_open: bool,
     pub open_windows: Vec<OpenWindow>,
     pub macro_trigger_input: String,
-    pub macro_replacement_input: String,
+    pub macro_replacement_editor: text_editor::Content,
     pub macro_search: String,
     pub sandbox_editor: text_editor::Content,
     pub trace_engine: String,
@@ -156,7 +166,7 @@ impl VinputApp {
         let config_path = default_config_path().unwrap_or_else(|| PathBuf::from("config.toml"));
         let prefs_path = gui_prefs_path_for_config(Some(&config_path));
         let config = load_config(Some(&config_path)).unwrap_or_default();
-        let theme_pref = load_gui_theme(Some(&prefs_path));
+        let gui_prefs = load_gui_prefs(Some(&prefs_path));
         let niri_conflict = find_niri_hotkey_conflict(&config.toggle_hotkey, None);
         let diagnostics = collect_diagnostics(Some(&socket_path), Some(&config_path));
 
@@ -167,7 +177,7 @@ impl VinputApp {
             page: Page::General,
             config,
             live_state: None,
-            theme_pref,
+            gui_prefs,
             system_dark: false,
             recorder: ShortcutRecorder::default(),
             recorder_preview: Vec::new(),
@@ -181,7 +191,7 @@ impl VinputApp {
             window_picker_open: false,
             open_windows: Vec::new(),
             macro_trigger_input: String::new(),
-            macro_replacement_input: String::new(),
+            macro_replacement_editor: text_editor::Content::new(),
             macro_search: String::new(),
             sandbox_editor: text_editor::Content::new(),
             trace_engine: ENGINE_VI_TELEX.to_string(),
@@ -195,7 +205,7 @@ impl VinputApp {
     }
 
     pub fn is_dark(&self) -> bool {
-        match self.theme_pref {
+        match self.gui_prefs.theme {
             ThemePreference::Dark => true,
             ThemePreference::Light => false,
             ThemePreference::System => self.system_dark,
@@ -457,9 +467,35 @@ impl VinputApp {
                 Task::none()
             }
             Message::SetThemePreference(pref) => {
-                self.theme_pref = pref;
-                if let Err(err) = save_gui_theme_atomic(pref, Some(&self.prefs_path)) {
+                self.gui_prefs.theme = pref;
+                if let Err(err) = save_gui_prefs_atomic(self.gui_prefs, Some(&self.prefs_path)) {
                     self.show_toast(format!("Failed to save theme: {err}"));
+                }
+                Task::none()
+            }
+            Message::SetShowModePopup(enabled) => {
+                self.gui_prefs.show_mode_popup = enabled;
+                if let Err(err) = save_gui_prefs_atomic(self.gui_prefs, Some(&self.prefs_path)) {
+                    self.show_toast(format!("Failed to save overlay preference: {err}"));
+                } else {
+                    self.show_toast(if enabled {
+                        "Mode popup overlay enabled"
+                    } else {
+                        "Mode popup overlay muted"
+                    });
+                }
+                Task::none()
+            }
+            Message::SetShowModePopupOnFocusChange(enabled) => {
+                self.gui_prefs.show_mode_popup_on_focus_change = enabled;
+                if let Err(err) = save_gui_prefs_atomic(self.gui_prefs, Some(&self.prefs_path)) {
+                    self.show_toast(format!("Failed to save overlay preference: {err}"));
+                } else {
+                    self.show_toast(if enabled {
+                        "Window-switch badge enabled"
+                    } else {
+                        "Window-switch badge disabled"
+                    });
                 }
                 Task::none()
             }
@@ -499,6 +535,21 @@ impl VinputApp {
                     },
                     "App pattern removed",
                 );
+                Task::none()
+            }
+            Message::MergeOfficeProfiles => {
+                let mut probe = self.config.clone();
+                let added = probe.merge_office_browser_safe_defaults();
+                if added == 0 {
+                    self.show_toast("All office & browser defaults are already present");
+                } else {
+                    self.persist_and_reload(
+                        |cfg| {
+                            cfg.merge_office_browser_safe_defaults();
+                        },
+                        &format!("Added {added} office/browser defaults"),
+                    );
+                }
                 Task::none()
             }
             Message::ToggleWindowPicker => {
@@ -544,22 +595,39 @@ impl VinputApp {
                 self.macro_trigger_input = val;
                 Task::none()
             }
-            Message::MacroReplacementChanged(val) => {
-                self.macro_replacement_input = val;
+            Message::MacroReplacementAction(action) => {
+                self.macro_replacement_editor.perform(action);
                 Task::none()
             }
             Message::MacroSearchChanged(val) => {
                 self.macro_search = val;
                 Task::none()
             }
+            Message::EditMacro(trigger) => {
+                if let Some((k, v)) = self
+                    .config
+                    .macros
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(&trigger))
+                {
+                    self.macro_trigger_input = k.clone();
+                    self.macro_replacement_editor = text_editor::Content::with_text(v);
+                }
+                Task::none()
+            }
+            Message::ClearMacroEditor => {
+                self.macro_trigger_input.clear();
+                self.macro_replacement_editor = text_editor::Content::new();
+                Task::none()
+            }
             Message::SaveMacro => {
                 let trig = self.macro_trigger_input.clone();
-                let repl = self.macro_replacement_input.clone();
+                let repl = self.macro_replacement_editor.text();
                 let mut probe = self.config.clone();
                 match set_macro(&mut probe, &trig, &repl) {
                     Ok((clean_t, _)) => {
                         self.macro_trigger_input.clear();
-                        self.macro_replacement_input.clear();
+                        self.macro_replacement_editor = text_editor::Content::new();
                         self.persist_and_reload(
                             move |cfg| {
                                 let _ = set_macro(cfg, &trig, &repl);
@@ -578,6 +646,55 @@ impl VinputApp {
                         remove_macro(cfg, &t_clone);
                     },
                     &format!("Removed macro '{trigger}'"),
+                );
+                Task::none()
+            }
+            Message::ApplyOfficeStarterMacros => {
+                let mut probe = self.config.clone();
+                let added = merge_office_starter_macros(&mut probe);
+                if added == 0 {
+                    self.show_toast("All Office Starter Pack macros are already present");
+                } else {
+                    self.persist_and_reload(
+                        |cfg| {
+                            merge_office_starter_macros(cfg);
+                        },
+                        &format!("Added {added} Office Starter macros"),
+                    );
+                }
+                Task::none()
+            }
+            Message::ExportMacrosClipboard => {
+                if self.config.macros.is_empty() {
+                    self.show_toast("No macros to export");
+                    return Task::none();
+                }
+                let text = export_macros_text(&self.config);
+                let count = self.config.macros.len();
+                self.show_toast(format!("Copied {count} macros to clipboard"));
+                iced::clipboard::write(text)
+            }
+            Message::ImportMacrosClipboard => {
+                iced::clipboard::read().map(Message::ImportMacrosClipboardLoaded)
+            }
+            Message::ImportMacrosClipboardLoaded(raw_opt) => {
+                let Some(raw) = raw_opt else {
+                    self.show_toast("Clipboard is empty");
+                    return Task::none();
+                };
+                let parsed = parse_import_macros(&raw);
+                if parsed.is_empty() {
+                    self.show_toast("No valid trigger:replacement or TOML macros found in clipboard");
+                    return Task::none();
+                }
+                let count = parsed.len();
+                self.persist_and_reload(
+                    move |cfg| {
+                        for (t, r) in parsed {
+                            let _ = set_macro(cfg, &t, &r);
+                        }
+                    },
+                    &format!("Imported {count} macros from clipboard"),
                 );
                 Task::none()
             }

@@ -385,7 +385,7 @@ pub fn list_open_windows(socket_path: Option<&Path>) -> Vec<OpenWindow> {
             .into_iter()
             .map(|w| OpenWindow {
                 app_id: w.app_id,
-                title: String::new(),
+                title: w.title,
                 is_focused: w.is_focused,
             })
             .collect();

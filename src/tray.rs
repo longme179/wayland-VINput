@@ -21,7 +21,10 @@ use crate::hotkey::ToggleHotkey;
 use crate::ipc::{
     IpcCommand, IpcErrorReply, IpcStateEvent, default_socket_path, ignore_sigpipe, send_command,
 };
-use crate::overlay::{OverlayAction, UnifiedOverlay, should_show_mode_popup};
+use crate::overlay::{
+    OverlayAction, UnifiedOverlay, is_lockscreen_or_unfocused_transition, load_overlay_prefs,
+    save_show_mode_popup_pref, should_show_mode_popup_with_options,
+};
 use crate::types::AppProfile;
 
 const RECONNECT_DELAY: Duration = Duration::from_secs(1);
@@ -77,14 +80,17 @@ pub struct TrayState {
     pub online: bool,
     pub state: Option<IpcStateEvent>,
     pub socket_path: PathBuf,
+    pub show_mode_popup: bool,
 }
 
 impl TrayState {
     pub fn new(socket_path: PathBuf) -> Self {
+        let prefs = load_overlay_prefs(None);
         Self {
             online: false,
             state: None,
             socket_path,
+            show_mode_popup: prefs.show_mode_popup,
         }
     }
 
@@ -453,7 +459,7 @@ impl ksni::Tray for TrayState {
                                 ..Default::default()
                             },
                             RadioItem {
-                                label: "Browser-Safe (Omnibox)".into(),
+                                label: "Browser-Safe (Web / Office / Chat)".into(),
                                 enabled: has_app,
                                 ..Default::default()
                             },
@@ -486,6 +492,21 @@ impl ksni::Tray for TrayState {
                             persist: true,
                         },
                     );
+                }),
+                ..Default::default()
+            }
+            .into(),
+            CheckmarkItem {
+                label: "Show Mode Popup".into(),
+                checked: self.show_mode_popup,
+                enabled: true,
+                activate: Box::new(|this: &mut Self| {
+                    let next = !this.show_mode_popup;
+                    if let Err(err) = save_show_mode_popup_pref(next, None) {
+                        eprintln!("wayland-vinput tray: failed to save overlay preference: {err}");
+                    } else {
+                        this.show_mode_popup = next;
+                    }
                 }),
                 ..Default::default()
             }
@@ -792,6 +813,7 @@ impl Drop for ShutdownSignal {
 struct TrayPollResult {
     wake: bool,
     stream_ready: bool,
+    popup_prefs_changed: bool,
     poll_err: bool,
 }
 
@@ -1000,9 +1022,10 @@ fn poll_with_overlay(
         }
     }
 
+    let mut popup_prefs_changed = false;
     if let Some(ov) = host.overlay.as_mut() {
         if theme_ready {
-            ov.handle_theme_events();
+            popup_prefs_changed = ov.handle_theme_events();
         }
         ov.reconcile_timers(Instant::now());
     }
@@ -1011,6 +1034,7 @@ fn poll_with_overlay(
     TrayPollResult {
         wake,
         stream_ready,
+        popup_prefs_changed,
         poll_err,
     }
 }
@@ -1020,10 +1044,14 @@ fn wait_for_reconnect_or_wake(
     delay: Duration,
     should_stop: &dyn Fn() -> bool,
     host: &mut OverlayHost,
+    on_prefs_changed: &mut impl FnMut(&mut OverlayHost),
 ) {
     let deadline = Instant::now() + delay;
     while !should_stop() && Instant::now() < deadline {
         let outcome = poll_with_overlay(wake_fd, None, Some(deadline), host);
+        if outcome.popup_prefs_changed {
+            on_prefs_changed(host);
+        }
         if outcome.wake || outcome.poll_err {
             break;
         }
@@ -1037,6 +1065,7 @@ fn stream_ipc_events(
     was_online: &mut bool,
     host: &mut OverlayHost,
     on_update: &mut impl FnMut(Option<IpcStateEvent>, &mut OverlayHost),
+    on_prefs_changed: &mut impl FnMut(&mut OverlayHost),
 ) {
     let mut read_buf = Vec::with_capacity(512);
     let mut chunk = [0u8; 2048];
@@ -1096,6 +1125,9 @@ fn stream_ipc_events(
 
         loop {
             let outcome = poll_with_overlay(wake_fd, Some(stream.as_fd()), None, host);
+            if outcome.popup_prefs_changed {
+                on_prefs_changed(host);
+            }
             if outcome.wake || should_stop() || outcome.poll_err {
                 return;
             }
@@ -1113,6 +1145,7 @@ fn watch_ipc_with_overlay(
     should_stop: &dyn Fn() -> bool,
     host: &mut OverlayHost,
     mut on_update: impl FnMut(Option<IpcStateEvent>, &mut OverlayHost),
+    mut on_prefs_changed: impl FnMut(&mut OverlayHost),
 ) {
     let mut was_online = false;
     while !should_stop() {
@@ -1128,6 +1161,7 @@ fn watch_ipc_with_overlay(
                         &mut was_online,
                         host,
                         &mut on_update,
+                        &mut on_prefs_changed,
                     );
                 }
                 if was_online && !should_stop() {
@@ -1146,7 +1180,13 @@ fn watch_ipc_with_overlay(
         if should_stop() {
             break;
         }
-        wait_for_reconnect_or_wake(wake_fd, reconnect_delay, should_stop, host);
+        wait_for_reconnect_or_wake(
+            wake_fd,
+            reconnect_delay,
+            should_stop,
+            host,
+            &mut on_prefs_changed,
+        );
     }
 }
 
@@ -1165,6 +1205,7 @@ pub fn watch_ipc_until_stopped(
         should_stop,
         &mut host,
         |event, _| on_update(event),
+        |_| {},
     );
 }
 
@@ -1184,6 +1225,12 @@ pub fn run_tray(socket_path: Option<&Path>) -> io::Result<()> {
     let mut host = OverlayHost::connect(resolved_socket.clone());
     let mut prev_raw: Option<IpcStateEvent> = None;
     let mut last_state: Option<IpcStateEvent> = None;
+    let last_popup_pref = std::cell::Cell::new(
+        host.overlay
+            .as_ref()
+            .map(|ov| ov.overlay_popup_prefs().0)
+            .unwrap_or_else(|| load_overlay_prefs(None).show_mode_popup),
+    );
     let should_stop = || signal.is_stopped() || handle.is_closed();
 
     watch_ipc_with_overlay(
@@ -1196,16 +1243,23 @@ pub fn run_tray(socket_path: Option<&Path>) -> io::Result<()> {
             if let Some(ov) = host.overlay.as_mut() {
                 match next_raw.as_ref() {
                     Some(event) => {
-                        if let Some(candidate) = event.candidate.as_ref() {
+                        if is_lockscreen_or_unfocused_transition(prev_raw.as_ref(), event) {
+                            ov.hide_all();
+                        } else if let Some(candidate) = event.candidate.as_ref() {
                             ov.show_candidates(candidate);
                         } else {
                             ov.hide_candidates();
-                            if let Some(badge) = should_show_mode_popup(prev_raw.as_ref(), event) {
-                                ov.show_mode_pill(badge, Instant::now());
-                            } else if event.overview_open
-                                || prev_raw
-                                    .as_ref()
-                                    .is_some_and(|prev| prev.window_id != event.window_id)
+                            let (show_popup, show_on_focus) = ov.overlay_popup_prefs();
+                            if let Some((badge, duration)) = should_show_mode_popup_with_options(
+                                prev_raw.as_ref(),
+                                event,
+                                show_popup,
+                                show_on_focus,
+                            ) {
+                                ov.show_mode_pill_for(badge, duration, Instant::now());
+                            } else if prev_raw
+                                .as_ref()
+                                .is_some_and(|prev| prev.window_id != event.window_id)
                             {
                                 ov.hide_mode_pill();
                             }
@@ -1216,18 +1270,38 @@ pub fn run_tray(socket_path: Option<&Path>) -> io::Result<()> {
             }
             prev_raw = next_raw.clone();
 
+            let popup_pref = host
+                .overlay
+                .as_ref()
+                .map(|ov| ov.overlay_popup_prefs().0)
+                .unwrap_or_else(|| load_overlay_prefs(None).show_mode_popup);
             let mut next_state = next_raw;
             if let Some(ev) = next_state.as_mut() {
                 ev.candidate = None;
             }
-            if next_state == last_state {
+            if next_state == last_state && popup_pref == last_popup_pref.get() {
                 return;
             }
             last_state = next_state.clone();
-            handle.update(|tray| match next_state {
-                Some(event) => tray.apply_state(event),
-                None => tray.mark_offline(),
+            last_popup_pref.set(popup_pref);
+            handle.update(|tray| {
+                tray.show_mode_popup = popup_pref;
+                match next_state {
+                    Some(event) => tray.apply_state(event),
+                    None => tray.mark_offline(),
+                }
             });
+        },
+        |host| {
+            let popup_pref = host
+                .overlay
+                .as_ref()
+                .map(|ov| ov.overlay_popup_prefs().0)
+                .unwrap_or_else(|| load_overlay_prefs(None).show_mode_popup);
+            if popup_pref != last_popup_pref.get() {
+                last_popup_pref.set(popup_pref);
+                handle.update(|tray| tray.show_mode_popup = popup_pref);
+            }
         },
     );
 

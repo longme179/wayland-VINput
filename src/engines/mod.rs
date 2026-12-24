@@ -32,24 +32,33 @@ impl TextDiff {
 }
 
 pub fn compute_minimal_diff(old: &str, new: &str) -> TextDiff {
+    if old == new {
+        return TextDiff::empty();
+    }
     let mut old_chars = old.chars();
     let mut new_chars = new.chars();
     let mut common_bytes_new = 0usize;
 
     loop {
-        match (old_chars.clone().next(), new_chars.clone().next()) {
+        let old_before = old_chars.as_str();
+        let new_before = new_chars.as_str();
+        match (old_chars.next(), new_chars.next()) {
             (Some(o), Some(n)) if o == n => {
-                old_chars.next();
-                new_chars.next();
                 common_bytes_new += n.len_utf8();
             }
-            _ => break,
+            (Some(_), _) => {
+                return TextDiff {
+                    backspaces: old_before.chars().count(),
+                    text: new_before.to_string(),
+                };
+            }
+            (None, _) => {
+                return TextDiff {
+                    backspaces: 0,
+                    text: new[common_bytes_new..].to_string(),
+                };
+            }
         }
-    }
-
-    TextDiff {
-        backspaces: old_chars.count(),
-        text: new[common_bytes_new..].to_string(),
     }
 }
 
@@ -119,11 +128,19 @@ pub trait InputEngine: Send {
     fn flush(&mut self);
     fn is_composing(&self) -> bool;
 
+    fn has_flushable_state(&self) -> bool {
+        self.is_composing()
+    }
+
     fn candidate_state(&self) -> Option<CandidateState> {
         None
     }
 
     fn select_candidate(&mut self, _index: usize) -> Option<EngineAction> {
+        None
+    }
+
+    fn restore_raw_word(&mut self) -> Option<EngineAction> {
         None
     }
 

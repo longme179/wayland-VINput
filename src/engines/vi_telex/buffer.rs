@@ -20,9 +20,53 @@ enum LastAction {
     DStroke,
     Circumflex(BaseVowel),
     WShape,
+    UoAutoHorn,
     StandaloneW,
     Tone(Tone),
     ZRemove,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DoubleToneUndo {
+    ch: char,
+    raw_byte: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PushOutcome {
+    pub transformed: bool,
+    pub pending_stop_tone: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ComposeState {
+    tone: Tone,
+    raw_locked: bool,
+    undone_at: [u8; UNDO_COUNT],
+    standalone_w_idx: Option<usize>,
+    standalone_w_dropped: bool,
+    explicit_undo: bool,
+    tone_undo: Option<DoubleToneUndo>,
+    tone_replaced: bool,
+    shape_replaced: bool,
+    last_action: LastAction,
+}
+
+impl Default for ComposeState {
+    fn default() -> Self {
+        Self {
+            tone: Tone::None,
+            raw_locked: false,
+            undone_at: [UNDO_NONE; UNDO_COUNT],
+            standalone_w_idx: None,
+            standalone_w_dropped: false,
+            explicit_undo: false,
+            tone_undo: None,
+            tone_replaced: false,
+            shape_replaced: false,
+            last_action: LastAction::None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,49 +79,14 @@ enum RawOrigin {
     ZRemove,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct WordBuffer {
     raw: String,
     raw_origins: Vec<RawOrigin>,
     locked_prefix: String,
     letters: Vec<Letter>,
     rendered: String,
-    tone: Tone,
-    raw_locked: bool,
-    undone_at: [u8; UNDO_COUNT],
-    standalone_w_idx: Option<usize>,
-    explicit_undo: bool,
-    tone_undo_char: Option<char>,
-    tone_undo_raw_byte: Option<usize>,
-    tone_replaced: bool,
-    shape_replaced: bool,
-    uo_auto_horn: bool,
-    pending_stop_tone: bool,
-    last_action: LastAction,
-}
-
-impl Default for WordBuffer {
-    fn default() -> Self {
-        Self {
-            raw: String::new(),
-            raw_origins: Vec::new(),
-            locked_prefix: String::new(),
-            letters: Vec::new(),
-            rendered: String::new(),
-            tone: Tone::None,
-            raw_locked: false,
-            undone_at: [UNDO_NONE; UNDO_COUNT],
-            standalone_w_idx: None,
-            explicit_undo: false,
-            tone_undo_char: None,
-            tone_undo_raw_byte: None,
-            tone_replaced: false,
-            shape_replaced: false,
-            uo_auto_horn: false,
-            pending_stop_tone: false,
-            last_action: LastAction::None,
-        }
-    }
+    state: ComposeState,
 }
 
 impl WordBuffer {
@@ -110,27 +119,16 @@ impl WordBuffer {
         };
 
         Self {
-            raw: if editable_tail {
-                tail.to_string()
-            } else {
-                text.to_string()
-            },
+            raw: tail.to_string(),
             raw_origins,
             locked_prefix: prefix.to_string(),
             letters,
             rendered: text.to_string(),
-            tone: detected_tone,
-            raw_locked: !editable_tail,
-            undone_at: [UNDO_NONE; UNDO_COUNT],
-            standalone_w_idx: None,
-            explicit_undo: false,
-            tone_undo_char: None,
-            tone_undo_raw_byte: None,
-            tone_replaced: false,
-            shape_replaced: false,
-            uo_auto_horn: false,
-            pending_stop_tone: false,
-            last_action: LastAction::None,
+            state: ComposeState {
+                tone: detected_tone,
+                raw_locked: !editable_tail,
+                ..ComposeState::default()
+            },
         }
     }
 
@@ -140,18 +138,7 @@ impl WordBuffer {
         self.locked_prefix.clear();
         self.letters.clear();
         self.rendered.clear();
-        self.tone = Tone::None;
-        self.raw_locked = false;
-        self.undone_at = [UNDO_NONE; UNDO_COUNT];
-        self.standalone_w_idx = None;
-        self.explicit_undo = false;
-        self.tone_undo_char = None;
-        self.tone_undo_raw_byte = None;
-        self.tone_replaced = false;
-        self.shape_replaced = false;
-        self.uo_auto_horn = false;
-        self.pending_stop_tone = false;
-        self.last_action = LastAction::None;
+        self.state = ComposeState::default();
     }
 
     pub fn is_empty(&self) -> bool {
@@ -166,6 +153,10 @@ impl WordBuffer {
         &self.rendered
     }
 
+    pub fn letters(&self) -> &[Letter] {
+        &self.letters
+    }
+
     pub fn active_word(&self) -> &str {
         &self.rendered[self.locked_prefix.len()..]
     }
@@ -175,33 +166,30 @@ impl WordBuffer {
     }
 
     pub fn has_tone(&self) -> bool {
-        self.tone != Tone::None
+        self.state.tone != Tone::None
     }
 
     pub fn is_raw_locked(&self) -> bool {
-        self.raw_locked
+        self.state.raw_locked
     }
 
     pub fn has_explicit_undo(&self) -> bool {
-        self.explicit_undo
+        self.state.explicit_undo
     }
 
     pub fn has_tone_undo(&self) -> bool {
-        self.tone_undo_char.is_some()
+        self.state.tone_undo.is_some()
     }
 
     pub fn lock_without_restoring_raw(&mut self) {
-        self.raw_locked = true;
+        let tone_undo = self.state.tone_undo;
+        let skip_byte = tone_undo.map(|u| u.raw_byte);
         self.raw_origins.clear();
-        self.explicit_undo = false;
-        self.tone_replaced = false;
-        self.shape_replaced = false;
-        self.uo_auto_horn = false;
-        self.pending_stop_tone = false;
-        self.tone = Tone::None;
-        self.standalone_w_idx = None;
-        self.last_action = LastAction::None;
-        let skip_byte = self.tone_undo_raw_byte;
+        self.state = ComposeState {
+            raw_locked: true,
+            tone_undo,
+            ..ComposeState::default()
+        };
         self.letters.clear();
         self.rendered.clear();
         self.rendered.push_str(&self.locked_prefix);
@@ -215,9 +203,10 @@ impl WordBuffer {
     }
 
     pub fn should_restore_double_tone_raw(&self, restore_double_tone_undo: bool) -> bool {
-        let Some(undo_ch) = self.tone_undo_char else {
+        let Some(tone_undo) = self.state.tone_undo else {
             return false;
         };
+        let undo_ch = tone_undo.ch;
         if !self.active_word().is_ascii() {
             return false;
         }
@@ -232,7 +221,7 @@ impl WordBuffer {
         if undo_ch == 'w' {
             return lower_raw.contains("owwo");
         }
-        if undo_ch == 'd' && self.explicit_undo {
+        if undo_ch == 'd' && self.state.explicit_undo {
             return false;
         }
         if restore_double_tone_undo {
@@ -245,6 +234,13 @@ impl WordBuffer {
         let target = undo_ch as u8;
         match undo_ch {
             'f' | 's' => {
+                if (undo_ch == 's' && lower_raw.starts_with("pass") && lower_raw.len() >= 6)
+                    || (undo_ch == 'f'
+                        && ((lower_raw.starts_with("off") && lower_raw.len() >= 5)
+                            || lower_raw.ends_with("ffs")))
+                {
+                    return true;
+                }
                 for idx in 1..bytes.len().saturating_sub(2) {
                     if bytes[idx] == target
                         && bytes[idx + 1] == target
@@ -258,6 +254,9 @@ impl WordBuffer {
                 }
             }
             'r' => {
+                if self.raw == "ARR" || lower_raw.ends_with("rrs") {
+                    return true;
+                }
                 if !lower_raw.ends_with("rre") {
                     for idx in 1..bytes.len().saturating_sub(2) {
                         if bytes[idx] == b'r'
@@ -275,65 +274,109 @@ impl WordBuffer {
         false
     }
 
-    pub fn push_taint_char(&mut self, ch: char) {
-        if !self.raw_locked {
+    pub fn push_raw_char(&mut self, ch: char) {
+        if !self.state.raw_locked {
             if !self.is_empty() {
                 self.force_restore_raw();
             } else {
-                self.raw_locked = true;
+                self.state.raw_locked = true;
             }
         }
-        self.tone_undo_char = None;
-        self.tone_undo_raw_byte = None;
+        self.state.tone_undo = None;
+        self.raw.push(ch);
+        let upper = ch.is_ascii_uppercase();
+        let lower = ch.to_ascii_lowercase();
+        self.append_literal(lower, upper);
+        self.rendered.push(ch);
+    }
+
+    pub fn restore_www_prefix(&mut self) -> bool {
+        if !self.state.standalone_w_dropped
+            || !self.locked_prefix.is_empty()
+            || self.letters.len() != 2
+            || !self.active_word().eq_ignore_ascii_case("ww")
+        {
+            return false;
+        }
+        let upper = self.letters[0].upper;
+        let w_char = if upper { 'W' } else { 'w' };
+        self.letters.insert(0, Letter::consonant('w', upper));
+        self.raw.insert(0, w_char);
+        self.raw_origins.clear();
+        self.state = ComposeState {
+            raw_locked: true,
+            ..ComposeState::default()
+        };
+        self.rendered.clear();
+        self.rendered.push_str(&self.raw);
+        true
+    }
+
+    pub fn push_taint_char(&mut self, ch: char) {
+        if !self.state.raw_locked {
+            if !self.is_empty() {
+                self.force_restore_raw();
+            } else {
+                self.state.raw_locked = true;
+            }
+        }
+        self.state.tone_undo = None;
         self.raw.push(ch);
         self.letters.push(Letter::consonant(ch, false));
         self.rendered.push(ch);
     }
 
-    pub fn has_pending_stop_tone(&self) -> bool {
-        self.pending_stop_tone
-    }
-
-    pub fn push_char(&mut self, ch: char, restore_double_tone_undo: bool) -> bool {
-        self.pending_stop_tone = false;
+    pub fn push_char(&mut self, ch: char, restore_double_tone_undo: bool) -> PushOutcome {
         let upper = ch.is_ascii_uppercase();
         let lower = ch.to_ascii_lowercase();
 
-        if self.raw_locked {
+        if self.state.raw_locked {
             self.raw.push(ch);
             self.append_literal(lower, upper);
-            self.rebuild_rendered();
-            return false;
+            self.rendered.push(ch);
+            return PushOutcome {
+                transformed: false,
+                pending_stop_tone: false,
+            };
         }
 
-        let prev_action = self.last_action;
-        let was_uo_auto_horn = self.uo_auto_horn;
-        self.uo_auto_horn = false;
-        self.explicit_undo = false;
+        if upper && self.letters.last().is_some_and(|prev| !prev.upper) {
+            self.force_restore_raw();
+            self.raw.push(ch);
+            self.append_literal(lower, true);
+            self.rendered.push(ch);
+            return PushOutcome {
+                transformed: false,
+                pending_stop_tone: false,
+            };
+        }
+
+        let prev_action = self.state.last_action;
+        self.state.explicit_undo = false;
 
         let transformed = match lower {
             'd' => self.handle_d(ch, upper, prev_action),
             'a' => self.handle_circumflex(ch, BaseVowel::A, UNDO_A, upper, prev_action),
             'e' => self.handle_circumflex(ch, BaseVowel::E, UNDO_E, upper, prev_action),
             'o' => self.handle_o(ch, upper, prev_action),
-            'w' => self.handle_w(ch, upper, prev_action, was_uo_auto_horn),
+            'w' => self.handle_w(ch, upper, prev_action),
             's' | 'f' | 'r' | 'x' | 'j' | 'z' => {
                 self.handle_tone(ch, lower, upper, prev_action, restore_double_tone_undo)
             }
             _ => {
                 self.append_literal_with_raw(ch, lower, upper);
-                self.last_action = LastAction::None;
+                self.state.last_action = LastAction::None;
                 false
             }
         };
 
-        if !self.explicit_undo {
+        if !self.state.explicit_undo {
             self.normalize_uo_shape();
         }
         self.apply_tone_placement();
-        self.pending_stop_tone = !self.tone.is_allowed_on_stop_coda()
+        let pending_stop_tone = !self.state.tone.is_allowed_on_stop_coda()
             && self.has_stop_coda()
-            && match self.tone {
+            && match self.state.tone {
                 Tone::Huyen => {
                     transformed
                         || matches!(lower, 'c' | 'p')
@@ -341,40 +384,45 @@ impl WordBuffer {
                 }
                 Tone::Hoi => {
                     matches!(
-                        self.last_action,
-                        LastAction::Tone(Tone::Hoi) | LastAction::WShape | LastAction::DStroke
-                    ) || (matches!(self.last_action, LastAction::Circumflex(_))
+                        self.state.last_action,
+                        LastAction::Tone(Tone::Hoi)
+                            | LastAction::WShape
+                            | LastAction::UoAutoHorn
+                            | LastAction::DStroke
+                    ) || (matches!(self.state.last_action, LastAction::Circumflex(_))
                         && self.vowel_count() >= 2)
                         || (lower == 'h' && self.has_ch_coda())
                 }
                 Tone::Nga => {
                     matches!(
-                        self.last_action,
+                        self.state.last_action,
                         LastAction::Tone(Tone::Nga)
                             | LastAction::Circumflex(_)
                             | LastAction::WShape
+                            | LastAction::UoAutoHorn
                             | LastAction::DStroke
                     ) || (lower == 'h' && self.has_ch_coda())
                 }
                 _ => false,
             };
         self.rebuild_rendered();
-        transformed
+        PushOutcome {
+            transformed,
+            pending_stop_tone,
+        }
     }
 
     pub fn force_restore_raw(&mut self) {
-        self.raw_locked = true;
+        let keep_www = self.state.standalone_w_dropped
+            && self.locked_prefix.is_empty()
+            && self.letters.len() == 2
+            && self.active_word().eq_ignore_ascii_case("ww");
         self.raw_origins.clear();
-        self.explicit_undo = false;
-        self.tone_undo_char = None;
-        self.tone_undo_raw_byte = None;
-        self.tone_replaced = false;
-        self.shape_replaced = false;
-        self.uo_auto_horn = false;
-        self.pending_stop_tone = false;
-        self.tone = Tone::None;
-        self.standalone_w_idx = None;
-        self.last_action = LastAction::None;
+        self.state = ComposeState {
+            raw_locked: true,
+            standalone_w_dropped: keep_www,
+            ..ComposeState::default()
+        };
         self.letters.clear();
         for ch in self.raw.chars() {
             self.letters.push(letter_from_char(ch));
@@ -385,30 +433,19 @@ impl WordBuffer {
     }
 
     pub fn unlock_raw_to_ascii(&mut self) {
-        if !self.raw_locked
+        if !self.state.raw_locked
             || !self.locked_prefix.is_empty()
             || self.rendered.is_empty()
             || !self.rendered.is_ascii()
         {
             return;
         }
-        self.raw_locked = false;
         self.raw.clear();
         self.raw.push_str(&self.rendered);
         self.raw_origins.clear();
         self.raw_origins
             .extend((0..self.letters.len()).map(RawOrigin::Letter));
-        self.tone = Tone::None;
-        self.undone_at = [UNDO_NONE; UNDO_COUNT];
-        self.standalone_w_idx = None;
-        self.explicit_undo = false;
-        self.tone_undo_char = None;
-        self.tone_undo_raw_byte = None;
-        self.tone_replaced = false;
-        self.shape_replaced = false;
-        self.uo_auto_horn = false;
-        self.pending_stop_tone = false;
-        self.last_action = LastAction::None;
+        self.state = ComposeState::default();
     }
 
     pub fn backspace(&mut self) {
@@ -416,16 +453,12 @@ impl WordBuffer {
             if self.locked_prefix.pop().is_none() {
                 return;
             }
-            if self.raw_locked {
-                self.raw.pop();
-            }
             if self.locked_prefix.is_empty() {
                 self.clear();
                 return;
             }
-            self.last_action = LastAction::None;
-            self.explicit_undo = false;
-            self.pending_stop_tone = false;
+            self.state.last_action = LastAction::None;
+            self.state.explicit_undo = false;
             self.rebuild_rendered();
             return;
         }
@@ -437,24 +470,22 @@ impl WordBuffer {
 
         let removed_idx = self.letters.len();
 
-        if let Some(w_idx) = self.standalone_w_idx
+        if let Some(w_idx) = self.state.standalone_w_idx
             && w_idx >= removed_idx
         {
-            self.standalone_w_idx = None;
+            self.state.standalone_w_idx = None;
         }
 
-        self.uo_auto_horn = false;
-        for slot in &mut self.undone_at {
+        for slot in &mut self.state.undone_at {
             if *slot != UNDO_NONE && usize::from(*slot) >= removed_idx {
                 *slot = UNDO_NONE;
             }
         }
         if !self.is_undone(UNDO_TONE) && !self.is_undone(UNDO_W) && !self.is_undone(UNDO_D) {
-            self.tone_undo_char = None;
-            self.tone_undo_raw_byte = None;
+            self.state.tone_undo = None;
         }
 
-        if self.raw_locked {
+        if self.state.raw_locked {
             self.raw.pop();
             if !self.letters.iter().any(|l| {
                 matches!(
@@ -462,38 +493,36 @@ impl WordBuffer {
                     LetterKind::Vowel { tone, .. } if tone != Tone::None
                 )
             }) {
-                self.tone = Tone::None;
+                self.state.tone = Tone::None;
             }
-            self.last_action = LastAction::None;
-            self.explicit_undo = false;
-            self.pending_stop_tone = false;
+            self.state.last_action = LastAction::None;
+            self.state.explicit_undo = false;
             self.rebuild_rendered();
             return;
         }
 
         let lost_tone = find_tone_target(&self.letters).is_none();
         if lost_tone {
-            self.tone = Tone::None;
-            self.tone_replaced = false;
+            self.state.tone = Tone::None;
+            self.state.tone_replaced = false;
         }
         if !self.has_any_shaped_vowel() {
-            self.shape_replaced = false;
+            self.state.shape_replaced = false;
         }
 
         self.sync_raw_after_backspace(removed_idx, lost_tone);
-        self.last_action = self.reconstruct_last_action();
-        self.explicit_undo = false;
-        self.pending_stop_tone = false;
+        self.state.last_action = self.reconstruct_last_action();
+        self.state.explicit_undo = false;
         self.apply_tone_placement();
         self.rebuild_rendered();
     }
 
     fn is_undone(&self, slot: usize) -> bool {
-        self.undone_at[slot] != UNDO_NONE
+        self.state.undone_at[slot] != UNDO_NONE
     }
 
     fn mark_undone(&mut self, slot: usize, letter_idx: usize) {
-        self.undone_at[slot] = letter_idx.min(usize::from(u8::MAX - 1)) as u8;
+        self.state.undone_at[slot] = letter_idx.min(usize::from(u8::MAX - 1)) as u8;
     }
 
     fn push_raw(&mut self, ch: char, origin: RawOrigin) {
@@ -531,7 +560,7 @@ impl WordBuffer {
                         Some(origin)
                     } else if o_idx == removed_idx
                         && u_is_horn
-                        && self.standalone_w_idx != Some(u_idx)
+                        && self.state.standalone_w_idx != Some(u_idx)
                     {
                         Some(RawOrigin::Shape(u_idx))
                     } else {
@@ -568,11 +597,11 @@ impl WordBuffer {
                 _ => LastAction::None,
             },
             Some(RawOrigin::UoShape(_, _)) => LastAction::WShape,
-            Some(RawOrigin::Letter(idx)) if self.standalone_w_idx == Some(idx) => {
+            Some(RawOrigin::Letter(idx)) if self.state.standalone_w_idx == Some(idx) => {
                 LastAction::StandaloneW
             }
-            Some(RawOrigin::Tone(tone)) if self.tone == tone => LastAction::Tone(tone),
-            Some(RawOrigin::ZRemove) if self.tone == Tone::None => LastAction::ZRemove,
+            Some(RawOrigin::Tone(tone)) if self.state.tone == tone => LastAction::Tone(tone),
+            Some(RawOrigin::ZRemove) if self.state.tone == Tone::None => LastAction::ZRemove,
             _ => LastAction::None,
         }
     }
@@ -589,14 +618,13 @@ impl WordBuffer {
 
     fn handle_d(&mut self, ch: char, upper: bool, prev: LastAction) -> bool {
         if self.is_undone(UNDO_D) {
-            if self.tone_undo_char == Some('d') {
-                self.tone_undo_char = None;
-                self.tone_undo_raw_byte = None;
+            if self.state.tone_undo.is_some_and(|u| u.ch == 'd') {
+                self.state.tone_undo = None;
                 self.append_literal('d', upper);
             } else {
                 self.append_literal_with_raw(ch, 'd', upper);
             }
-            self.last_action = LastAction::None;
+            self.state.last_action = LastAction::None;
             return false;
         }
         let eligible_onset = !self.letters.is_empty()
@@ -607,7 +635,7 @@ impl WordBuffer {
                 LetterKind::Consonant('d') => {
                     self.letters[0].kind = LetterKind::DStroke;
                     self.push_raw(ch, RawOrigin::DStroke);
-                    self.last_action = LastAction::DStroke;
+                    self.state.last_action = LastAction::DStroke;
                     return true;
                 }
                 LetterKind::DStroke => {
@@ -617,23 +645,28 @@ impl WordBuffer {
                     self.letters.push(Letter::consonant('d', upper));
                     self.mark_undone(UNDO_D, new_idx);
                     self.retag_raw(|o| o == RawOrigin::DStroke, RawOrigin::Letter(new_idx));
-                    self.explicit_undo = prev == LastAction::DStroke;
-                    let drop_key = self.explicit_undo && adjacent_start;
-                    if self.explicit_undo && !adjacent_start && self.has_only_plain_letters() {
-                        self.tone_undo_char = Some('d');
-                        self.tone_undo_raw_byte = Some(self.raw.len());
+                    self.state.explicit_undo = prev == LastAction::DStroke;
+                    let drop_key = self.state.explicit_undo && adjacent_start;
+                    if self.state.explicit_undo
+                        && !adjacent_start
+                        && self.has_only_plain_letters()
+                    {
+                        self.state.tone_undo = Some(DoubleToneUndo {
+                            ch: 'd',
+                            raw_byte: self.raw.len(),
+                        });
                     }
                     if !drop_key {
                         self.push_raw(ch, RawOrigin::Letter(new_idx));
                     }
-                    self.last_action = LastAction::None;
+                    self.state.last_action = LastAction::None;
                     return true;
                 }
                 _ => {}
             }
         }
         self.append_literal_with_raw(ch, 'd', upper);
-        self.last_action = LastAction::None;
+        self.state.last_action = LastAction::None;
         false
     }
 
@@ -650,7 +683,7 @@ impl WordBuffer {
         {
             let u_idx = self.letters.len() - 1;
             let o_idx = self.letters.len();
-            if self.standalone_w_idx != Some(u_idx) {
+            if self.state.standalone_w_idx != Some(u_idx) {
                 self.set_vowel_shape(u_idx, VowelShape::Plain);
                 self.retag_raw(
                     |o| o == RawOrigin::Shape(u_idx),
@@ -664,8 +697,11 @@ impl WordBuffer {
                 upper,
             ));
             self.push_raw(ch, RawOrigin::Letter(o_idx));
-            self.uo_auto_horn = self.standalone_w_idx != Some(u_idx) || u_idx > 0;
-            self.last_action = LastAction::WShape;
+            self.state.last_action = if self.state.standalone_w_idx != Some(u_idx) || u_idx > 0 {
+                LastAction::UoAutoHorn
+            } else {
+                LastAction::WShape
+            };
             return true;
         }
         self.handle_circumflex(ch, BaseVowel::O, UNDO_O, upper, prev)
@@ -681,7 +717,7 @@ impl WordBuffer {
     ) -> bool {
         if self.is_undone(undo_slot) {
             self.append_literal_with_raw(ch, target.as_ascii(), upper);
-            self.last_action = LastAction::None;
+            self.state.last_action = LastAction::None;
             return false;
         }
 
@@ -691,12 +727,13 @@ impl WordBuffer {
             self.append_literal(target.as_ascii(), upper);
             self.mark_undone(undo_slot, new_idx);
             self.retag_raw(|o| o == RawOrigin::Shape(idx), RawOrigin::Letter(new_idx));
-            self.explicit_undo = prev == LastAction::Circumflex(target) && !self.shape_replaced;
+            self.state.explicit_undo =
+                prev == LastAction::Circumflex(target) && !self.state.shape_replaced;
             let adjacent_vowel = idx + 1 == new_idx;
-            if !(self.explicit_undo && adjacent_vowel) {
+            if !(self.state.explicit_undo && adjacent_vowel) {
                 self.push_raw(ch, RawOrigin::Letter(new_idx));
             }
-            self.last_action = LastAction::None;
+            self.state.last_action = LastAction::None;
             return true;
         }
 
@@ -711,10 +748,10 @@ impl WordBuffer {
                 self.vowel_shape_at(idx),
                 VowelShape::Breve | VowelShape::Horn
             ) {
-                self.shape_replaced = true;
+                self.state.shape_replaced = true;
             }
-            let allow_unhorn_u =
-                self.standalone_w_idx != Some(idx.wrapping_sub(1)) || idx + 1 < self.letters.len();
+            let allow_unhorn_u = self.state.standalone_w_idx != Some(idx.wrapping_sub(1))
+                || idx + 1 < self.letters.len();
             if target == BaseVowel::O
                 && idx > 0
                 && allow_unhorn_u
@@ -728,18 +765,18 @@ impl WordBuffer {
                 )
             {
                 self.set_vowel_shape(idx - 1, VowelShape::Plain);
-                if self.standalone_w_idx == Some(idx - 1) {
-                    self.standalone_w_idx = None;
+                if self.state.standalone_w_idx == Some(idx - 1) {
+                    self.state.standalone_w_idx = None;
                 }
             }
             self.set_vowel_shape(idx, VowelShape::Circumflex);
             self.push_raw(ch, RawOrigin::Shape(idx));
-            self.last_action = LastAction::Circumflex(target);
+            self.state.last_action = LastAction::Circumflex(target);
             return true;
         }
 
         self.append_literal_with_raw(ch, target.as_ascii(), upper);
-        self.last_action = LastAction::None;
+        self.state.last_action = LastAction::None;
         false
     }
 
@@ -785,13 +822,13 @@ impl WordBuffer {
         }
     }
 
-    fn handle_w(&mut self, ch: char, upper: bool, prev: LastAction, was_uo_auto_horn: bool) -> bool {
+    fn handle_w(&mut self, ch: char, upper: bool, prev: LastAction) -> bool {
         if self.is_undone(UNDO_W) {
             self.append_literal_with_raw(ch, 'w', upper);
-            self.last_action = LastAction::None;
+            self.state.last_action = LastAction::None;
             return false;
         }
-        if self.try_toggle_uo_horn(ch, upper, prev, was_uo_auto_horn)
+        if self.try_toggle_uo_horn(ch, upper, prev)
             || self.try_undo_standalone_w(ch, prev)
             || self.try_undo_w_shape(ch, upper, prev)
             || self.try_shape_single_vowel(ch)
@@ -800,33 +837,27 @@ impl WordBuffer {
             return true;
         }
         self.append_literal_with_raw(ch, 'w', upper);
-        self.last_action = LastAction::None;
+        self.state.last_action = LastAction::None;
         false
     }
 
-    fn try_toggle_uo_horn(
-        &mut self,
-        ch: char,
-        upper: bool,
-        prev: LastAction,
-        was_uo_auto_horn: bool,
-    ) -> bool {
+    fn try_toggle_uo_horn(&mut self, ch: char, upper: bool, prev: LastAction) -> bool {
         let Some(u_idx) = self.find_uo_pair() else {
             return false;
         };
         let o_idx = u_idx + 1;
         let o_shape = self.vowel_shape_at(o_idx);
         if o_shape == VowelShape::Horn {
-            if was_uo_auto_horn && prev == LastAction::WShape {
+            if prev == LastAction::UoAutoHorn {
                 self.push_raw(ch, RawOrigin::Shape(o_idx));
-                self.last_action = LastAction::WShape;
+                self.state.last_action = LastAction::WShape;
                 return true;
             }
-            let was_standalone_w = self.standalone_w_idx == Some(u_idx);
+            let was_standalone_w = self.state.standalone_w_idx == Some(u_idx);
             if was_standalone_w {
                 let orig_upper = self.letters[u_idx].upper;
                 self.letters[u_idx] = Letter::consonant('w', orig_upper);
-                self.standalone_w_idx = None;
+                self.state.standalone_w_idx = None;
             } else {
                 self.set_vowel_shape(u_idx, VowelShape::Plain);
             }
@@ -842,38 +873,41 @@ impl WordBuffer {
                 },
                 RawOrigin::Letter(new_idx),
             );
-            self.explicit_undo = prev == LastAction::WShape && !self.shape_replaced;
-            if !(self.explicit_undo && !was_standalone_w) {
+            self.state.explicit_undo = prev == LastAction::WShape && !self.state.shape_replaced;
+            if !(self.state.explicit_undo && !was_standalone_w) {
                 self.push_raw(ch, RawOrigin::Letter(new_idx));
             }
-            self.last_action = LastAction::None;
+            self.state.last_action = LastAction::None;
         } else {
             if o_shape == VowelShape::Circumflex {
-                self.shape_replaced = true;
+                self.state.shape_replaced = true;
             }
             self.set_vowel_shape(u_idx, VowelShape::Plain);
             self.set_vowel_shape(o_idx, VowelShape::Horn);
             self.push_raw(ch, RawOrigin::UoShape(u_idx, o_idx));
-            self.last_action = LastAction::WShape;
+            self.state.last_action = LastAction::WShape;
         }
         true
     }
 
     fn try_undo_standalone_w(&mut self, ch: char, prev: LastAction) -> bool {
-        let Some(w_idx) = self.standalone_w_idx else {
+        let Some(w_idx) = self.state.standalone_w_idx else {
             return false;
         };
         let orig_upper = self.letters[w_idx].upper;
         self.letters[w_idx] = Letter::consonant('w', orig_upper);
-        self.standalone_w_idx = None;
+        self.state.standalone_w_idx = None;
         self.mark_undone(UNDO_W, w_idx);
-        self.explicit_undo = prev == LastAction::StandaloneW;
-        if !self.explicit_undo {
+        self.state.explicit_undo = prev == LastAction::StandaloneW;
+        if self.state.explicit_undo && self.letters.len() == 1 {
+            self.state.standalone_w_dropped = true;
+        }
+        if !self.state.explicit_undo {
             self.push_raw(ch, RawOrigin::Letter(w_idx));
         }
-        self.last_action = LastAction::None;
+        self.state.last_action = LastAction::None;
         if find_tone_target(&self.letters).is_none() {
-            self.tone = Tone::None;
+            self.state.tone = Tone::None;
         }
         true
     }
@@ -898,15 +932,17 @@ impl WordBuffer {
             |o| o == RawOrigin::Shape(idx) || matches!(o, RawOrigin::UoShape(u, _) if u == idx),
             RawOrigin::Letter(new_idx),
         );
-        self.explicit_undo = prev == LastAction::WShape && !self.shape_replaced;
-        if self.explicit_undo && self.has_only_plain_letters() {
-            self.tone_undo_char = Some('w');
-            self.tone_undo_raw_byte = Some(self.raw.len());
+        self.state.explicit_undo = prev == LastAction::WShape && !self.state.shape_replaced;
+        if self.state.explicit_undo && self.has_only_plain_letters() {
+            self.state.tone_undo = Some(DoubleToneUndo {
+                ch: 'w',
+                raw_byte: self.raw.len(),
+            });
             self.push_raw(ch, RawOrigin::Letter(new_idx));
-        } else if !self.explicit_undo {
+        } else if !self.state.explicit_undo {
             self.push_raw(ch, RawOrigin::Letter(new_idx));
         }
-        self.last_action = LastAction::None;
+        self.state.last_action = LastAction::None;
         true
     }
 
@@ -915,11 +951,11 @@ impl WordBuffer {
             return false;
         };
         if self.vowel_shape_at(idx) == VowelShape::Circumflex {
-            self.shape_replaced = true;
+            self.state.shape_replaced = true;
         }
         self.set_vowel_shape(idx, new_shape);
         self.push_raw(ch, RawOrigin::Shape(idx));
-        self.last_action = LastAction::WShape;
+        self.state.last_action = LastAction::WShape;
         true
     }
 
@@ -940,8 +976,8 @@ impl WordBuffer {
             upper,
         ));
         self.push_raw(ch, RawOrigin::Letter(idx));
-        self.standalone_w_idx = Some(idx);
-        self.last_action = LastAction::StandaloneW;
+        self.state.standalone_w_idx = Some(idx);
+        self.state.last_action = LastAction::StandaloneW;
         true
     }
 
@@ -1050,21 +1086,21 @@ impl WordBuffer {
     ) -> bool {
         let Some(new_tone) = telex_tone_key(lower) else {
             self.append_literal_with_raw(ch, lower, upper);
-            self.last_action = LastAction::None;
+            self.state.last_action = LastAction::None;
             return false;
         };
 
         if find_tone_target(&self.letters).is_none() {
             self.append_literal_with_raw(ch, lower, upper);
-            self.last_action = LastAction::None;
+            self.state.last_action = LastAction::None;
             return false;
         }
 
         if new_tone == Tone::None {
-            if !self.is_undone(UNDO_Z) && self.tone != Tone::None {
-                self.tone = Tone::None;
+            if !self.is_undone(UNDO_Z) && self.state.tone != Tone::None {
+                self.state.tone = Tone::None;
                 self.push_raw(ch, RawOrigin::ZRemove);
-                self.last_action = LastAction::ZRemove;
+                self.state.last_action = LastAction::ZRemove;
                 return true;
             }
             if prev == LastAction::ZRemove {
@@ -1072,29 +1108,28 @@ impl WordBuffer {
                 self.append_literal('z', upper);
                 self.mark_undone(UNDO_Z, new_idx);
                 self.retag_raw(|o| o == RawOrigin::ZRemove, RawOrigin::Letter(new_idx));
-                self.explicit_undo = true;
-                self.last_action = LastAction::None;
+                self.state.explicit_undo = true;
+                self.state.last_action = LastAction::None;
                 return true;
             }
             self.append_literal_with_raw(ch, 'z', upper);
-            self.last_action = LastAction::None;
+            self.state.last_action = LastAction::None;
             return false;
         }
 
         if self.is_undone(UNDO_TONE) {
-            if self.tone_undo_char == Some(lower) {
-                self.tone_undo_char = None;
-                self.tone_undo_raw_byte = None;
+            if self.state.tone_undo.is_some_and(|u| u.ch == lower) {
+                self.state.tone_undo = None;
                 self.append_literal(lower, upper);
             } else {
                 self.append_literal_with_raw(ch, lower, upper);
             }
-            self.last_action = LastAction::None;
+            self.state.last_action = LastAction::None;
             return false;
         }
 
-        if self.tone == new_tone {
-            self.tone = Tone::None;
+        if self.state.tone == new_tone {
+            self.state.tone = Tone::None;
             let new_idx = self.letters.len();
             self.append_literal(lower, upper);
             self.mark_undone(UNDO_TONE, new_idx);
@@ -1102,26 +1137,29 @@ impl WordBuffer {
                 |o| matches!(o, RawOrigin::Tone(_) | RawOrigin::ZRemove),
                 RawOrigin::Letter(new_idx),
             );
-            self.explicit_undo = prev == LastAction::Tone(new_tone) && !self.tone_replaced;
-            if self.explicit_undo && self.has_only_plain_letters() {
-                self.tone_undo_char = Some(lower);
-                self.tone_undo_raw_byte = Some(self.raw.len());
+            self.state.explicit_undo = prev == LastAction::Tone(new_tone) && !self.state.tone_replaced;
+            if self.state.explicit_undo && self.has_only_plain_letters() {
+                self.state.tone_undo = Some(DoubleToneUndo {
+                    ch: lower,
+                    raw_byte: self.raw.len(),
+                });
             }
-            let drop_key =
-                self.explicit_undo && !restore_double_tone_undo && self.has_only_plain_letters();
-            if !drop_key || self.tone_undo_char.is_some() {
+            let drop_key = self.state.explicit_undo
+                && !restore_double_tone_undo
+                && self.has_only_plain_letters();
+            if !drop_key || self.state.tone_undo.is_some() {
                 self.push_raw(ch, RawOrigin::Letter(new_idx));
             }
-            self.last_action = LastAction::None;
+            self.state.last_action = LastAction::None;
             return true;
         }
 
-        if self.tone != Tone::None {
-            self.tone_replaced = true;
+        if self.state.tone != Tone::None {
+            self.state.tone_replaced = true;
         }
-        self.tone = new_tone;
+        self.state.tone = new_tone;
         self.push_raw(ch, RawOrigin::Tone(new_tone));
-        self.last_action = LastAction::Tone(new_tone);
+        self.state.last_action = LastAction::Tone(new_tone);
         true
     }
 
@@ -1228,7 +1266,7 @@ impl WordBuffer {
     }
 
     fn has_only_plain_letters(&self) -> bool {
-        self.tone == Tone::None
+        self.state.tone == Tone::None
             && self.letters.iter().all(|l| {
                 matches!(
                     l.kind,
@@ -1247,11 +1285,11 @@ impl WordBuffer {
                 *tone = Tone::None;
             }
         }
-        if self.tone != Tone::None
+        if self.state.tone != Tone::None
             && let Some(target_idx) = find_tone_target(&self.letters)
             && let LetterKind::Vowel { tone, .. } = &mut self.letters[target_idx].kind
         {
-            *tone = self.tone;
+            *tone = self.state.tone;
         }
     }
 

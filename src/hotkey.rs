@@ -1,5 +1,6 @@
 use std::fmt;
 use std::str::FromStr;
+use std::time::{Duration, Instant};
 
 use evdev::KeyCode;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -413,6 +414,8 @@ impl SideModState {
     }
 }
 
+pub const MODIFIER_CHORD_MAX_TAP: Duration = Duration::from_millis(450);
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum ToggleState {
     #[default]
@@ -420,6 +423,7 @@ enum ToggleState {
     Arming {
         saw_all: bool,
         poisoned: bool,
+        armed_at: Instant,
     },
 }
 
@@ -473,7 +477,15 @@ impl HotkeyTracker {
         self.sides.mask()
     }
 
+    pub const fn is_arming(&self) -> bool {
+        matches!(self.toggle, ToggleState::Arming { .. })
+    }
+
     pub fn on_key(&mut self, code: u16, value: i32) -> HotkeyOutcome {
+        self.on_key_at(code, value, Instant::now())
+    }
+
+    pub fn on_key_at(&mut self, code: u16, value: i32, now: Instant) -> HotkeyOutcome {
         let pressed = match value {
             1 => true,
             0 => false,
@@ -523,18 +535,19 @@ impl HotkeyTracker {
                         match self.toggle {
                             ToggleState::Idle => {
                                 let clean_entry = !prev_mods.intersects(target_mods)
-                                    && mods.without(target_mods).is_empty()
-                                    && self.non_mod_keys.is_empty();
+                                    && mods.without(target_mods).is_empty();
                                 if clean_entry {
                                     self.toggle = ToggleState::Arming {
                                         saw_all: mods == target_mods,
                                         poisoned: false,
+                                        armed_at: now,
                                     };
                                 }
                             }
                             ToggleState::Arming {
                                 ref mut saw_all,
                                 poisoned,
+                                ..
                             } => {
                                 if !poisoned && mods == target_mods {
                                     *saw_all = true;
@@ -547,11 +560,19 @@ impl HotkeyTracker {
                     {
                         *poisoned = true;
                     }
-                } else if let ToggleState::Arming { saw_all, poisoned } = self.toggle
+                } else if let ToggleState::Arming {
+                    saw_all,
+                    poisoned,
+                    armed_at,
+                } = self.toggle
                     && !mods.intersects(target_mods)
                 {
                     self.toggle = ToggleState::Idle;
-                    if saw_all && !poisoned {
+                    if saw_all
+                        && !poisoned
+                        && self.non_mod_keys.is_empty()
+                        && now.saturating_duration_since(armed_at) <= MODIFIER_CHORD_MAX_TAP
+                    {
                         return HotkeyOutcome::ToggleLanguage { swallow: false };
                     }
                 }
