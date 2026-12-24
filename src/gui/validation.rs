@@ -28,6 +28,14 @@ pub fn strategy_display_name(strategy: BrowserSafeStrategy) -> &'static str {
     }
 }
 
+pub fn is_strict_telex_undo(restore_double_tone_undo: bool) -> bool {
+    !restore_double_tone_undo
+}
+
+pub fn restore_double_tone_for_strict_undo(strict_undo: bool) -> bool {
+    !strict_undo
+}
+
 pub fn macro_trigger_error(raw: &str) -> Option<&'static str> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {

@@ -563,17 +563,21 @@ impl InputRouter {
         }
 
         let delivery = descriptor.delivery;
+        let browser_safe = profile == AppProfile::BrowserSafe;
         let shift = mods.contains(ModifierMask::SHIFT);
         let Some(key) = evdev_to_engine_key(code, shift, self.caps_lock, self.num_lock) else {
-            engine.flush();
+            if delivery == DeliveryKind::StaticXkb {
+                let action = engine.deactivate();
+                push_engine_action(action, browser_safe, out);
+            } else {
+                engine.flush();
+            }
             if value == 2 && self.swallowed_keys.contains(code) {
                 return;
             }
             self.emit_uinput(code, value, out);
             return;
         };
-
-        let browser_safe = profile == AppProfile::BrowserSafe;
 
         if code == EVDEV_KPDOT && delivery == DeliveryKind::UnicodeCommit {
             if !engine.is_composing() {
@@ -616,10 +620,32 @@ impl InputRouter {
             if matches!(action, EngineAction::PassThrough) {
                 out.push(OutputOp::VkKeyTap {
                     evdev_code: EVDEV_BACKSPACE,
-                    shift: false,
+                    shift,
                 });
             } else {
                 push_engine_action(action, browser_safe, out);
+            }
+            return;
+        }
+
+        if delivery == DeliveryKind::StaticXkb
+            && matches!(
+                key,
+                EngineKey::Escape
+                    | EngineKey::Up
+                    | EngineKey::Down
+                    | EngineKey::Left
+                    | EngineKey::Right
+                    | EngineKey::PageUp
+                    | EngineKey::PageDown
+            )
+        {
+            let action = engine.deactivate();
+            push_engine_action(action, browser_safe, out);
+            if value == 2 && self.swallowed_keys.contains(code) {
+                repeat_swallowed_passthrough(key, out);
+            } else {
+                self.emit_uinput(code, value, out);
             }
             return;
         }

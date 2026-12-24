@@ -3177,3 +3177,125 @@ fn p26_multi_compositor_parsers_and_window_list() {
     assert!(listed[0].is_focused);
     assert_eq!(listed[0].app_id, "Code");
 }
+
+#[test]
+fn p29_router_escape_nav_restores_invalid_vi_and_shift_backspace_preserves_shift() {
+    let mut router = InputRouter::new(MacroTable::new());
+    let mut out = Vec::new();
+    let mut screen = String::new();
+
+    for ch in ['u', 's', 'e'] {
+        let (code, _) = char_to_key(ch);
+        router.handle_key(
+            code,
+            1,
+            ModifierMask::NONE,
+            InputMode::Vietnamese,
+            AppProfile::StandardVi,
+            &mut out,
+        );
+        router.handle_key(
+            code,
+            0,
+            ModifierMask::NONE,
+            InputMode::Vietnamese,
+            AppProfile::StandardVi,
+            &mut out,
+        );
+    }
+    apply_vk_ops(&out, &mut screen);
+    assert_eq!(screen, "ué");
+    out.clear();
+
+    router.handle_key(
+        EVDEV_ESC,
+        1,
+        ModifierMask::NONE,
+        InputMode::Vietnamese,
+        AppProfile::StandardVi,
+        &mut out,
+    );
+    assert!(
+        out.iter().any(|op| matches!(op, OutputOp::VkDiff { backspaces: 1, text, .. } if text == "se")),
+        "Escape should restore invalid intermediate 'ué' -> 'use': {out:?}"
+    );
+    assert!(
+        out.iter().any(|op| matches!(op, OutputOp::UinputKey { code, value: 1 } if *code == EVDEV_ESC)),
+        "Escape must still be forwarded to uinput: {out:?}"
+    );
+
+    out.clear();
+    screen.clear();
+    for ch in ['t', 'i', 'e', 'e', 'n', 'g', 's'] {
+        let (code, _) = char_to_key(ch);
+        router.handle_key(
+            code,
+            1,
+            ModifierMask::NONE,
+            InputMode::Vietnamese,
+            AppProfile::StandardVi,
+            &mut out,
+        );
+        router.handle_key(
+            code,
+            0,
+            ModifierMask::NONE,
+            InputMode::Vietnamese,
+            AppProfile::StandardVi,
+            &mut out,
+        );
+    }
+    apply_vk_ops(&out, &mut screen);
+    assert_eq!(screen, "tiếng");
+    out.clear();
+
+    router.handle_key(
+        EVDEV_LEFT,
+        1,
+        ModifierMask::NONE,
+        InputMode::Vietnamese,
+        AppProfile::StandardVi,
+        &mut out,
+    );
+    assert!(
+        !out.iter().any(|op| matches!(op, OutputOp::VkDiff { .. })),
+        "Left on valid Vietnamese syllable 'tiếng' must not alter it: {out:?}"
+    );
+    assert!(
+        out.iter().any(|op| matches!(op, OutputOp::UinputKey { code, value: 1 } if *code == EVDEV_LEFT)),
+        "Left must still be forwarded to uinput: {out:?}"
+    );
+
+    out.clear();
+    let (code_a, _) = char_to_key('a');
+    router.handle_key(
+        code_a,
+        1,
+        ModifierMask::NONE,
+        InputMode::Vietnamese,
+        AppProfile::StandardVi,
+        &mut out,
+    );
+    router.handle_key(
+        code_a,
+        0,
+        ModifierMask::NONE,
+        InputMode::Vietnamese,
+        AppProfile::StandardVi,
+        &mut out,
+    );
+    out.clear();
+
+    router.handle_key(
+        EVDEV_BACKSPACE,
+        1,
+        ModifierMask::SHIFT,
+        InputMode::Vietnamese,
+        AppProfile::StandardVi,
+        &mut out,
+    );
+    assert!(
+        out.iter().any(|op| matches!(op, OutputOp::VkKeyTap { evdev_code, shift: true } if *evdev_code == EVDEV_BACKSPACE)),
+        "Shift+Backspace while composing must preserve shift=true: {out:?}"
+    );
+}

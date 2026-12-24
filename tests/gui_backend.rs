@@ -16,8 +16,9 @@ use wayland_vinput::gui::niri_conflict::find_niri_hotkey_conflict;
 use wayland_vinput::gui::prefs::{ThemePreference, load_gui_theme, save_gui_theme_atomic};
 use wayland_vinput::gui::recorder::{RecorderOutcome, ShortcutRecorder};
 use wayland_vinput::gui::validation::{
-    SETTINGS_APP_ID, app_pattern_error, format_macro_preview, macro_trigger_error, remove_app_pattern,
-    remove_macro, set_macro, toggle_enabled_engine,
+    SETTINGS_APP_ID, app_pattern_error, format_macro_preview, is_strict_telex_undo,
+    macro_trigger_error, remove_app_pattern, remove_macro, restore_double_tone_for_strict_undo,
+    set_macro, toggle_enabled_engine,
 };
 use wayland_vinput::hotkey::ToggleHotkey;
 use wayland_vinput::installer::{InstallOptions, UninstallOptions, install_user, uninstall_user};
@@ -87,6 +88,15 @@ fn validation_macros_patterns_and_engines() {
         .expect("enable zh");
     assert_eq!(both, vec![ENGINE_VI_TELEX, ENGINE_ZH_PINYIN]);
     assert!(toggle_enabled_engine(&[ENGINE_VI_TELEX.to_string()], ENGINE_VI_TELEX, false).is_err());
+
+    assert!(is_strict_telex_undo(false));
+    assert!(!is_strict_telex_undo(true));
+    assert!(!restore_double_tone_for_strict_undo(true));
+    assert!(restore_double_tone_for_strict_undo(false));
+    assert_eq!(
+        is_strict_telex_undo(DaemonConfig::default().restore_double_tone_undo),
+        true
+    );
 }
 
 #[test]

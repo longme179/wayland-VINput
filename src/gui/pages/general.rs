@@ -9,7 +9,9 @@ use crate::gui::theme::{
     ButtonTone, VinputPalette, button_style, pick_list_menu_style, pick_list_style,
     segmented_track_style, toggler_style,
 };
-use crate::gui::validation::{HOTKEY_PRESETS, profile_display_name, strategy_display_name};
+use crate::gui::validation::{
+    HOTKEY_PRESETS, is_strict_telex_undo, profile_display_name, strategy_display_name,
+};
 use crate::gui::widgets::{
     FONT_MONO, FONT_SEMIBOLD, flat_button, hairline_h, inset_card, keycap_row, preference_row,
     section_heading,
@@ -222,7 +224,7 @@ fn languages_section<'a>(app: &'a VinputApp, p: VinputPalette) -> Element<'a, Me
         (
             ENGINE_VI_TELEX,
             "Vietnamese (Telex)",
-            "14,449-syllable dictionary, modern tone placement, free-order đ",
+            "14,974-syllable dictionary, modern tone placement, free-order đ",
         ),
         (
             ENGINE_ZH_PINYIN,
@@ -263,7 +265,7 @@ fn languages_section<'a>(app: &'a VinputApp, p: VinputPalette) -> Element<'a, Me
 }
 
 fn typing_behavior_section<'a>(app: &'a VinputApp, p: VinputPalette) -> Element<'a, Message> {
-    let strict_switch = toggler(app.config.restore_double_tone_undo)
+    let strict_switch = toggler(is_strict_telex_undo(app.config.restore_double_tone_undo))
         .size(20)
         .style(toggler_style(p))
         .on_toggle(Message::SetStrictUndo);

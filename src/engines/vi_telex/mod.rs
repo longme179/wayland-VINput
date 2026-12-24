@@ -167,6 +167,15 @@ impl TelexEngine {
                 .undo_stack
                 .back()
                 .is_some_and(|last| last.separator == '\'')
+            && !self.undo_stack.back().is_some_and(|last| {
+                let prev_word = last.buffer.active_word();
+                ch == 's'
+                    && prev_word.chars().next().is_some_and(char::is_uppercase)
+                    && !prev_word.is_ascii()
+                    && last.buffer.raw().len() >= 4
+                    && (last.buffer.has_tone() || last.buffer.raw().len() >= 5)
+                    && validator::is_valid_syllable(prev_word)
+            })
             && let Some(prev) = self.undo_stack.pop()
         {
             let mut old = prev.buffer.rendered().to_string();
@@ -181,10 +190,11 @@ impl TelexEngine {
         self.active.push_char(ch, self.restore_double_tone_undo);
 
         if !self.active.is_raw_locked() && !self.active.has_explicit_undo() {
+            let active_word = self.active.active_word();
             let valid_prefix = if self.active.has_pending_stop_tone() {
-                validator::is_valid_vi_prefix_ignoring_stop_tone(self.active.rendered())
+                validator::is_valid_vi_prefix_ignoring_stop_tone(active_word)
             } else {
-                validator::is_valid_vi_prefix(self.active.rendered())
+                validator::is_valid_vi_prefix(active_word)
             };
             if !valid_prefix {
                 if !self.active.has_tone_undo()
@@ -212,7 +222,10 @@ impl TelexEngine {
 
         let old = self.active.rendered().to_string();
 
-        if let Some(expanded) = self.macros.expand(self.active.raw()) {
+        if !self.active.has_explicit_undo()
+            && !self.active.has_locked_prefix()
+            && let Some(expanded) = self.macros.expand(self.active.raw())
+        {
             let diff = compute_minimal_diff(&old, &expanded);
             if clears_undo {
                 self.undo_stack.clear();
@@ -227,15 +240,15 @@ impl TelexEngine {
         let restore_double_tone = self
             .active
             .should_restore_double_tone_raw(self.restore_double_tone_undo);
-        let keep_undo = self.active.has_explicit_undo()
-            && self.active.rendered().is_ascii()
-            && !restore_double_tone;
-        let valid_vi = is_standalone_vi_letter(self.active.rendered())
-            || validator::is_valid_syllable(self.active.rendered());
+        let active_word = self.active.active_word();
+        let keep_undo =
+            self.active.has_explicit_undo() && active_word.is_ascii() && !restore_double_tone;
+        let valid_vi =
+            is_standalone_vi_letter(active_word) || validator::is_valid_syllable(active_word);
         if restore_double_tone
             || (!self.active.is_raw_locked()
                 && !keep_undo
-                && self.active.rendered() != self.active.raw()
+                && active_word != self.active.raw()
                 && !valid_vi)
         {
             self.active.force_restore_raw();
@@ -300,15 +313,15 @@ impl TelexEngine {
         let restore_double_tone = self
             .active
             .should_restore_double_tone_raw(self.restore_double_tone_undo);
-        let keep_undo = self.active.has_explicit_undo()
-            && self.active.rendered().is_ascii()
-            && !restore_double_tone;
-        let valid_vi = is_standalone_vi_letter(self.active.rendered())
-            || validator::is_valid_syllable(self.active.rendered());
+        let active_word = self.active.active_word();
+        let keep_undo =
+            self.active.has_explicit_undo() && active_word.is_ascii() && !restore_double_tone;
+        let valid_vi =
+            is_standalone_vi_letter(active_word) || validator::is_valid_syllable(active_word);
         if restore_double_tone
             || (!self.active.is_raw_locked()
                 && !keep_undo
-                && self.active.rendered() != self.active.raw()
+                && active_word != self.active.raw()
                 && !valid_vi)
         {
             self.active.force_restore_raw();

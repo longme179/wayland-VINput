@@ -274,6 +274,7 @@ fn is_valid_onset(onset: &[Slot]) -> bool {
                 ('c', 'h')
                     | ('g', 'h')
                     | ('k', 'h')
+                    | ('k', 'r')
                     | ('n', 'g')
                     | ('n', 'h')
                     | ('p', 'h')
@@ -363,14 +364,22 @@ fn is_valid_onset_vowel(
                 }
             }
             'p' => {
-                if !matches!(first_base, BaseVowel::A | BaseVowel::E | BaseVowel::I | BaseVowel::O)
-                {
+                if !matches!(
+                    first_base,
+                    BaseVowel::A | BaseVowel::E | BaseVowel::I | BaseVowel::O | BaseVowel::U
+                ) {
                     return false;
                 }
                 if nucleus.len() >= 2
                     && !(nucleus.len() == 2
-                        && vowel_key(nucleus[0]) == (BaseVowel::O, VowelShape::Plain)
-                        && vowel_key(nucleus[1]) == (BaseVowel::O, VowelShape::Plain))
+                        && matches!(
+                            (vowel_key(nucleus[0]), vowel_key(nucleus[1])),
+                            ((BaseVowel::O, VowelShape::Plain), (BaseVowel::O, VowelShape::Plain))
+                                | (
+                                    (BaseVowel::I, VowelShape::Plain),
+                                    (BaseVowel::A, VowelShape::Plain)
+                                )
+                        ))
                 {
                     return false;
                 }
@@ -386,12 +395,22 @@ fn is_valid_onset_vowel(
                     return false;
                 }
             }
-            'd' | 'n' | 'r' => {
+            'd' | 'n' => {
                 if nucleus.len() >= 2
                     && matches!(
                         (nucleus[0].base, nucleus[1].base),
                         (Some(BaseVowel::O), Some(BaseVowel::E))
                             | (Some(BaseVowel::U), Some(BaseVowel::E))
+                    )
+                {
+                    return false;
+                }
+            }
+            'r' => {
+                if nucleus.len() >= 2
+                    && matches!(
+                        (nucleus[0].base, nucleus[1].base),
+                        (Some(BaseVowel::U), Some(BaseVowel::E))
                     )
                 {
                     return false;
@@ -413,6 +432,11 @@ fn is_valid_onset_vowel(
         2 => match (onset[0].ascii, onset[1].ascii) {
             ('g', 'h') => {
                 if !matches!(first_base, BaseVowel::E | BaseVowel::I) {
+                    return false;
+                }
+            }
+            ('k', 'r') => {
+                if first_base != BaseVowel::O || nucleus.len() > 1 {
                     return false;
                 }
             }
@@ -493,6 +517,7 @@ fn is_valid_nucleus(nucleus: &[Slot], is_qu: bool) -> bool {
                     | ((O, Plain), (A, Plain), (I | O | Y, Plain))
                     | ((O, Plain), (E, Plain), (O, Plain))
                     | ((U, Plain), (A, Plain | Circumflex), (Y, Plain))
+                    | ((U, Plain), (E, Plain | Circumflex), (U, Plain))
                     | ((U, Plain), (O, Plain | Circumflex), (I, Plain))
                     | ((U, Plain), (O, Plain), (U, Plain))
                     | ((U, Plain), (Y, Plain), (A | U, Plain))
@@ -541,6 +566,7 @@ fn nucleus_takes_coda(nucleus: &[Slot], is_qu: bool) -> bool {
 enum Coda {
     C,
     Ch,
+    K,
     M,
     N,
     Ng,
@@ -557,6 +583,7 @@ impl Coda {
         match slots.len() {
             1 => match slots[0].ascii {
                 'c' => Some(Self::C),
+                'k' => Some(Self::K),
                 'm' => Some(Self::M),
                 'n' => Some(Self::N),
                 'p' => Some(Self::P),
@@ -575,7 +602,7 @@ impl Coda {
 
     const fn allows_tone(self, tone: Tone) -> bool {
         match self {
-            Self::C | Self::Ch | Self::P | Self::T => tone.is_allowed_on_stop_coda(),
+            Self::C | Self::Ch | Self::K | Self::P | Self::T => tone.is_allowed_on_stop_coda(),
             Self::M | Self::N | Self::Ng | Self::Nh => true,
         }
     }
@@ -585,7 +612,7 @@ fn is_valid_coda(
     nucleus: &[Slot],
     coda: &[Slot],
     is_qu: bool,
-    is_gi: bool,
+    _is_gi: bool,
     allow_stop_coda_tone: bool,
 ) -> bool {
     use BaseVowel::*;
@@ -607,7 +634,8 @@ fn is_valid_coda(
     let single = nucleus.len() == 1;
 
     match coda_kind {
-        Coda::Ch | Coda::Nh => {
+        Coda::K => single && last == (A, Breve),
+        Coda::Ch => {
             if single {
                 matches!(last, (A | E | I, Plain) | (E, Circumflex))
                     || (is_qu && last == (Y, Plain))
@@ -620,9 +648,22 @@ fn is_valid_coda(
                 )
             }
         }
+        Coda::Nh => {
+            if single {
+                matches!(last, (A | E | I, Plain) | (E, Circumflex))
+                    || (is_qu && last == (Y, Plain))
+            } else {
+                matches!(
+                    (vowel_key(nucleus[0]), last),
+                    ((O, Plain), (A | E, Plain))
+                        | ((U, Plain), (E, Plain | Circumflex))
+                        | ((U, Plain), (Y, Plain))
+                )
+            }
+        }
         Coda::Ng => {
             if single {
-                !matches!(last, (I | Y, Plain) | (O, Horn)) && (is_gi || last != (E, Circumflex))
+                !matches!(last, (I | Y, Plain) | (O, Horn))
             } else if nucleus.len() == 2 {
                 !matches!(
                     (vowel_key(nucleus[0]), last),
@@ -641,7 +682,7 @@ fn is_valid_coda(
                 nucleus.len() == 2 && last != (E, Plain)
                     || matches!(
                         (vowel_key(nucleus[0]), last),
-                        ((I | U, Plain), (E, Plain | Circumflex))
+                        ((I | O | U, Plain), (E, Plain | Circumflex))
                     )
             }
         }
@@ -656,6 +697,7 @@ fn is_valid_coda(
                         | ((U, Plain), (O, Plain | Circumflex))
                         | ((U, Horn), (O, Horn))
                         | ((O, Plain), (A, Plain | Breve))
+                        | ((O, Plain), (E, Plain))
                         | ((U, Plain), (Y, Plain))
                 )
             } else {

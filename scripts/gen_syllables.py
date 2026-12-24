@@ -68,14 +68,14 @@ BACK_STOP_RIMES = [
     "ôc", "ôp", "ôt",
     "ơp", "ơt",
     "uc", "up", "ut",
-    "uôc", "uôt",
+    "uôc", "uôp", "uôt",
     "ưc", "ưt",
     "ươc", "ươp", "ươt",
 ]
 
 FRONT_OPEN_RIMES = [
     "e", "eo", "em", "en", "eng",
-    "ê", "êu", "êm", "ên", "ênh",
+    "ê", "êu", "êm", "ên", "êng", "ênh",
     "i", "ia", "iu", "im", "in", "inh",
 ]
 FRONT_STOP_RIMES = [
@@ -94,15 +94,15 @@ OA_OPEN_RIMES = [
     "oa", "oai", "oao", "oay", "oam", "oan", "oang", "oanh",
     "oăm", "oăn", "oăng",
 ]
-OA_STOP_RIMES = ["oac", "oach", "oap", "oat", "oăc", "oăt"]
+OA_STOP_RIMES = ["oac", "oach", "oap", "oat", "oăc", "oăp", "oăt"]
 
-OE_OPEN_RIMES = ["oe", "oeo", "oen"]
-OE_STOP_RIMES = ["oet"]
+OE_OPEN_RIMES = ["oe", "oeo", "oem", "oen", "oenh"]
+OE_STOP_RIMES = ["oec", "oep", "oet"]
 
 UA_CIRCUMFLEX_OPEN_RIMES = ["uân", "uâng", "uây"]
 UA_CIRCUMFLEX_STOP_RIMES = ["uât"]
 
-UE_CIRCUMFLEX_OPEN_RIMES = ["uê", "uênh"]
+UE_CIRCUMFLEX_OPEN_RIMES = ["uê", "uêu", "uênh"]
 UE_CIRCUMFLEX_STOP_RIMES = ["uêch"]
 
 UY_OPEN_RIMES = ["uy", "uynh", "uyên"]
@@ -113,9 +113,9 @@ QU_OPEN_RIMES = [
     "ăm", "ăn", "ăng",
     "âm", "ân", "âng", "ây",
     "e", "en", "eo",
-    "ê", "ên", "ênh",
-    "i", "in", "inh",
-    "o", "ơ",
+    "ê", "êm", "ên", "ênh",
+    "i", "iu", "in", "inh",
+    "o", "ơ", "ơn",
     "y", "ynh", "yu", "yên",
 ]
 QU_STOP_RIMES = [
@@ -125,7 +125,7 @@ QU_STOP_RIMES = [
     "ec", "ep", "et",
     "êch", "êt",
     "ich", "ip", "it",
-    "oc", "ot", "ôc",
+    "oc", "ot", "ôc", "ôt",
     "ych", "yt", "yêt",
 ]
 
@@ -142,9 +142,9 @@ GI_OPEN_RIMES = [
     "ô", "ôi", "ôm", "ôn", "ông",
     "ơ", "ơi", "ơm", "ơn",
     "u", "ua", "ui", "um", "un", "ung",
-    "uôm", "uôn", "uông",
+    "uôi", "uôm", "uôn", "uông",
     "ư", "ưa", "ưi", "ưng",
-    "ươm", "ươn", "ương",
+    "ươi", "ươm", "ươn", "ương",
 ]
 GI_STOP_RIMES = [
     "ac", "ach", "ap", "at",
@@ -164,16 +164,18 @@ GI_STOP_RIMES = [
 SPARSE_RIME_GROUPS: list[tuple[list[str], list[str], tuple[int, ...]]] = [
     (["kh"], ["uya", "uyu"], SIX_TONES),
     (["b"], ["uyt"], STOP_TONES),
-    (["t"], ["uyp"], STOP_TONES),
+    (["t", "s"], ["uyp"], STOP_TONES),
     (["h", "kh", "th"], ["uơ"], SIX_TONES),
 ]
 
 LOANWORDS = [
     "boong", "xoong", "coong", "coóng", "coòng", "loong", "loòng", "moong", "poong",
-    "moọc", "soọc",
+    "moọc", "soọc", "voọc", "boóc",
     "pin", "pô", "pít", "pơ", "pác", "pa", "pê", "pi",
+    "pía", "pắc", "pù", "pú", "pờ", "pó", "pà", "pồ", "pố", "pế", "pở", "píc",
+    "đắk", "lắk", "krông",
     "boa", "moa", "voan",
-    "roạch",
+    "roạch", "roạt", "roẹt",
 ]
 
 EXCLUDED_SYLLABLES = {

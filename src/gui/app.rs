@@ -32,7 +32,8 @@ use crate::gui::theme::{
     segmented_track_style, sidebar_style, toast_style,
 };
 use crate::gui::validation::{
-    remove_app_pattern, remove_macro, set_macro, toggle_enabled_engine, validate_app_pattern,
+    remove_app_pattern, remove_macro, restore_double_tone_for_strict_undo, set_macro,
+    toggle_enabled_engine, validate_app_pattern,
 };
 use crate::gui::widgets::{
     FONT_BOLD, FONT_SEMIBOLD, brand_logo, flat_button, hairline_h, hairline_v, status_dot,
@@ -412,17 +413,18 @@ impl VinputApp {
                 }
                 Task::none()
             }
-            Message::SetStrictUndo(enabled) => {
+            Message::SetStrictUndo(strict_enabled) => {
+                let restore = restore_double_tone_for_strict_undo(strict_enabled);
                 match Self::send_ipc_checked(
                     &self.socket_path,
                     &IpcCommand::SetRestoreDoubleToneUndo {
-                        enabled,
+                        enabled: restore,
                         persist: true,
                     },
                 ) {
                     Ok(()) => {
-                        self.config.restore_double_tone_undo = enabled;
-                        self.show_toast(if enabled {
+                        self.config.restore_double_tone_undo = restore;
+                        self.show_toast(if strict_enabled {
                             "Strict Telex Undo enabled"
                         } else {
                             "Strict Telex Undo disabled"
@@ -433,7 +435,7 @@ impl VinputApp {
                     }
                     Err(_) => {
                         self.persist_and_reload(
-                            move |cfg| cfg.restore_double_tone_undo = enabled,
+                            move |cfg| cfg.restore_double_tone_undo = restore,
                             "Typing preference saved",
                         );
                     }
