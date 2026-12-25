@@ -109,7 +109,9 @@ fn scan_kdl_lines(text: &str) -> Vec<(String, usize, usize)> {
                     continue;
                 }
             }
-            let c = text[i..].chars().next().unwrap();
+            let Some(c) = text[i..].chars().next() else {
+                break;
+            };
             buf.push(c);
             i += c.len_utf8();
             continue;
@@ -124,13 +126,17 @@ fn scan_kdl_lines(text: &str) -> Vec<(String, usize, usize)> {
                 continue;
             }
             if ch == b'\\' && i + 1 < n {
-                let next_c = text[i + 1..].chars().next().unwrap();
+                let Some(next_c) = text[i + 1..].chars().next() else {
+                    break;
+                };
                 buf.push('\\');
                 buf.push(next_c);
                 i += 1 + next_c.len_utf8();
                 continue;
             }
-            let c = text[i..].chars().next().unwrap();
+            let Some(c) = text[i..].chars().next() else {
+                break;
+            };
             buf.push(c);
             if ch == b'"' {
                 in_string = false;
@@ -183,7 +189,9 @@ fn scan_kdl_lines(text: &str) -> Vec<(String, usize, usize)> {
             closes += 1;
         }
 
-        let c = text[i..].chars().next().unwrap();
+        let Some(c) = text[i..].chars().next() else {
+            break;
+        };
         buf.push(c);
         i += c.len_utf8();
     }

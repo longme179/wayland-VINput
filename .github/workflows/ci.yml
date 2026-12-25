@@ -21,8 +21,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Check shell scripts
-        run: bash -n packaging/install.sh packaging/uninstall.sh
+      - name: Run repository hygiene checks
+        run: ./scripts/check.sh --hygiene-only
 
       - name: Check Rust warnings (default + headless)
         env:
