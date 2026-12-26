@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use ksni::menu::{MenuItem, RadioGroup};
 use ksni::{Category, Tray};
 use rustix::event::{EventfdFlags, eventfd};
-use wayland_vinput::cli::{Command, parse_args};
+use wayland_vinput::cli::{Command, GuiPage, parse_args};
 use wayland_vinput::config::BrowserSafeStrategy;
 use wayland_vinput::engines::{CandidateState, ENGINE_VI_TELEX, ENGINE_ZH_PINYIN};
 use wayland_vinput::ipc::{IpcCommand, IpcServer, IpcStateEvent};
@@ -667,12 +667,16 @@ fn cli_parses_tray_and_gui_subcommands_and_resolves_gui_script() {
     );
     assert_eq!(
         parse_args(["gui"].into_iter().map(String::from)),
-        Ok(Command::Gui { socket: None })
+        Ok(Command::Gui {
+            socket: None,
+            page: GuiPage::General,
+        })
     );
     assert_eq!(
         parse_args(["gui", "--socket", "/tmp/g.sock"].into_iter().map(String::from)),
         Ok(Command::Gui {
             socket: Some(PathBuf::from("/tmp/g.sock")),
+            page: GuiPage::General,
         })
     );
     assert_eq!(

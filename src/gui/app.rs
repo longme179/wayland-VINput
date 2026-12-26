@@ -9,6 +9,7 @@ use iced::widget::{
 };
 use iced::{Alignment, Element, Event, Length, Padding, Size, Subscription, Task, Theme, window};
 
+use crate::cli::GuiPage;
 use crate::config::{
     BrowserSafeStrategy, DaemonConfig, default_config_path, load_config, update_config_atomic,
 };
@@ -52,6 +53,15 @@ pub enum Page {
 }
 
 impl Page {
+    pub fn from_cli(page: GuiPage) -> Self {
+        match page {
+            GuiPage::General => Self::General,
+            GuiPage::Profiles => Self::Profiles,
+            GuiPage::Macros => Self::Macros,
+            GuiPage::Sandbox => Self::Sandbox,
+        }
+    }
+
     pub fn title(self) -> &'static str {
         match self {
             Self::General => "General",
@@ -161,7 +171,7 @@ pub struct VinputApp {
 }
 
 impl VinputApp {
-    pub fn boot(socket: Option<PathBuf>) -> (Self, Task<Message>) {
+    pub fn boot(socket: Option<PathBuf>, initial_page: Page) -> (Self, Task<Message>) {
         let socket_path = socket.unwrap_or_else(default_socket_path);
         let config_path = default_config_path().unwrap_or_else(|| PathBuf::from("config.toml"));
         let prefs_path = gui_prefs_path_for_config(Some(&config_path));
@@ -174,7 +184,7 @@ impl VinputApp {
             socket_path,
             config_path,
             prefs_path,
-            page: Page::General,
+            page: initial_page,
             config,
             live_state: None,
             gui_prefs,
@@ -1068,10 +1078,11 @@ impl VinputApp {
     }
 }
 
-pub fn run_app(socket: Option<&Path>) -> Result<(), String> {
+pub fn run_app(socket: Option<&Path>, initial_page: GuiPage) -> Result<(), String> {
     let sock = socket.map(Path::to_path_buf);
+    let start_page = Page::from_cli(initial_page);
     iced::application(
-        move || VinputApp::boot(sock.clone()),
+        move || VinputApp::boot(sock.clone(), start_page),
         VinputApp::update,
         VinputApp::view,
     )

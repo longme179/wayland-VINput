@@ -13,7 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
-use wayland_vinput::cli::{Command, parse_args};
+use wayland_vinput::cli::{Command, GuiPage, parse_args};
 use wayland_vinput::config::{BrowserSafeStrategy, DaemonConfig, load_config, parse_config_str};
 use wayland_vinput::context::{NiriEvent, NiriWindow, WindowContext};
 use wayland_vinput::engines::{CandidateState, ENGINE_VI_TELEX, ENGINE_ZH_PINYIN};
@@ -1506,9 +1506,13 @@ fn cli_parses_all_ipc_subcommands_and_rejects_invalid_flags() {
         ),
         (
             "gui",
-            Command::Gui { socket: None },
+            Command::Gui {
+                socket: None,
+                page: GuiPage::General,
+            },
             Command::Gui {
                 socket: Some(PathBuf::from("/tmp/s.sock")),
+                page: GuiPage::General,
             },
         ),
     ];
@@ -1522,6 +1526,23 @@ fn cli_parses_all_ipc_subcommands_and_rejects_invalid_flags() {
         assert!(parse_slice(&[subcmd, "--socket"]).is_err());
         assert!(parse_slice(&[subcmd, "--bogus"]).is_err());
     }
+
+    assert_eq!(
+        parse_slice(&["gui", "--page", "macros"]),
+        Ok(Command::Gui {
+            socket: None,
+            page: GuiPage::Macros,
+        })
+    );
+    assert_eq!(
+        parse_slice(&["gui", "--page", "SANDBOX", "--socket", "/tmp/g.sock"]),
+        Ok(Command::Gui {
+            socket: Some(PathBuf::from("/tmp/g.sock")),
+            page: GuiPage::Sandbox,
+        })
+    );
+    assert!(parse_slice(&["gui", "--page"]).is_err());
+    assert!(parse_slice(&["gui", "--page", "unknown"]).is_err());
 
     let bin = env!("CARGO_BIN_EXE_wayland-vinput");
     let help = ProcessCommand::new(bin)

@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use wayland_vinput::cli::{Command, parse_args, usage};
+use wayland_vinput::cli::{Command, GuiPage, parse_args, usage};
 use wayland_vinput::config::load_config;
 use wayland_vinput::engine::{BackspaceOutcome, TelexEngine, TextDiff};
 use wayland_vinput::engines::zh_pinyin::ZhPinyinEngine;
@@ -110,7 +110,7 @@ fn run(cmd: Command) -> Result<(), String> {
         }
         Command::Reload { socket } => run_ipc_command(socket, &IpcCommand::ReloadConfig),
         Command::Tray { socket } => run_tray(socket.as_deref()).map_err(|err| err.to_string()),
-        Command::Gui { socket } => run_gui(socket.as_deref()),
+        Command::Gui { socket, page } => run_gui(socket.as_deref(), page),
         Command::Install { skip_systemd } => {
             let msg = install_user(&InstallOptions {
                 skip_systemd,
@@ -440,14 +440,14 @@ fn handle_sim_backspace(engine: &mut TelexEngine, screen: &mut String) {
     }
 }
 
-fn run_gui(socket: Option<&Path>) -> Result<(), String> {
+fn run_gui(socket: Option<&Path>, page: GuiPage) -> Result<(), String> {
     #[cfg(feature = "gui")]
     {
-        wayland_vinput::gui::run(socket)
+        wayland_vinput::gui::run(socket, page)
     }
     #[cfg(not(feature = "gui"))]
     {
-        let _ = socket;
+        let _ = (socket, page);
         Err("this wayland-vinput binary was built without the 'gui' feature".to_string())
     }
 }

@@ -8,6 +8,29 @@ use crate::engines::{ENGINE_VI_TELEX, EngineRegistry};
 pub const DEFAULT_DELAY_MS: u64 = 2000;
 pub const DEFAULT_BENCH_ITERS: usize = 100;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GuiPage {
+    #[default]
+    General,
+    Profiles,
+    Macros,
+    Sandbox,
+}
+
+impl GuiPage {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "general" => Ok(Self::General),
+            "profiles" => Ok(Self::Profiles),
+            "macros" => Ok(Self::Macros),
+            "sandbox" => Ok(Self::Sandbox),
+            other => Err(format!(
+                "unknown --page value '{other}' (expected: general, profiles, macros, sandbox)"
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Help,
@@ -40,6 +63,7 @@ pub enum Command {
     },
     Gui {
         socket: Option<PathBuf>,
+        page: GuiPage,
     },
     Install {
         skip_systemd: bool,
@@ -69,7 +93,7 @@ pub enum Command {
 }
 
 pub fn usage() -> &'static str {
-    "Usage:\n  wayland-vinput [daemon [--config <path>] [--socket <path>] [--stats] [--duration-secs <n>]]\n  wayland-vinput status [--socket <path>]\n  wayland-vinput toggle [--socket <path>]\n  wayland-vinput on [--socket <path>]\n  wayland-vinput off [--socket <path>]\n  wayland-vinput watch [--socket <path>]\n  wayland-vinput reload [--socket <path>]\n  wayland-vinput tray [--socket <path>]\n  wayland-vinput gui [--socket <path>]\n  wayland-vinput install [--skip-systemd]\n  wayland-vinput uninstall [--purge-config] [--skip-systemd]\n  wayland-vinput --dump-xkb\n  wayland-vinput --poc-type <text> [--delay-ms <ms>] [--backspaces <n>]\n  wayland-vinput --bench-vk [--iters <n>] [--delay-ms <ms>]\n  wayland-vinput --passthrough-test [--stats] [--duration-secs <n>]\n  wayland-vinput --simulate [--engine <vi-telex|zh-pinyin>] [--] <keystrokes>"
+    "Usage:\n  wayland-vinput [daemon [--config <path>] [--socket <path>] [--stats] [--duration-secs <n>]]\n  wayland-vinput status [--socket <path>]\n  wayland-vinput toggle [--socket <path>]\n  wayland-vinput on [--socket <path>]\n  wayland-vinput off [--socket <path>]\n  wayland-vinput watch [--socket <path>]\n  wayland-vinput reload [--socket <path>]\n  wayland-vinput tray [--socket <path>]\n  wayland-vinput gui [--socket <path>] [--page <general|profiles|macros|sandbox>]\n  wayland-vinput install [--skip-systemd]\n  wayland-vinput uninstall [--purge-config] [--skip-systemd]\n  wayland-vinput --dump-xkb\n  wayland-vinput --poc-type <text> [--delay-ms <ms>] [--backspaces <n>]\n  wayland-vinput --bench-vk [--iters <n>] [--delay-ms <ms>]\n  wayland-vinput --passthrough-test [--stats] [--duration-secs <n>]\n  wayland-vinput --simulate [--engine <vi-telex|zh-pinyin>] [--] <keystrokes>"
 }
 
 pub fn launch_gui(socket: Option<&Path>, detach: bool) -> Result<(), String> {
@@ -202,9 +226,28 @@ where
         "tray" => Ok(Command::Tray {
             socket: parse_socket_flag(&mut args)?,
         }),
-        "gui" => Ok(Command::Gui {
-            socket: parse_socket_flag(&mut args)?,
-        }),
+        "gui" => {
+            let mut socket = None;
+            let mut page = GuiPage::General;
+            while let Some(flag) = args.next() {
+                match flag.as_str() {
+                    "--socket" => {
+                        let raw = args
+                            .next()
+                            .ok_or_else(|| "missing path after --socket".to_string())?;
+                        socket = Some(PathBuf::from(raw));
+                    }
+                    "--page" => {
+                        let raw = args
+                            .next()
+                            .ok_or_else(|| "missing page after --page".to_string())?;
+                        page = GuiPage::parse(&raw)?;
+                    }
+                    other => return Err(format!("unknown flag: {other}\n{}", usage())),
+                }
+            }
+            Ok(Command::Gui { socket, page })
+        }
         "install" => {
             let mut skip_systemd = false;
             for flag in args {

@@ -11,6 +11,8 @@ pub mod widgets;
 
 use std::path::Path;
 
-pub fn run(socket: Option<&Path>) -> Result<(), String> {
-    app::run_app(socket)
+use crate::cli::GuiPage;
+
+pub fn run(socket: Option<&Path>, initial_page: GuiPage) -> Result<(), String> {
+    app::run_app(socket, initial_page)
 }
