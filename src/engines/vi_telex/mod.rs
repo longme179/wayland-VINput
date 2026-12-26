@@ -419,15 +419,7 @@ impl TelexEngine {
                 outcome.pending_stop_tone,
             );
             if !valid_prefix {
-                if !self.active.has_tone_undo()
-                    || self
-                        .active
-                        .should_restore_double_tone_raw(self.restore_double_tone_undo)
-                {
-                    self.active.force_restore_raw();
-                } else {
-                    self.active.lock_without_restoring_raw();
-                }
+                self.active.force_restore_raw();
             }
         }
 

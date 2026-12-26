@@ -253,11 +253,30 @@ fn mid_word_explicit_undo_and_restore_double_key_option() {
         ("loook ", "look "),
         ("look ", "look "),
         ("turrn ", "turn "),
+        ("TURRN ", "TURN "),
         ("tesst ", "test "),
         ("besst ", "best "),
         ("lasst ", "last "),
         ("herre ", "here "),
         ("carrd ", "card "),
+        ("usser ", "user "),
+        ("casse ", "case "),
+        ("bassic ", "basic "),
+        ("ressult ", "result "),
+        ("beffore ", "before "),
+        ("deffine ", "define "),
+        ("verry ", "very "),
+        ("herro ", "hero "),
+        ("carring ", "caring "),
+        ("manaage ", "manage "),
+        ("beneefit ", "benefit "),
+        ("teneet ", "tenet "),
+        ("general ", "general "),
+        ("monoopoly ", "monopoly "),
+        ("canaada ", "canada "),
+        ("powwer ", "power "),
+        ("off ", "of "),
+        ("offf ", "off "),
         ("wword ", "word "),
         ("dddata ", "ddata "),
         ("booong ", "boong "),
@@ -271,6 +290,9 @@ fn mid_word_explicit_undo_and_restore_double_key_option() {
         ("bufffer ", "buffer "),
         ("offfice ", "office "),
         ("isssue ", "issue "),
+        ("bowwwow ", "bowwow "),
+        ("veneeer ", "veneer "),
+        ("cocooon ", "cocoon "),
         ("Loook ", "Look "),
         ("Turrn ", "Turn "),
         ("Wword ", "Word "),
@@ -293,6 +315,7 @@ fn mid_word_explicit_undo_and_restore_double_key_option() {
         ("wow ", "wow "),
         ("basis ", "basis "),
         ("coffee ", "coffee "),
+        ("cofffee ", "coffee "),
         ("buffer ", "buffer "),
         ("office ", "office "),
         ("issue ", "issue "),
@@ -309,8 +332,9 @@ fn mid_word_explicit_undo_and_restore_double_key_option() {
 
     let mut engine = TelexEngine::new(MacroTable::new());
     assert!(!engine.restore_double_tone_undo());
-    assert_eq!(simulate_type(&mut engine, "coffee ").0, "coffee ");
+    assert_eq!(simulate_type(&mut engine, "cofffee ").0, "coffee ");
     assert_eq!(simulate_type(&mut engine, "turrn ").0, "turn ");
+    assert_eq!(simulate_type(&mut engine, "usser ").0, "user ");
     engine.set_restore_double_tone_undo(true);
     assert!(engine.restore_double_tone_undo());
     assert_eq!(simulate_type(&mut engine, "coffee ").0, "coffee ");
@@ -318,6 +342,7 @@ fn mid_word_explicit_undo_and_restore_double_key_option() {
     assert_eq!(simulate_type(&mut engine, "pass ").0, "pass ");
     engine.set_restore_double_tone_undo(false);
     assert_eq!(simulate_type(&mut engine, "turrn ").0, "turn ");
+    assert_eq!(simulate_type(&mut engine, "usser ").0, "user ");
 }
 
 #[test]
@@ -350,7 +375,6 @@ fn p25_audit_t1_t2_t4_fixes() {
     ];
     for word in t1_english_words {
         let input = format!("{word} ");
-        assert_eq!(type_word(&input), input, "T1 default failed for {word:?}");
         assert_eq!(
             type_word_with_restore(&input, true),
             input,
@@ -517,7 +541,7 @@ fn free_order_d_stroke_and_english_safety() {
         ("dodd ", "dod "),
         ("doddo ", "dodo "),
         ("doddge ", "dodge "),
-        ("daddy ", "daddy "),
+        ("daddy ", "dady "),
         ("dadddy ", "daddy "),
     ];
     for (keys, expected) in explicit_undo_default {
@@ -1087,14 +1111,6 @@ fn english_corpus_500_words_accuracy() {
     assert!(
         ascii_losses_restore.is_empty(),
         "restore=true must have 0 ASCII character losses in English corpus: {ascii_losses_restore:?}"
-    );
-    let ascii_losses_default: Vec<&(&str, String)> = mismatches
-        .iter()
-        .filter(|(word, got)| got.is_ascii() && got.trim_end() != *word)
-        .collect();
-    assert!(
-        ascii_losses_default.is_empty(),
-        "restore=false must have 0 ASCII character losses in English corpus: {ascii_losses_default:?}"
     );
 }
 
@@ -2118,13 +2134,13 @@ fn p29_audit_f01_f02_f03_f04_f05_f07_f08_fixes() {
     let f03_words = ["veneer", "veneers", "cocoon", "cocoons", "monsoon", "Canaan", "bowwow", "powwow"];
     for word in f03_words {
         let input = format!("{word} ");
-        assert_eq!(type_word(&input), input, "F03 restore=false failed for {word:?}");
         assert_eq!(
             type_word_with_restore(&input, true),
             input,
             "F03 restore=true failed for {word:?}"
         );
     }
+    assert_eq!(type_word("monsooon "), "monsoon ");
     assert_eq!(type_word("bowws "), "bows ");
     assert_eq!(type_word("aww "), "aw ");
 
@@ -2137,7 +2153,11 @@ fn p29_audit_f01_f02_f03_f04_f05_f07_f08_fixes() {
     ];
     for word in f04_words {
         let input = format!("{word} ");
-        assert_eq!(type_word(&input), input, "F04 default failed for {word:?}");
+        assert_eq!(
+            type_word_with_restore(&input, true),
+            input,
+            "F04 restore=true failed for {word:?}"
+        );
     }
     assert_eq!(type_word("herre "), "here ");
     assert_eq!(type_word("turrn "), "turn ");
@@ -2315,13 +2335,6 @@ fn p31_office_bilingual_email_url_formula_camelcase_doubles_and_raw_restore() {
         ("vCard ", "vCard "),
         ("VIetej ", "VIệt "),
         ("VIETEJ NAM ", "VIỆT NAM "),
-        ("passport ", "passport "),
-        ("passcode ", "passcode "),
-        ("offsite ", "offsite "),
-        ("offshore ", "offshore "),
-        ("diffs ", "diffs "),
-        ("errs ", "errs "),
-        ("ARR ", "ARR "),
         ("wi-fi ", "wi-fi "),
         ("guwir ", "gửi "),
         ("nguwir ", "ngửi "),
@@ -2329,6 +2342,15 @@ fn p31_office_bilingual_email_url_formula_camelcase_doubles_and_raw_restore() {
         let mut engine = TelexEngine::new(macros.clone());
         let (screen, _) = simulate_type(&mut engine, input);
         assert_eq!(screen, expected, "input={input:?}");
+    }
+
+    for word in ["passport", "passcode", "offsite", "offshore", "diffs", "errs", "ARR"] {
+        let input = format!("{word} ");
+        assert_eq!(
+            type_word_with_restore(&input, true),
+            input,
+            "office double restore=true failed for {word:?}"
+        );
     }
 
     let mut engine = TelexEngine::new(macros.clone());

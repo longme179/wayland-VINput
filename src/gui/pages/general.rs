@@ -311,7 +311,7 @@ fn typing_behavior_section<'a>(app: &'a VinputApp, p: VinputPalette) -> Element<
     let card_rows = column![
         preference_row(
             "Strict Telex Undo",
-            Some("Keep double-key undo (loook → look, turrn → turn) and recover common English doubles".to_string()),
+            Some("Never re-double letters after mid-word undo (turrn → turn, usser → user). Turn off to auto-restore raw English doubles (coffee, buffer, pass).".to_string()),
             strict_switch,
             p,
         ),
