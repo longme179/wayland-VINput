@@ -1,9 +1,11 @@
 # Valid values: "standard-vi", "browser-safe", "auto-en"
 default_profile = "standard-vi"
 
-# Valid values: "space-backspace", "shift-left"
+# Valid values: "space-backspace", "shift-left", "direct"
 browser_safe_strategy = "space-backspace"
 
+# false (Strict Telex Undo, default): Pure WYSIWYG mid-word undo (t-u-r-r-n -> turn, u-s-s-e-r -> user).
+# true: Auto-restore raw double letters for straight-through English typing (coffee, buffer, pass).
 restore_double_tone_undo = false
 
 toggle_hotkey = "ctrl+shift"
@@ -53,3 +55,4 @@ standard_vi = [
 ko = "không"
 dc = "được"
 vn = "Việt Nam"
+";date" = "{date_vn}"

@@ -51,7 +51,7 @@ jobs:
         env:
           RUSTFLAGS: "-D warnings"
         run: |
-          bash -n packaging/install.sh packaging/uninstall.sh
+          ./scripts/check.sh --hygiene-only
           cargo check --all-targets --locked
           cargo check --no-default-features --locked
           cargo test --locked
@@ -84,11 +84,14 @@ jobs:
           100% Rust standalone, low-latency Vietnamese Telex and Simplified Chinese Pinyin input method for wlroots Wayland compositors (Niri, Sway, Hyprland, River, Labwc, Wayfire).
 
           ### Highlights
-          - Single self-contained Rust binary (`daemon`, `tray`, native 3-tier Wayland overlay, pure-Rust Iced 0.14 Settings GUI, and built-in `install`/`uninstall`).
+          - Single self-contained Rust binary (`daemon`, `tray`, native 3-tier Wayland overlay, pure-Rust Iced 0.14 Settings GUI with `--page` flag, and built-in `install`/`uninstall`).
           - Zero Python, GTK4, or Libadwaita runtime dependencies (`ldd` links only `libc`, `libm`, `libgcc_s`).
-          - Accurate Vietnamese Telex engine (14,974-syllable dictionary, modern tone placement, full `uwo`/`uwow`/`bwow` `ươ` support, free-order `đ`, zero-loss English double-letter recovery, Vietnamese possessive `'s` protection, editable macro undo, quiet Backspace unlock).
+          - Fast, predictable Vietnamese Telex engine (`90 ns` p50 hot path, 14,956-syllable dictionary, modern tone placement, full `uwo`/`uwow`/`bwow` `ươ` support, free-order `đ`, Pure WYSIWYG **Strict Telex Undo** default with optional raw English double-letter auto-restore, `Alt+Backspace` 1-tap raw ASCII word restore, 12-word multi-separator Backspace undo).
+          - Bilingual office intelligence: automatic protection for emails (`docs@company.com`, preserving `@Hùng`), URLs (`https://...`), `www.`, spreadsheet formulas (`=MAX(`, `=NOW(`), `camelCase` (`macOS`, `eDocs`), and Vietnamese possessive `'s` (`Hùng's`).
+          - Office-ready typing feel & macros: zero mid-sentence `StaticXkb` keymap thrashing, `BrowserSafeStrategy::Direct` for sensitive web editors, prefixed/multi-line/dynamic-date macros (`;sig`, `{date_vn}`, `{time}`), Office Starter Pack, and UniKey/TOML clipboard import/export.
+          - Lockscreen-safe Wayland overlay with live **Show Mode Popup** toggle (Settings + Tray) and opt-in **Show Badge on Window Switch** (`0.7s`).
           - Opt-in Simplified Chinese Pinyin (`zh-pinyin`) with lazy dictionary loading and native Pango/Cairo candidate popup.
-          - Multi-compositor per-window memory and App Profiles (Niri, Hyprland, Sway, and generic `zwlr_foreign_toplevel_manager_v1`).
+          - Multi-compositor per-window memory and App Profiles (Niri, Hyprland, Sway, and generic `zwlr_foreign_toplevel_manager_v1`) with live window titles and 1-click **Merge Office Defaults**.
 
           ### Quick Install (Linux x86_64)
           ```sh
